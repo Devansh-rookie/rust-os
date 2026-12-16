@@ -213,19 +213,33 @@ impl AddrSpace {
         perm: Perm,
         data: &[u8],
     ) -> Result<(), MapError> {
+        self.map_new_at(va, len, perm, 0, data)
+    }
+
+    /// Like [AddrSpace::map_new], with data copied to va + at. at must be less than a page.
+    pub fn map_new_at(
+        &mut self,
+        va: usize,
+        len: usize,
+        perm: Perm,
+        at: usize,
+        data: &[u8],
+    ) -> Result<(), MapError> {
         let pages = len.div_ceil(PAGE);
         for p in 0..pages {
             let f = zero_frame().ok_or(MapError::OutOfMemory)?;
             self.owned.push(f);
             let lo = p * PAGE;
-            if lo < data.len() {
-                let n = (data.len() - lo).min(PAGE);
-                // SAFETY: f is a private frame and n <= PAGE.
+            // the part of the data that falls into this page, as offsets into the range
+            let (from, to) = (lo.max(at), (lo + PAGE).min(at + data.len()));
+            if from < to {
+                let part = &data[from - at..to - at];
+                // SAFETY: f is a private frame and part ends at or before the end of the page.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(lo),
-                        phys_to_virt(f) as *mut u8,
-                        n,
+                        part.as_ptr(),
+                        (phys_to_virt(f) + (from - lo)) as *mut u8,
+                        part.len(),
                     )
                 };
             }
@@ -413,7 +427,8 @@ impl AddrSpace {
 
     /// Copies len bytes from user memory; fails unless every page is mapped for EL0.
     pub fn read(&self, va: usize, len: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
         let mut cur = va;
         let end = va.checked_add(len)?;
         while cur < end {

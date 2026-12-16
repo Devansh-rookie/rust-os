@@ -349,6 +349,7 @@ fn user_selftest() {
     sandbox_selftest();
     primitives_selftest();
     confinement_selftest();
+    exec_selftest();
     settle();
     assert_eq!(
         mm::frame::free_count(),
@@ -569,6 +570,82 @@ fn confinement_selftest() {
     );
     settle();
     println!("selftest: confinement OK (a program started by a confined process is confined)");
+}
+
+/// Programs started from bytes in memory, checked from EL0 by exec-probe: once as a system process
+/// (which starts its own unprivileged half) and once confined, under a utility's name.
+fn exec_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    let id = proc::spawn_demo("exec-probe").unwrap_or_else(|e| panic!("spawn exec-probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + 30_000,
+            "the exec probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    settle();
+    // the probe and its unprivileged half; what they start from memory never exits with 0
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + 2,
+        "the exec probe failed (see its output above)"
+    );
+    let (read, write) = pipe::create().expect("pipe");
+    let image = proc::find_program("exec-probe").expect("embedded test program");
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
+    let cap = ipc::Cap {
+        obj: ipc::Obj::Pipe(write),
+        rights: ipc::R_SEND,
+        badge: 0,
+    };
+    proc::spawn_elf(
+        "true",
+        image,
+        alloc::vec![cap],
+        &blob[..n],
+        sched::Origin::Kernel,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("spawn the confined exec probe: {e}"));
+    let t1 = desktop::uptime_ms();
+    let mut verdict = [0u8; 1];
+    loop {
+        match pipe::try_read(&read, &mut verdict) {
+            pipe::Poll::Data(_) => break,
+            pipe::Poll::Eof => panic!("the confined exec probe ended without a verdict"),
+            pipe::Poll::Empty => {}
+        }
+        assert!(
+            desktop::uptime_ms() < t1 + 10_000,
+            "the confined exec probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        verdict[0], b'y',
+        "a program a confined process starts from memory is not confined"
+    );
+    drop(read);
+    settle();
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the exec probe leaked frames"
+    );
+    println!(
+        "selftest: programs from memory OK (hostile images refused, no system class or names, uid, network, confinement, job limits)"
+    );
 }
 
 /// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the

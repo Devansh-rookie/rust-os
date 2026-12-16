@@ -13,6 +13,24 @@ pub const MAX_ARGS: usize = 32;
 /// Most bytes of the blob, counting every terminating NUL.
 pub const MAX_BYTES: usize = 1024;
 
+/// Largest program file the kernel starts from a caller's memory (and so the largest the shell
+/// `run`s from the filesystem).
+pub const MAX_IMAGE: usize = 1024 * 1024;
+/// Longest path a program can be started under.
+pub const MAX_PATH: usize = 128;
+
+/// The name of a process started from a file: its first argument, which must be an absolute path.
+///
+/// The kernel gives some names a meaning (system programs, utilities, the file service's hold on
+/// the disk). Those are names of embedded programs and never contain a `/`, so requiring the
+/// leading `/` here is what keeps a program from a file from claiming any of them. Control
+/// characters are refused because the name is printed in kernel messages.
+pub fn image_name<'a>(args: &Args<'a>) -> Option<&'a str> {
+    let name = args.get(0)?;
+    let ok = name.starts_with('/') && name.len() <= MAX_PATH && !name.chars().any(char::is_control);
+    ok.then_some(name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsError {
     /// More than [MAX_ARGS] arguments.
@@ -207,6 +225,42 @@ mod tests {
         // sixteen empty arguments is fine, seventeen is not
         assert!(parse(&[0; MAX_ARGS]).is_ok());
         assert_eq!(parse(&[0; MAX_ARGS + 1]), Err(ArgsError::TooMany));
+    }
+
+    #[test]
+    fn a_program_from_a_file_is_named_by_an_absolute_path() {
+        let name = |a: &[&str]| {
+            let b = enc(a);
+            image_name(&parse(&b).unwrap()).map(String::from)
+        };
+        assert_eq!(name(&["/bin/x", "-v"]).as_deref(), Some("/bin/x"));
+        // no name an embedded program could have
+        for n in [
+            "vfsd",
+            "authd",
+            "ls",
+            "kill-race",
+            "bin/x",
+            "./vfsd",
+            "",
+            " /x",
+        ] {
+            assert_eq!(name(&[n]), None, "{n:?}");
+        }
+        assert_eq!(name(&[]), None);
+        for n in [
+            "/a\nselftest: OK",
+            "/a\rb",
+            "/a\x1b[2J",
+            "/a\x7f",
+            "/a\u{9b}",
+        ] {
+            assert_eq!(name(&[n]), None, "{n:?}");
+        }
+        let longest = std::format!("/{}", "a".repeat(MAX_PATH - 1));
+        assert_eq!(name(&[longest.as_str()]).as_deref(), Some(longest.as_str()));
+        let over = std::format!("/{}", "a".repeat(MAX_PATH));
+        assert_eq!(name(&[over.as_str()]), None);
     }
 
     #[test]

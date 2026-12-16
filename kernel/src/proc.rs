@@ -2,8 +2,10 @@
 use crate::mm::uspace::{AddrSpace, Perm, USER_BASE};
 use crate::sched;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::global_asm;
+use sandbox::quota::{Charge, Meter};
 
 /// 128 KiB: the filesystem (ffs) keeps several 4 KiB blocks on the stack at once.
 pub const STACK_PAGES: usize = 32;
@@ -219,12 +221,11 @@ pub fn spawn_elf(
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
+    let hold = hold_image(origin, elf.pages() as usize + STACK_PAGES)?;
     let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     for seg in elf.segments() {
         let va = seg.vaddr as usize & !0xfff;
         let off = seg.vaddr as usize & 0xfff;
-        let mut buf: Vec<u8> = alloc::vec![0; off];
-        buf.extend_from_slice(seg.file);
         let perm = if seg.executable() {
             Perm::ReadExec
         } else if seg.writable() {
@@ -233,7 +234,7 @@ pub fn spawn_elf(
             Perm::ReadOnly
         };
         space
-            .map_new(va, off + seg.mem_size as usize, perm, &buf)
+            .map_new_at(va, off + seg.mem_size as usize, perm, off, seg.file)
             .map_err(SpawnError::Map)?;
         if seg.executable() {
             sync_icache(&space, va, off + seg.mem_size as usize);
@@ -254,6 +255,8 @@ pub fn spawn_elf(
         (at, (at, args.len()))
     };
     let image_pages = space.owned_pages();
+    // the scheduler charges the exact size, page tables included, to the child's job
+    drop(hold);
     sched::spawn_user(
         name,
         space,
@@ -269,6 +272,26 @@ pub fn spawn_elf(
         origin,
     )
     .map_err(spawn_fail)
+}
+
+/// Charges an image to the calling process's job while it is being built. How large it is comes
+/// from the file, which an unprivileged caller may have written, so its frames must not be taken
+/// first and counted afterwards. A system process starts each child in a job of its own, which the
+/// scheduler charges when it creates the child.
+fn hold_image(
+    origin: sched::Origin,
+    pages: usize,
+) -> Result<Option<Charge<Arc<Meter>>>, SpawnError> {
+    if origin == sched::Origin::Kernel {
+        return Ok(None);
+    }
+    let (class, meter) = sched::with_current(|t| (t.ident.class, t.meter.clone()));
+    if class == sandbox::Class::System {
+        return Ok(None);
+    }
+    Charge::new(meter, pages, crate::mm::frame::free_count(), true)
+        .map(Some)
+        .map_err(SpawnError::Quota)
 }
 
 /// ELF programs built from userland/ and embedded in the kernel image.
@@ -423,6 +446,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
     (
         "args-demo",
         include_bytes!(concat!(env!("OUT_DIR"), "/args-demo.elf")),
+    ),
+    (
+        "exec-probe",
+        include_bytes!(concat!(env!("OUT_DIR"), "/exec-probe.elf")),
     ),
     (
         "installer",

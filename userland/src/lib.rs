@@ -43,6 +43,7 @@ pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
 pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_RECV_REPLY: u64 = 32;
+pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -605,6 +606,35 @@ pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
         Ok(n) => spawn_blob(name, cap, mask, &blob[..n]),
         Err(_) => -22, // EINVAL
     }
+}
+
+/// Starts a program from the bytes of an executable file, as [spawn_args] starts an embedded one.
+/// `argv[0]` must be the file's absolute path; it is also the new process's name.
+pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(argv, &mut blob) {
+        Ok(n) => spawn_image_raw(
+            image.as_ptr() as u64,
+            image.len() as u64,
+            &blob[..n],
+            cap,
+            mask,
+        ),
+        Err(_) => -22, // EINVAL
+    }
+}
+
+/// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for
+/// tests of hostile values).
+pub fn spawn_image_raw(ptr: u64, len: u64, blob: &[u8], cap: u64, mask: u64) -> i64 {
+    let r: u64;
+    // SAFETY: svc into the kernel with six arguments; the kernel validates both buffers.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_SPAWN_IMAGE, inlateout("x0") ptr => r, in("x1") len,
+             in("x2") blob.as_ptr() as u64, in("x3") blob.len() as u64, in("x4") cap,
+             in("x5") mask, options(nostack));
+    }
+    r as i64
 }
 
 /// Spawn with a raw argument blob (for tests that send malformed ones); empty means no arguments.

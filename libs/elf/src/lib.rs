@@ -50,6 +50,14 @@ impl<'a> Elf<'a> {
     pub fn segments(&self) -> impl Iterator<Item = &Segment<'a>> {
         self.segs[..self.count].iter().flatten()
     }
+
+    /// Pages the loadable segments occupy once mapped (no two share a page), for charging them to a
+    /// quota before any of them is allocated. Page tables are not included.
+    pub fn pages(&self) -> u64 {
+        self.segments()
+            .map(|s| (s.vaddr + s.mem_size).div_ceil(0x1000) - s.vaddr / 0x1000)
+            .sum()
+    }
 }
 
 /// n bytes at offset o; an offset so large that o + n overflows is out of range, not a wrap-around.
@@ -269,6 +277,88 @@ mod tests {
         assert_eq!(parse(&e, LO, HI).err(), Some(Error::TooShort));
         e[32..40].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
         assert_eq!(parse(&e, LO, HI).err(), Some(Error::TooShort));
+    }
+
+    #[test]
+    fn pages_counts_every_page_a_segment_touches() {
+        let e = build(
+            LO,
+            &[
+                (LO, 0x1000, PF_R | PF_X, &[0; 4]),
+                (LO + 0x1ff0, 0x20, PF_R, &[0; 4]), // straddles a boundary: two pages
+                (LO + 0x4000, 0x5001, PF_R | PF_W, &[1]),
+            ],
+        );
+        assert_eq!(parse(&e, LO, HI).unwrap().pages(), 1 + 2 + 6);
+    }
+
+    #[test]
+    fn every_truncation_is_refused() {
+        let e = build(
+            LO,
+            &[
+                (LO, 0x1000, PF_R | PF_X, &[7; 40]),
+                (LO + 0x1000, 0x1000, PF_R | PF_W, &[1; 24]),
+            ],
+        );
+        for n in 0..e.len() {
+            assert!(
+                parse(&e[..n], LO, HI).is_err(),
+                "accepted {n} of {} bytes",
+                e.len()
+            );
+        }
+        assert!(parse(&e, LO, HI).is_ok());
+    }
+
+    #[test]
+    fn overlapping_segments_are_refused_in_any_order() {
+        let code = (LO, 0x1000, PF_R | PF_X, &[0u8; 4][..]);
+        for other in [
+            (LO, 0x1000, PF_R, &[0u8; 4][..]),                // the same range
+            (LO + 0xfff, 1, PF_R | PF_W, &[0u8; 1][..]),      // the same page, last byte
+            (LO + 0x800, 0x4000, PF_R | PF_W, &[0u8; 4][..]), // starts inside
+        ] {
+            for segs in [[code, other], [other, code]] {
+                assert_eq!(parse(&build(LO, &segs), LO, HI).err(), Some(Error::Overlap));
+            }
+        }
+        // a segment that encloses an earlier one
+        let inner = (LO + 0x2000, 0x1000, PF_R, &[0u8; 4][..]);
+        let outer = (LO + 0x1000, 0x4000, PF_R | PF_X, &[0u8; 4][..]);
+        assert_eq!(
+            parse(&build(LO + 0x1000, &[inner, outer]), LO, HI).err(),
+            Some(Error::Overlap)
+        );
+    }
+
+    #[test]
+    fn huge_header_fields_are_refused() {
+        let ok = build(LO, &[(LO, 0x1000, PF_R | PF_X, &[0; 4])]);
+        let with = |at: usize, v: &[u8]| {
+            let mut e = ok.clone();
+            e[at..at + v.len()].copy_from_slice(v);
+            parse(&e, LO, HI).err()
+        };
+        let p = 64; // the program header
+        let max = u64::MAX.to_le_bytes();
+        assert_eq!(with(54, &u16::MAX.to_le_bytes()), Some(Error::BadHeader)); // phentsize
+        assert_eq!(with(56, &u16::MAX.to_le_bytes()), Some(Error::BadHeader)); // phnum
+        assert_eq!(with(56, &0u16.to_le_bytes()), Some(Error::BadHeader));
+        assert_eq!(with(56, &64u16.to_le_bytes()), Some(Error::TooShort)); // more headers than bytes
+        assert_eq!(with(p + 8, &max), Some(Error::BadHeader)); // p_offset + p_filesz overflows
+        assert_eq!(
+            with(p + 8, &(1u64 << 62).to_le_bytes()),
+            Some(Error::TooShort)
+        );
+        assert_eq!(with(p + 16, &max), Some(Error::OutOfWindow)); // p_vaddr
+        assert_eq!(with(p + 32, &max), Some(Error::BadHeader)); // p_filesz > p_memsz
+        assert_eq!(with(p + 40, &max), Some(Error::OutOfWindow)); // p_memsz
+        assert_eq!(
+            with(p + 40, &(HI - LO + 1).to_le_bytes()),
+            Some(Error::OutOfWindow)
+        );
+        assert_eq!(with(24, &max), Some(Error::BadEntry)); // e_entry
     }
 
     #[test]
