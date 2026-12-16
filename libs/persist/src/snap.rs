@@ -33,6 +33,8 @@ pub enum DecodeError {
     BadTag(u8),
     BadString,
     TooManySlots,
+    /// The node table the snapshot declares does not fit in memory.
+    OutOfMemory,
     Tree(RestoreError),
 }
 
@@ -158,7 +160,11 @@ pub fn decode(data: &[u8], capacity: usize) -> Result<(Vfs, u64), DecodeError> {
         let n = r.u16()? as usize;
         prot.push(r.string(n)?);
     }
-    let mut nodes: Vec<Option<Node>> = Vec::with_capacity(slots as usize);
+    // the count comes from the disk: an allocation it asks for may fail
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    nodes
+        .try_reserve_exact(slots as usize)
+        .map_err(|_| DecodeError::OutOfMemory)?;
     for _ in 0..slots {
         let tag = r.u8()?;
         if tag == 0 {
