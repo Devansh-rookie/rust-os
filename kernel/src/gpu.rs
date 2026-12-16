@@ -1,7 +1,7 @@
 //! virtio-gpu (2D) driver: lets the host window drive the guest resolution (resize / fullscreen).
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
-use crate::virtio::{self, Transport};
-use core::sync::atomic::{Ordering, fence};
+use crate::virtio::{self, Queue, Transport};
+use virtq::Buf;
 
 const QN: usize = 8;
 const OK_NODATA: u32 = 0x1100;
@@ -10,9 +10,8 @@ const FORMAT_B8G8R8X8: u32 = 2; // memory bytes B,G,R,X = u32 0x00RRGGBB on litt
 
 pub struct Gpu {
     t: Transport,
-    ring: usize,
+    q: Queue<QN>,
     cmd: usize,
-    avail_idx: u16,
     /// The resource the scanout shows (0 before the first successful mode set).
     res: u32,
     /// Id for the next resource. Ids are not reused, also not after a failed mode set.
@@ -23,17 +22,13 @@ impl Gpu {
     pub fn init() -> Option<Gpu> {
         let base = *virtio::find(16).first()?;
         let t = Transport::begin(base)?;
-        let mem_pa = frame::alloc_contig(3)?; // 2 pages of rings + 1 page of command buffers
-        let mem = phys_to_virt(mem_pa);
-        if !t.setup_queue(0, QN, mem_pa) {
-            return None;
-        }
+        let cmd = phys_to_virt(frame::alloc_contig(1)?);
+        let q = t.queue::<QN>(0).ok()?;
         t.driver_ok();
         Some(Gpu {
             t,
-            ring: mem,
-            cmd: mem + 8192,
-            avail_idx: 0,
+            q,
+            cmd,
             res: 0,
             next_res: 1,
         })
@@ -49,51 +44,48 @@ impl Gpu {
     }
 
     /// True when the device has answered every request sent so far. A request that timed out
-    /// still owns the command page, and its late answer must not pass for the answer to a newer one.
-    fn idle(&self) -> bool {
-        fence(Ordering::SeqCst);
-        // SAFETY: reading the used ring index the device updates.
-        let idx = unsafe { ((self.ring + 4096 + 2) as *const u16).read_volatile() };
-        // the response may only be read after the index
-        fence(Ordering::Acquire);
-        idx == self.avail_idx
+    /// still owns the command page, and its late answer must not pass for the answer to a newer one:
+    /// it is taken off the queue here and dropped.
+    fn idle(&mut self) -> bool {
+        if self.q.outstanding() != 0 {
+            let Ok(Some(_)) = self.q.pop() else {
+                return false;
+            };
+            self.t.ack_interrupts();
+        }
+        self.q.fault().is_none() && self.q.outstanding() == 0
     }
 
     /// Sends the request currently built in the command page and waits for the response type.
     fn submit(&mut self, req_len: usize, resp_len: usize) -> Option<u32> {
         let resp = self.cmd + 2048;
-        // SAFETY: ring and cmd pages are private to this driver; indices stay inside the rings.
-        unsafe {
-            core::ptr::write_bytes(resp as *mut u8, 0, resp_len);
-            let d0 = self.ring as *mut u8;
-            (d0 as *mut u64).write_volatile(virt_to_phys(self.cmd) as u64);
-            (d0.add(8) as *mut u32).write_volatile(req_len as u32);
-            (d0.add(12) as *mut u16).write_volatile(1); // NEXT
-            (d0.add(14) as *mut u16).write_volatile(1);
-            let d1 = d0.add(16);
-            (d1 as *mut u64).write_volatile(virt_to_phys(resp) as u64);
-            (d1.add(8) as *mut u32).write_volatile(resp_len as u32);
-            (d1.add(12) as *mut u16).write_volatile(2); // WRITE
-            (d1.add(14) as *mut u16).write_volatile(0);
-            let avail = self.ring + QN * 16;
-            ((avail + 4 + (self.avail_idx as usize % QN) * 2) as *mut u16).write_volatile(0);
-            self.avail_idx = self.avail_idx.wrapping_add(1);
-            fence(Ordering::SeqCst);
-            ((avail + 2) as *mut u16).write_volatile(self.avail_idx);
-        }
+        // SAFETY: the command page is private to this driver, and the device has answered every
+        // earlier request (header), so it is not writing here.
+        unsafe { core::ptr::write_bytes(resp as *mut u8, 0, resp_len) };
+        let chain = [
+            Buf::readable(virt_to_phys(self.cmd) as u64, req_len as u32),
+            Buf::writable(virt_to_phys(resp) as u64, resp_len as u32),
+        ];
+        self.q.add(0, &chain).ok()?;
         self.t.notify(0);
         for _ in 0..50_000_000u32 {
-            if self.idle() {
-                self.t.ack_interrupts();
-                return Some(self.get32(2048));
+            match self.q.pop() {
+                Ok(Some(_)) => {
+                    self.t.ack_interrupts();
+                    return Some(self.get32(2048));
+                }
+                Ok(None) => core::hint::spin_loop(),
+                Err(_) => {
+                    self.t.ack_interrupts();
+                    break;
+                }
             }
-            core::hint::spin_loop();
         }
         None
     }
 
     /// Starts building a request in the command page. None while an earlier request is unanswered.
-    fn header(&self, req_len: usize, ty: u32) -> Option<()> {
+    fn header(&mut self, req_len: usize, ty: u32) -> Option<()> {
         if !self.idle() {
             return None;
         }

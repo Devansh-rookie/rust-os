@@ -45,7 +45,7 @@ jobs:
         with: { components: "miri,rust-src" }
       - name: Host tests under Miri
         env: { MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-ignore-leaks" }
-        run: cargo +nightly miri test -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver
+        run: cargo +nightly miri test -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver -p virtq
   # Boot tests: image profile x which virtio devices are present. A missing device is a named variant with
   # the kernel's explicit SKIPPED line, never a silent skip; a missing host tool fails the job.
   # No `needs: check`: a lint failure must not hide whether the OS still boots.

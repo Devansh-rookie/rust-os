@@ -8,7 +8,7 @@
 //! Request validation, status mapping and the 4096-byte block adapter live in the host-tested
 //! `blkdev` crate; this file only moves requests across the virtqueue.
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
-use crate::virtio::{self, Transport};
+use crate::virtio::{self, Queue, QueueError, Transport};
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::{format, string::String};
@@ -16,7 +16,8 @@ use blkdev::{
     BLOCK_SIZE, BlkError, Block4k, BlockDevice, Geometry, SECTOR_SIZE, T_FLUSH, T_IN, T_OUT,
     request_header, status_to_result,
 };
-use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use virtq::Buf;
 
 const DEVICE_ID: u32 = 2;
 const QN: usize = 8;
@@ -41,9 +42,6 @@ fn sleep_tick() {
     crate::sched::sleep_tick_uninterruptible();
 }
 
-const DESC_NEXT: u16 = 1;
-const DESC_WRITE: u16 = 2;
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum InitError {
     /// No virtio-mmio slot holds a block device.
@@ -60,15 +58,10 @@ pub enum InitError {
 pub struct BlockDev {
     t: Transport,
     geo: Geometry,
-    ring: usize,
+    q: Queue<QN>,
     /// request header at +0 (16 bytes), status byte at +16
     io: usize,
     bounce: usize,
-    last_used: u16,
-    avail_idx: u16,
-    /// A request was handed to the device and its completion has not been seen yet.
-    in_flight: bool,
-    broken: bool,
 }
 
 impl BlockDev {
@@ -83,11 +76,11 @@ impl BlockDev {
         if capacity_sectors == 0 {
             return Err(InitError::ZeroCapacity);
         }
-        let mem_pa = frame::alloc_contig(3 + BOUNCE_PAGES).ok_or(InitError::NoMemory)?;
-        let mem = phys_to_virt(mem_pa);
-        if !t.setup_queue(0, QN, mem_pa) {
-            return Err(InitError::Queue);
-        }
+        let mem = phys_to_virt(frame::alloc_contig(1 + BOUNCE_PAGES).ok_or(InitError::NoMemory)?);
+        let q = t.queue::<QN>(0).map_err(|e| match e {
+            QueueError::NoMemory => InitError::NoMemory,
+            QueueError::Unsupported => InitError::Queue,
+        })?;
         t.driver_ok();
         Ok(BlockDev {
             t,
@@ -97,18 +90,19 @@ impl BlockDev {
                 read_only: offered & F_RO != 0,
                 flush: accepted & F_FLUSH != 0,
             },
-            ring: mem,
-            io: mem + 8192,
-            bounce: mem + 12288,
-            last_used: 0,
-            avail_idx: 0,
-            in_flight: false,
-            broken: false,
+            q,
+            io: mem,
+            bounce: mem + 4096,
         })
     }
 
     pub fn geometry(&self) -> Geometry {
         self.geo
+    }
+
+    /// A request was handed to the device and its completion has not been seen yet.
+    fn in_flight(&self) -> bool {
+        self.q.outstanding() != 0
     }
 
     /// Runs one request to completion. `data` is the byte count in the bounce buffer
@@ -131,10 +125,10 @@ impl BlockDev {
     /// Makes sure the queue and the bounce buffer are ours: a request that timed out earlier has
     /// to finish first. The queue is notified again, in case the device never saw that request.
     fn settle(&mut self) -> Result<(), BlkError> {
-        if self.broken {
+        if self.q.fault().is_some() {
             return Err(BlkError::DeviceBroken);
         }
-        if self.in_flight {
+        if self.in_flight() {
             self.t.notify(0);
             // its status is dropped: that caller was already told Timeout
             self.wait_done(STALE_WAIT_MS)?;
@@ -153,61 +147,45 @@ impl BlockDev {
         self.settle()?;
         let status = self.io + 16;
         let hdr = request_header(ty, sector);
-        // SAFETY: ring, io and bounce are private frames owned by this driver; descriptors 0..3 and
-        // avail slots are inside the QN-entry rings; the device only sees them after the fence below.
+        // SAFETY: the io frame is private to this driver, and no request is in flight (settle), so
+        // the device is not using it.
         unsafe {
             core::ptr::copy_nonoverlapping(hdr.as_ptr(), self.io as *mut u8, hdr.len());
             (status as *mut u8).write_volatile(STATUS_PENDING);
-            let desc = |i: usize, addr: usize, len: usize, flags: u16, next: u16| {
-                let d = (self.ring + i * 16) as *mut u8;
-                (d as *mut u64).write_volatile(virt_to_phys(addr) as u64); // the device wants a physical address
-                (d.add(8) as *mut u32).write_volatile(len as u32);
-                (d.add(12) as *mut u16).write_volatile(flags);
-                (d.add(14) as *mut u16).write_volatile(next);
-            };
-            if data > 0 {
-                desc(0, self.io, hdr.len(), DESC_NEXT, 1);
-                let f = DESC_NEXT | if device_writes { DESC_WRITE } else { 0 };
-                desc(1, self.bounce, data, f, 2);
-                desc(2, status, 1, DESC_WRITE, 0);
-            } else {
-                desc(0, self.io, hdr.len(), DESC_NEXT, 1);
-                desc(1, status, 1, DESC_WRITE, 0);
-            }
-            let avail = self.ring + QN * 16;
-            ((avail + 4 + (self.avail_idx as usize % QN) * 2) as *mut u16).write_volatile(0);
-            self.avail_idx = self.avail_idx.wrapping_add(1);
-            fence(Ordering::SeqCst);
-            ((avail + 2) as *mut u16).write_volatile(self.avail_idx);
         }
-        self.in_flight = true;
-        Ok(())
+        // the device wants physical addresses
+        let pa = |va: usize| virt_to_phys(va) as u64;
+        let header = Buf::readable(pa(self.io), hdr.len() as u32);
+        let status = Buf::writable(pa(status), 1);
+        let added = if data > 0 {
+            let bounce = Buf {
+                addr: pa(self.bounce),
+                len: data as u32,
+                device_writes,
+            };
+            self.q.add(0, &[header, bounce, status])
+        } else {
+            self.q.add(0, &[header, status])
+        };
+        // the queue is empty, so this only fails when the device has broken the protocol
+        added.map_err(|_| BlkError::DeviceBroken)
     }
 
     /// Waits until the device has finished the request on the queue, at most `timeout_ms`.
     fn wait_done(&mut self, timeout_ms: u64) -> Result<(), BlkError> {
-        let used = self.ring + 4096;
         let t0 = crate::desktop::uptime_ms();
         loop {
-            fence(Ordering::SeqCst);
-            // SAFETY: reading the used ring the device updates in our queue memory.
-            let idx = unsafe { ((used + 2) as *const u16).read_volatile() };
-            if idx != self.last_used {
-                // the entry, the status and the data may only be read after the index
-                fence(Ordering::Acquire);
-                // SAFETY: slot index is masked into the QN-entry used ring.
-                let id = unsafe {
-                    ((used + 4 + (self.last_used as usize % QN) * 8) as *const u32).read_volatile()
-                };
-                self.last_used = self.last_used.wrapping_add(1);
-                self.in_flight = false;
-                self.t.ack_interrupts();
-                if id != 0 {
-                    // we only ever submit head 0: anything else means the device is not behaving
-                    self.broken = true;
+            // the length in the completion is ignored: legacy devices may report it wrong
+            match self.q.pop() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    self.t.ack_interrupts();
+                    return Ok(());
+                }
+                Err(_) => {
+                    self.t.ack_interrupts();
                     return Err(BlkError::DeviceBroken);
                 }
-                return Ok(());
             }
             let waited = crate::desktop::uptime_ms() - t0;
             if waited >= timeout_ms {
@@ -272,9 +250,9 @@ fn timeout_selftest(dev: &mut BlockDev) -> Result<(), BlkError> {
     let mut sec = [0u8; SECTOR_SIZE];
     dev.start(T_IN, 0, SECTOR_SIZE, true)?;
     assert_eq!(dev.wait_done(30), Err(BlkError::Timeout));
-    assert!(dev.in_flight);
+    assert!(dev.in_flight());
     dev.read(0, &mut sec)?;
-    assert!(!dev.in_flight);
+    assert!(!dev.in_flight());
     crate::println!("selftest: virtio-blk timeout OK (a timed-out request left the disk usable)");
     Ok(())
 }
