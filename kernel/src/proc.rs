@@ -55,7 +55,13 @@ enter_user:
     mov     x29, xzr
     mov     x30, xzr
     eret
+"#
+);
 
+// The raw programs of the boot self-test.
+#[cfg(feature = "selftest")]
+global_asm!(
+    r#"
     .section .rodata.user, "a"
     .balign 16
     .global user_hello_start
@@ -106,11 +112,17 @@ user_badwrite_end:
 
 unsafe extern "C" {
     fn enter_user(entry: usize, user_sp: usize, kstack_top: usize, a0: usize, a1: usize) -> !;
+    #[cfg(feature = "selftest")]
     static user_hello_start: u8;
+    #[cfg(feature = "selftest")]
     static user_hello_end: u8;
+    #[cfg(feature = "selftest")]
     static user_badread_start: u8;
+    #[cfg(feature = "selftest")]
     static user_badread_end: u8;
+    #[cfg(feature = "selftest")]
     static user_badwrite_start: u8;
+    #[cfg(feature = "selftest")]
     static user_badwrite_end: u8;
 }
 
@@ -157,6 +169,7 @@ impl core::fmt::Display for SpawnError {
 }
 
 /// Builds an address space containing the code (RX at USER_BASE) and a stack, and starts it.
+#[cfg(feature = "selftest")]
 pub fn spawn_code(name: &str, code: &[u8]) -> Result<u32, SpawnError> {
     let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     space
@@ -326,6 +339,7 @@ macro_rules! util_programs {
 /// The utility programs (see [utilspec::UTILITIES], which must list the same names).
 /// Checks that the embedded utility programs are exactly the ones `utilspec` names (the shell and the
 /// kernel's confinement rule use that list).
+#[cfg(feature = "selftest")]
 pub fn assert_utilities() {
     for name in utilspec::UTILITIES {
         assert!(
@@ -348,6 +362,10 @@ static UTIL_PROGRAMS: [(&str, &[u8]); 21] = util_programs!(
 
 /// Looks a program up by name: the embedded set, then the utilities.
 pub fn find_program(name: &str) -> Option<&'static [u8]> {
+    #[cfg(feature = "selftest")]
+    if let Some((_, d)) = TEST_PROGRAMS.iter().find(|(n, _)| *n == name) {
+        return Some(*d);
+    }
     PROGRAMS
         .iter()
         .chain(UTIL_PROGRAMS.iter())
@@ -355,179 +373,66 @@ pub fn find_program(name: &str) -> Option<&'static [u8]> {
         .map(|(_, d)| *d)
 }
 
-pub static PROGRAMS: &[(&str, &[u8])] = &[
-    (
-        "hello",
-        include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf")),
-    ),
-    (
-        "ptrcheck",
-        include_bytes!(concat!(env!("OUT_DIR"), "/ptrcheck.elf")),
-    ),
-    (
-        "init",
-        include_bytes!(concat!(env!("OUT_DIR"), "/init.elf")),
-    ),
-    (
-        "ipc-demo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/ipc-demo.elf")),
-    ),
-    (
-        "crasher",
-        include_bytes!(concat!(env!("OUT_DIR"), "/crasher.elf")),
-    ),
-    (
-        "svc-ok",
-        include_bytes!(concat!(env!("OUT_DIR"), "/svc-ok.elf")),
-    ),
-    (
-        "svc-dep",
-        include_bytes!(concat!(env!("OUT_DIR"), "/svc-dep.elf")),
-    ),
-    (
-        "svc-late",
-        include_bytes!(concat!(env!("OUT_DIR"), "/svc-late.elf")),
-    ),
-    (
-        "svc-orphan",
-        include_bytes!(concat!(env!("OUT_DIR"), "/svc-orphan.elf")),
-    ),
-    (
-        "spin",
-        include_bytes!(concat!(env!("OUT_DIR"), "/spin.elf")),
-    ),
-    (
-        "timeouts",
-        include_bytes!(concat!(env!("OUT_DIR"), "/timeouts.elf")),
-    ),
-    (
-        "vfsd",
-        include_bytes!(concat!(env!("OUT_DIR"), "/vfsd.elf")),
-    ),
-    ("sh", include_bytes!(concat!(env!("OUT_DIR"), "/sh.elf"))),
-    (
-        "sh-demo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/sh-demo.elf")),
-    ),
-    (
-        "wmdemo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/wmdemo.elf")),
-    ),
-    (
-        "vfs-demo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-demo.elf")),
-    ),
-    (
-        "vfs-client",
-        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-client.elf")),
-    ),
-    (
-        "vfs-client2",
-        include_bytes!(concat!(env!("OUT_DIR"), "/vfs-client2.elf")),
-    ),
-    (
-        "segv",
-        include_bytes!(concat!(env!("OUT_DIR"), "/segv.elf")),
-    ),
-    (
-        "stress",
-        include_bytes!(concat!(env!("OUT_DIR"), "/stress.elf")),
-    ),
-    (
-        "stress-worker",
-        include_bytes!(concat!(env!("OUT_DIR"), "/stress-worker.elf")),
-    ),
-    (
-        "blocker-recv",
-        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-recv.elf")),
-    ),
-    (
-        "blocker-send",
-        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-send.elf")),
-    ),
-    (
-        "capfill",
-        include_bytes!(concat!(env!("OUT_DIR"), "/capfill.elf")),
-    ),
-    (
-        "ping",
-        include_bytes!(concat!(env!("OUT_DIR"), "/ping.elf")),
-    ),
-    (
-        "contest",
-        include_bytes!(concat!(env!("OUT_DIR"), "/contest.elf")),
-    ),
-    (
-        "blocker-console",
-        include_bytes!(concat!(env!("OUT_DIR"), "/blocker-console.elf")),
-    ),
-    (
-        "argcheck",
-        include_bytes!(concat!(env!("OUT_DIR"), "/argcheck.elf")),
-    ),
-    (
-        "args-demo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/args-demo.elf")),
-    ),
-    (
-        "exec-probe",
-        include_bytes!(concat!(env!("OUT_DIR"), "/exec-probe.elf")),
-    ),
-    (
-        "heap-probe",
-        include_bytes!(concat!(env!("OUT_DIR"), "/heap-probe.elf")),
-    ),
-    (
-        "installer",
-        include_bytes!(concat!(env!("OUT_DIR"), "/installer.elf")),
-    ),
-    (
-        "authd",
-        include_bytes!(concat!(env!("OUT_DIR"), "/authd.elf")),
-    ),
-    (
-        "login",
-        include_bytes!(concat!(env!("OUT_DIR"), "/login.elf")),
-    ),
-    (
-        "login-demo",
-        include_bytes!(concat!(env!("OUT_DIR"), "/login-demo.elf")),
-    ),
-    (
-        "deskd",
-        include_bytes!(concat!(env!("OUT_DIR"), "/deskd.elf")),
-    ),
-    (
-        "echo-server",
-        include_bytes!(concat!(env!("OUT_DIR"), "/echo-server.elf")),
-    ),
-    (
-        "echo-client",
-        include_bytes!(concat!(env!("OUT_DIR"), "/echo-client.elf")),
-    ),
-    (
-        "sandbox-probe",
-        include_bytes!(concat!(env!("OUT_DIR"), "/sandbox-probe.elf")),
-    ),
-    (
-        "escape",
-        include_bytes!(concat!(env!("OUT_DIR"), "/escape.elf")),
-    ),
-    (
-        "netcheck",
-        include_bytes!(concat!(env!("OUT_DIR"), "/netcheck.elf")),
-    ),
-    ("nc", include_bytes!(concat!(env!("OUT_DIR"), "/nc.elf"))),
-    (
-        "host",
-        include_bytes!(concat!(env!("OUT_DIR"), "/host.elf")),
-    ),
-    (
-        "wget",
-        include_bytes!(concat!(env!("OUT_DIR"), "/wget.elf")),
-    ),
-];
+macro_rules! programs {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".elf")) as &[u8])),*]
+    };
+}
 
+/// The programs of the product image. kernel/build.rs builds exactly these (and the utilities).
+pub static PROGRAMS: &[(&str, &[u8])] = programs!(
+    "vfsd",
+    "sh",
+    "ping",
+    "installer",
+    "authd",
+    "login",
+    "login-demo",
+    "deskd",
+    "nc",
+    "host",
+    "wget",
+);
+
+/// The programs that only the boot self-tests run.
+#[cfg(feature = "selftest")]
+static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
+    "hello",
+    "ptrcheck",
+    "init",
+    "ipc-demo",
+    "crasher",
+    "svc-ok",
+    "svc-dep",
+    "svc-late",
+    "svc-orphan",
+    "spin",
+    "timeouts",
+    "sh-demo",
+    "wmdemo",
+    "vfs-demo",
+    "vfs-client",
+    "vfs-client2",
+    "segv",
+    "stress",
+    "stress-worker",
+    "blocker-recv",
+    "blocker-send",
+    "capfill",
+    "contest",
+    "blocker-console",
+    "argcheck",
+    "args-demo",
+    "exec-probe",
+    "heap-probe",
+    "echo-server",
+    "echo-client",
+    "sandbox-probe",
+    "escape",
+    "netcheck",
+);
+
+#[cfg(feature = "selftest")]
 fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
     // SAFETY: start/end delimit a block of code placed in .rodata by the assembler above.
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
@@ -538,14 +443,16 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
 /// shell), and the two boot tests of the console read get it to read with. A program of the same
 /// name that a process starts gets nothing from here.
 fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
-    match which {
-        "login-demo" | "contest" | "blocker-console" => alloc::vec![crate::ipc::Cap {
-            obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
-            rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
-            badge: 0,
-        }],
-        _ => Vec::new(),
+    let console = which == "login-demo"
+        || (cfg!(feature = "selftest") && matches!(which, "contest" | "blocker-console"));
+    if !console {
+        return Vec::new();
     }
+    alloc::vec![crate::ipc::Cap {
+        obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
+        rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
+        badge: 0,
+    }]
 }
 
 /// Starts an embedded ELF program with arguments.
@@ -564,6 +471,7 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
 }
 
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
+#[cfg(feature = "selftest")]
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some(data) = find_program(which) {
         return spawn_elf(

@@ -13,7 +13,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 command -v python3 >/dev/null || { echo "power-tests: python3 is required"; exit 1; }
-cargo kbuild
+cargo kbuild-selftest
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cat >"$dir/qmp.py" <<'PYEOF'

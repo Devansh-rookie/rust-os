@@ -1,13 +1,14 @@
 #!/bin/sh
-# Headless boot test: builds the kernel, boots it in QEMU (serial only) and checks for the success banner.
+# Headless boot test: builds the kernel with the `selftest` feature, boots it in QEMU (serial only) and
+# checks what its self-tests print. The product kernel is booted by scripts/desktop-test.sh.
 # Add "--features fault-test" style checks separately. Exit status is the kernel's semihosting status.
 set -eu
 cd "$(dirname "$0")/.."
 # KTEST_PROFILE=release boots the release image (overflow checks on, optimised); the default is debug.
 profile=${KTEST_PROFILE:-debug}
 case "$profile" in
-  debug) cargo kbuild ;;
-  release) cargo kbuild --release ;;
+  debug) cargo kbuild-selftest ;;
+  release) cargo kbuild-selftest --release ;;
   *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
 esac
 # A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
@@ -533,10 +534,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
   echo "third boot passed: a boot without arguments did not write to the disk"
 
-  # Fourth and fifth boot: an image as it is released, built without the development accounts. It
+  # Fourth and fifth boot: an image built without the development accounts, as a release is (this one
+  # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It
   # contains no password; the console asks for root's first one, stores it on a fresh disk, and the
   # next boot of that disk signs in with it.
-  cargo build -p kernel --target aarch64-unknown-none-softfloat --target-dir target/ktest-release-accounts
+  cargo build -p kernel --target aarch64-unknown-none-softfloat --features selftest --target-dir target/ktest-release-accounts
   image=target/ktest-release-accounts/aarch64-unknown-none-softfloat/debug/kernel
   ! grep -a -q -F wonderland "$image" || { echo "fourth boot FAILED: a development password is in an image built without them"; exit 1; }
   fresh=$dir/fresh.img

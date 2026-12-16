@@ -265,7 +265,7 @@ impl Supervisor {
     }
 
     /// The running daemon's link, for closing it.
-    #[cfg(feature = "dev-accounts")]
+    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
     pub fn into_link(self) -> Option<Link> {
         match self.phase {
             Phase::Up(link) => Some(link),
@@ -273,7 +273,7 @@ impl Supervisor {
         }
     }
 
-    #[cfg(feature = "dev-accounts")]
+    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
     pub fn pid(&self) -> Option<u32> {
         match &self.phase {
             Phase::Up(link) => Some(link.pid),

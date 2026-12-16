@@ -25,6 +25,83 @@ fn main() {
     println!("cargo:rerun-if-changed=../userland/user.ld");
     println!("cargo:rerun-if-changed=../userland/Cargo.toml");
 
+    // The programs of the product image, and the ones only the boot self-tests run (the `selftest`
+    // feature). Both lists match the ones in src/proc.rs. A product build does not even compile the
+    // test programs, and builds the others without their test code.
+    let selftest = env::var_os("CARGO_FEATURE_SELFTEST").is_some();
+    let mut names = vec![
+        "vfsd",
+        "sh",
+        "ping",
+        "installer",
+        "authd",
+        "login",
+        "login-demo",
+        "deskd",
+        "nc",
+        "host",
+        "wget",
+        // the utility programs (userland/utils), one binary each
+        "ls",
+        "cat",
+        "cp",
+        "mv",
+        "rm",
+        "mkdir",
+        "rmdir",
+        "touch",
+        "echo",
+        "wc",
+        "head",
+        "tail",
+        "grep",
+        "ps",
+        "kill",
+        "pwd",
+        "stat",
+        "sleep",
+        "uptime",
+        "true",
+        "false",
+    ];
+    if selftest {
+        names.extend([
+            "hello",
+            "ptrcheck",
+            "init",
+            "ipc-demo",
+            "crasher",
+            "svc-ok",
+            "svc-dep",
+            "svc-late",
+            "svc-orphan",
+            "spin",
+            "timeouts",
+            "sh-demo",
+            "wmdemo",
+            "vfs-demo",
+            "vfs-client",
+            "vfs-client2",
+            "segv",
+            "stress",
+            "stress-worker",
+            "blocker-recv",
+            "blocker-send",
+            "capfill",
+            "contest",
+            "blocker-console",
+            "argcheck",
+            "args-demo",
+            "exec-probe",
+            "heap-probe",
+            "echo-server",
+            "echo-client",
+            "sandbox-probe",
+            "escape",
+            "netcheck",
+        ]);
+    }
+
     // Build the user programs (separate workspace, own target dir) and expose them as OUT_DIR/<name>.elf.
     let user = manifest.join("../userland");
     let target_dir = out.join("user-target");
@@ -34,14 +111,23 @@ fn main() {
             "build",
             "--release",
             "--workspace",
-            "--bins",
             "--target",
             "aarch64-unknown-none-softfloat",
             "--target-dir",
         ])
         .arg(&target_dir);
+    for name in &names {
+        cmd.args(["--bin", name]);
+    }
+    let mut features = Vec::new();
     if env::var_os("CARGO_FEATURE_DEV_ACCOUNTS").is_some() {
-        cmd.args(["--features", "userland/dev-accounts"]);
+        features.push("userland/dev-accounts");
+    }
+    if selftest {
+        features.push("userland/selftest");
+    }
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
     }
     for v in [
         "RUSTFLAGS",
@@ -59,60 +145,7 @@ fn main() {
     let st = cmd.status().expect("failed to run cargo for userland");
     assert!(st.success(), "building userland failed");
     let rel = target_dir.join("aarch64-unknown-none-softfloat/release");
-    for name in [
-        "hello",
-        "ptrcheck",
-        "init",
-        "ipc-demo",
-        "crasher",
-        "svc-ok",
-        "svc-dep",
-        "svc-late",
-        "svc-orphan",
-        "spin",
-        "timeouts",
-        "vfsd",
-        "sh",
-        "sh-demo",
-        "wmdemo",
-        "vfs-demo",
-        "vfs-client",
-        "vfs-client2",
-        "segv",
-        "echo-server",
-        "echo-client",
-        "sandbox-probe",
-        "escape",
-        "stress",
-        "stress-worker",
-        "blocker-recv",
-        "blocker-send",
-        "capfill",
-        "ping",
-        "contest",
-        "blocker-console",
-        "argcheck",
-        "args-demo",
-        "exec-probe",
-        "heap-probe",
-        "installer",
-        "authd",
-        "login",
-        "login-demo",
-        "deskd",
-        "netcheck",
-        "nc",
-        "host",
-        "wget",
-    ] {
-        fs::copy(rel.join(name), out.join(format!("{name}.elf")))
-            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
-    }
-    // the utility programs (userland/utils), one binary each
-    for name in [
-        "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail",
-        "grep", "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false",
-    ] {
+    for name in names {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));
     }

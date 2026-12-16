@@ -22,6 +22,9 @@ workspace = true
 [features]
 # Install and accept the public development accounts (set by the kernel's feature of the same name).
 dev-accounts = ["authd/dev-accounts"]
+# The scripted login scenario in login-demo (set by the kernel's feature of the same name). Without
+# it login-demo is only the console login.
+selftest = []
 
 [dependencies]
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }

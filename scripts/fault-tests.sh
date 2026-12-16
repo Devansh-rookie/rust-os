@@ -1,6 +1,7 @@
 #!/bin/sh
 # Negative boot tests: each feature build breaks one kernel rule on purpose and must stop with the
-# specific diagnostic and the expected semihosting exit status (QEMU exit status = kernel's).
+# specific diagnostic and the expected semihosting exit status (QEMU exit status = kernel's). Each of
+# these features turns on `selftest`: the kernels booted here run the boot self-tests first.
 #
 # Strict by design: a test passes only if
 #   - boot got through every self-test first ("selftest: user mode OK" appears before the fault),

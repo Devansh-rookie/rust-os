@@ -206,6 +206,7 @@ impl Thread {
     /// kill that would have woken it has already happened. Call under `SCHED`, in the same hold that
     /// sets the waiting state.
     fn may_wait(&mut self) -> bool {
+        #[cfg(feature = "selftest")]
         if KILL_BEFORE_WAIT.load(Ordering::Relaxed) && self.name == KILL_RACE_NAME {
             // boot self-test: a kill from another CPU that lands at the worst moment
             self.killed = true;
@@ -223,7 +224,9 @@ impl Thread {
 
 /// Armed by the boot self-test: a process named [KILL_RACE_NAME] is marked killed right before it
 /// would start waiting.
+#[cfg(feature = "selftest")]
 pub static KILL_BEFORE_WAIT: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 pub const KILL_RACE_NAME: &str = "kill-race";
 
 /// `Sched::cur` entry of a CPU that has not registered yet.
@@ -272,6 +275,7 @@ static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPU
 /// Timer ticks CPU i spent running something other than its idle thread.
 static BUSY_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+#[cfg(feature = "selftest")]
 /// Timer ticks CPU `cpu` spent running real threads (not idle).
 pub fn busy_ticks(cpu: usize) -> u64 {
     BUSY_TICKS[cpu].load(Ordering::Relaxed)
@@ -804,6 +808,7 @@ pub fn killed_user() -> bool {
     })
 }
 
+#[cfg(feature = "selftest")]
 /// Number of user processes that were killed (or are dead) and still hold their address space.
 /// A process releases its memory and capabilities itself when it exits (see thread_exit), so zero
 /// means every kill and exit so far has returned its frames, endpoints and shared memory; only the
@@ -938,7 +943,7 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
-#[cfg(feature = "dev-accounts")]
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
 /// (id, uid) of the live user processes named `name`, for the boot self-tests.
 pub fn live_named(name: &str) -> Vec<(u32, u32)> {
     without_irq(|| {

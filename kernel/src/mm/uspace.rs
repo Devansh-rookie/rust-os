@@ -47,6 +47,7 @@ pub enum ShmError {
 
 static LIVE_SHM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 pub fn live_shm() -> usize {
     LIVE_SHM.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -159,6 +160,7 @@ impl AddrSpace {
         })
     }
 
+    #[cfg(feature = "selftest")]
     /// Level-1 entry i of this space's root (for the boot self-test).
     pub fn l1_entry(&self, i: usize) -> u64 {
         assert!(i < 512, "level-1 index {i} out of range");
@@ -337,7 +339,7 @@ impl AddrSpace {
             let table = Charge::new(meter.clone(), 1, frame::free_count(), reserve)
                 .map_err(MapError::Quota)
                 .and_then(|charge| {
-                    let f = if fail_at == Some(fresh.len()) {
+                    let f = if cfg!(feature = "selftest") && fail_at == Some(fresh.len()) {
                         None
                     } else {
                         zero_frame()
@@ -514,6 +516,7 @@ impl Drop for AddrSpace {
 /// Boot self-test of shared-memory mapping failures: whichever page-table allocation fails, and
 /// when the job's quota refuses the tables, nothing of the object is mapped or pinned and nothing
 /// stays allocated or charged.
+#[cfg(feature = "selftest")]
 pub fn selftest() {
     let frames = frame::free_count();
     let meter = Arc::new(Meter::new(64));
