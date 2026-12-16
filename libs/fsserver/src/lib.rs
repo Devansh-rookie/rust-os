@@ -10,6 +10,7 @@
 #![allow(clippy::result_large_err)]
 
 extern crate alloc;
+use alloc::string::String;
 use alloc::vec;
 use fsproto::wire::*;
 use perm::{Access, Cred};
@@ -73,6 +74,17 @@ struct Session {
     /// [Vfs::enter_confinement]) and never sees an absolute path.
     root: Option<Ino>,
     handles: [Option<Handle>; MAX_HANDLES],
+    /// Where this session's last ReadDir ended.
+    listing: Option<Listing>,
+}
+
+/// The entry a ReadDir answered with. While no directory entry has changed since, the next index
+/// is the name after it, so listing a directory does not walk it from the start for every entry.
+struct Listing {
+    dir: Ino,
+    index: u32,
+    name: String,
+    name_changes: u64,
 }
 
 pub struct Server {
@@ -117,10 +129,12 @@ fn abs(path: &str) -> Result<&str, Reply> {
 }
 
 impl Server {
-    /// capacity: byte limit of the in-memory filesystem.
+    /// capacity: byte limit of the in-memory filesystem's contents, and separately of what its
+    /// nodes and names are charged.
     pub fn new(capacity: usize) -> Server {
         let mut vfs = Vfs::new();
         vfs.capacity = capacity;
+        vfs.metadata_capacity = capacity;
         Server {
             vfs,
             sessions: [const { None }; MAX_SESSIONS],
@@ -174,6 +188,7 @@ impl Server {
             cred,
             root,
             handles: [None; MAX_HANDLES],
+            listing: None,
         });
         Ok(i)
     }
@@ -656,9 +671,10 @@ impl Server {
             }
             Request::Rename { from, to } => {
                 let cred = self.cred_of(slot)?;
-                let (from_parent, _) =
+                let (from_parent, from_name) =
                     self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
-                let (to_parent, _) = self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
+                let (to_parent, to_name) =
+                    self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
                 if from_parent != to_parent {
                     // moving a directory to another parent rewrites its ".." entry: needs write on it
                     let src = self
@@ -669,6 +685,7 @@ impl Server {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
                     }
                 }
+                self.check_rename_depth((from_parent, &from_name), (to_parent, &to_name))?;
                 self.vfs
                     .rename("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
                     .map_err(fail)?;
@@ -681,19 +698,75 @@ impl Server {
                     .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
-                let entries = self.vfs.readdir(ino).map_err(fail)?;
-                let mut names = entries
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .filter(|n| *n != "." && *n != "..");
-                match names.nth(index as usize) {
-                    Some(n) => Reply::new(OK, 0, 0)
-                        .with_name(n)
-                        .map_err(|_| Reply::err(ENAMETOOLONG)),
-                    None => Ok(Reply::err(END)),
-                }
+                self.read_dir(slot, ino, index)
             }
         }
+    }
+
+    /// The index-th name in directory `dir`: found from the session's previous answer when this
+    /// is the next index and no entry has changed since, by counting otherwise.
+    fn read_dir(&mut self, slot: usize, dir: Ino, index: u32) -> Result<Reply, Reply> {
+        let name_changes = self.vfs.name_changes();
+        let Some(s) = self.sessions[slot].as_mut() else {
+            return Err(Reply::err(EPROTO));
+        };
+        let last = s.listing.take();
+        let found = match &last {
+            Some(l)
+                if l.dir == dir
+                    && l.name_changes == name_changes
+                    && l.index.checked_add(1) == Some(index) =>
+            {
+                self.vfs.entry_after(dir, &l.name)
+            }
+            _ => self.vfs.entry_at(dir, index as usize),
+        };
+        let Some(name) = found.map_err(fail)? else {
+            return Ok(Reply::err(END));
+        };
+        s.listing = Some(Listing {
+            dir,
+            index,
+            name: String::from(name),
+            name_changes,
+        });
+        Reply::new(OK, 0, 0)
+            .with_name(name)
+            .map_err(|_| Reply::err(ENAMETOOLONG))
+    }
+
+    /// Refuses (ENAMETOOLONG) moving a directory to where something below it would have a path
+    /// longer than a request can carry, and so could no longer be named. Paths are measured as
+    /// the tree has them (no symlinks), from the confinement root for a confined session. A move
+    /// that does not make the longest path longer is always allowed.
+    fn check_rename_depth(
+        &self,
+        (from_parent, from_name): (Ino, &str),
+        (to_parent, to_name): (Ino, &str),
+    ) -> Result<(), Reply> {
+        let Ok(Some(src)) = self.vfs.entry_ino(from_parent, from_name) else {
+            return Ok(()); // the rename itself reports it
+        };
+        if !matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
+            return Ok(());
+        }
+        let below = self.vfs.longest_path_below(src).map_err(fail)?;
+        if below == 0 {
+            return Ok(());
+        }
+        let (top, lead) = match self.vfs.confinement_root() {
+            Some(root) => (root, 1), // relative paths have no leading '/'
+            None => (0, 0),
+        };
+        let at = |parent: Ino, name: &str| -> Result<usize, Reply> {
+            let dir = self.vfs.dir_path_len(parent, top).map_err(fail)?;
+            Ok(dir + 1 + name.len() + below - lead)
+        };
+        let after = at(to_parent, to_name)?;
+        if after > MAX_PATH && after > at(from_parent, from_name)? {
+            return Err(Reply::err(ENAMETOOLONG));
+        }
+        Ok(())
     }
 
     fn open(&mut self, slot: usize, flags: u32, path: &str) -> Result<Reply, Reply> {
