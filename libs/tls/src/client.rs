@@ -551,10 +551,11 @@ impl Core {
                 if self.state != State::Connected {
                     return Err(Error::UnexpectedRecord);
                 }
-                self.key_updates = 0;
+                // Only real data resets the KeyUpdate limit: empty records cost the peer nothing.
                 if content_len == 0 {
                     Ok(Step::Continue)
                 } else {
+                    self.key_updates = 0;
                     Ok(Step::AppData(content_len))
                 }
             }

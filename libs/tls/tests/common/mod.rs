@@ -52,6 +52,8 @@ pub struct CertSpec<'a> {
     pub key_usage: Option<u8>,
     /// Add an unknown critical extension.
     pub unknown_critical: bool,
+    /// Add a nameConstraints extension (permitted: dNSName allowed.test); the value is its critical flag.
+    pub name_constraints: Option<bool>,
     pub subject_seed: [u8; 32],
     pub issuer_seed: [u8; 32],
 }
@@ -69,6 +71,7 @@ impl Default for CertSpec<'_> {
             path_len: None,
             key_usage: None,
             unknown_critical: false,
+            name_constraints: None,
             subject_seed: [0x11; 32],
             issuer_seed: [0x22; 32],
         }
@@ -107,6 +110,15 @@ pub fn build_cert(s: &CertSpec) -> Vec<u8> {
             tlv(0x01, &[0xff]),
             tlv(0x04, &tlv(0x05, &[])),
         ]));
+    }
+    if let Some(critical) = s.name_constraints {
+        let permitted = tlv(0xa0, &seq(&[tlv(0x82, b"allowed.test")]));
+        let mut e = vec![oid(&[0x55, 0x1d, 0x1e])];
+        if critical {
+            e.push(tlv(0x01, &[0xff]));
+        }
+        e.push(tlv(0x04, &seq(&[permitted])));
+        exts.push(seq(&e));
     }
     let pk = crypto::ed25519::public_key(&s.subject_seed);
     let tbs = seq(&[
