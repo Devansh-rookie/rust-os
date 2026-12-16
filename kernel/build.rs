@@ -26,8 +26,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../userland/Cargo.toml");
 
     // The programs of the product image, and the ones only the boot self-tests run (the `selftest`
-    // feature). Both lists match the ones in src/proc.rs. A product build does not even compile the
-    // test programs, and builds the others without their test code.
+    // feature). Both lists match the ones in src/proc.rs. A product build compiles and embeds only the
+    // first, without their test code (userland/build.rs still compiles diskprog, which nothing in a
+    // product build includes).
     let selftest = env::var_os("CARGO_FEATURE_SELFTEST").is_some();
     let mut names = vec![
         "vfsd",

@@ -506,15 +506,14 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_EXIT => {
+            // the self-test counts its demo programs; the utilities the shell starts are not among them
             #[cfg(feature = "selftest")]
-            {
-                // the self-test counts its demo programs; the utilities the shell starts are not among them
-                if a0 == 0 && !confined() {
-                    EXITS_OK.fetch_add(1, Ordering::Relaxed);
-                }
-                if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
-                    WATCHED_OK.store(true, Ordering::Relaxed);
-                }
+            if a0 == 0 && !confined() {
+                EXITS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "selftest")]
+            if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
+                WATCHED_OK.store(true, Ordering::Relaxed);
             }
             sched::exit_current(a0)
         }

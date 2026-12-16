@@ -847,11 +847,13 @@ pub fn sleep_ms(ms: u64) {
 
 /// Tick at which a thread last finished (exited or was torn down after a kill); lets the boot test
 /// measure how long a kill takes without depending on when it gets the CPU back itself.
+#[cfg(feature = "selftest")]
 pub static LAST_EXIT_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
 extern "C" fn thread_exit() -> ! {
     irq_save();
+    #[cfg(feature = "selftest")]
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
     // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
     // the last reference to a pipe end wakes its peer, which takes that lock.
