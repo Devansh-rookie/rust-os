@@ -9,7 +9,7 @@ ffs = { path = "../ffs", version = "0.1.0" }
 vfs = { path = "../vfs", version = "0.1.0" }
 
 [dev-dependencies]
-perm = { path = "../perm" }
+perm = { path = "../perm", version = "0.1.0" }
 
 [lints]
 workspace = true
