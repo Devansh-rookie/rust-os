@@ -1,11 +1,28 @@
 # Application sandboxing: research and design
 
-Status: **design, plus two implemented steps**: `libs/manifest` (host-tested) and the first kernel enforcement, `libs/sandbox` (class, uid and
-spawn depth per process, a name list of system programs that only system processes may start, per-job process limit, spawn depth limit and a
-system reserve of process slots; host-tested and boot-tested by `sandbox-probe`). This closes the spawn part of gaps G1 and G3 only for the named
-programs and the process count: gaps G2 (limits and usage counters), G4 to G19 and every other part of section 3 are still open, and the name list is
-a stopgap until the Spawner capability (M23.4) replaces name-based `SYS_SPAWN`. Every claim about Ferrite below names the file and line it was read from (lines as of the commit this document was
-written against; they drift, the file names do not).
+Status: **a design, partly implemented.** What exists: `libs/manifest` (host-tested, not used by the kernel or userland yet) and kernel and file-service
+enforcement of the pieces listed below. There is no `appd`, no install records, no per-class syscall tables and no audit log, and no application is started
+sandboxed outside the boot tests. Every claim about Ferrite below names the file it was read from; line numbers are as of the commit this document was
+first written against and have drifted, and section 3 describes that commit except where a row says what has changed since.
+
+Enforced today:
+- **Process identity and spawn policy** (`libs/sandbox`): class, uid, spawn depth and job per process, system programs that only system processes may start by
+  name, 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
+- **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
+  is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
+  utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
+- **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
+  that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
+- **Console input is a capability.** The kernel gives it to the program that runs the login, which passes it on to the session's shell. **Console output is still
+  ambient**: any process that is not confined can `SYS_WRITE`.
+- **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
+- **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
+  execute bit is checked by the shell only; it is not a kernel boundary.
+- **Resource limits**: per-job page quota (images, stacks, page tables, shared memory), and a kernel heap reserve: with less than 32 MiB free, calls that create
+  endpoints, shared memory, mappings, processes, pipes or sockets return `ENOMEM` for non-system processes (`kernel/src/mm/heap.rs`). The kernel's own allocations
+  still panic when they fail.
+- **File service**: confined sessions resolve beneath a root (`Request::BindConfined`), and users are limited per uid: 3/8 of the filesystem's space and
+  metadata each, 7/8 for all users together (`libs/vfs`).
 
 Goal, as given: **every installed application and every non-system-level process runs sandboxed**, as prevention, not detection. "Sandboxed" here
 means: the process holds an explicit, minimal set of capabilities, runs under a syscall allow-list for its class, has hard resource limits, has its
@@ -75,24 +92,24 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 ### Gaps (each one is a reason a malicious app would succeed today)
 | # | Gap | Where |
 |---|---|---|
-| G1 | **Any process can start any built-in program by name**, including `init`, `vfsd`, `authd`, `installer`; the child gets no identity and no depth limit. This is spawn escalation and the shell does it for every command. | `syscall.rs:303-350` (`SYS_SPAWN`), `proc.rs:232` (`PROGRAMS`), `userland/sh/src/main.rs:92` |
-| G2 | A process has **no class, no uid, no limits, no usage counters**. | `sched.rs:62-91` (`Thread`) |
+| G1 | *Partly closed since (see Status).* **Any process can start any built-in program by name**, including `init`, `vfsd`, `authd`, `installer`; the child gets no identity and no depth limit. This is spawn escalation and the shell does it for every command. | `syscall.rs:303-350` (`SYS_SPAWN`), `proc.rs:232` (`PROGRAMS`), `userland/sh/src/main.rs:92` |
+| G2 | *Closed since: class, uid, job and quotas exist (see Status).* A process has **no class, no uid, no limits, no usage counters**. | `sched.rs:62-91` (`Thread`) |
 | G3 | **Process/thread limit is global**: `MAX_THREADS = 128`, and `MAX_EXIT_RECORDS = 256`. A spawn bomb is a system-wide denial of service, and it starves `init` restarts and `login`. | `sched.rs:127, 253, 111` |
-| G4 | **No memory quota.** `SYS_SHM_CREATE` allows 16 pages per call and unlimited calls; ELF/stack mapping is unaccounted. Kernel heap exhaustion is a **panic** (the documented, tested behaviour), so a memory bomb takes the whole machine down. | `syscall.rs:224-236`, `mm/uspace.rs:41`, README "Not done: memory quotas", ROADMAP M2/M20 |
-| G5 | **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
-| G6 | **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
+| G4 | *Partly closed since: per-job page quota and a kernel heap reserve (see Status).* **No memory quota.** `SYS_SHM_CREATE` allows 16 pages per call and unlimited calls; ELF/stack mapping is unaccounted. Kernel heap exhaustion is a **panic** (the documented, tested behaviour), so a memory bomb takes the whole machine down. | `syscall.rs:224-236`, `mm/uspace.rs:41`, README "Not done: memory quotas", ROADMAP M2/M20 |
+| G5 | *Partly closed since: `SYS_PS` is scoped by uid, console input is a capability, network calls need the per-process network flag; console output is still ambient.* **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
+| G6 | *Partly closed since: a per-process syscall filter is checked in `dispatch`; a refused call is `EPERM` and an unknown number is still `ENOSYS`, neither kills nor logs.* **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
 | G7 | **Capabilities are freely forwardable**: new endpoints and shm get `R_GRANT` (`ipc.rs:81`, `syscall.rs:231`), so a client that is handed a service cap can pass it to anyone it can message. No revocation (ROADMAP M5 "Capability revocation: P"). Handle slots are reused immediately (`ipc.rs:123-137`), no generation tag (stale-handle confusion; low risk while processes are single-threaded). `MAX_CAPS = 64` is one global constant. | `ipc.rs:24, 81, 124` |
 | G8 | **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |
-| G9 | **The file service has one global namespace.** Every session resolves from `/` with absolute paths only; an absolute symlink target resets resolution to inode 0 (`stack = vec![0]`), so even a "private directory" session could follow a symlink out. ".." is clamped only at the global root. | `fsserver/src/lib.rs:91-97, 275`, `vfs/src/lib.rs:266-290` |
+| G9 | *Closed since for confined sessions (`Request::BindConfined`).* **The file service has one global namespace.** Every session resolves from `/` with absolute paths only; an absolute symlink target resets resolution to inode 0 (`stack = vec![0]`), so even a "private directory" session could follow a symlink out. ".." is clamped only at the global root. | `fsserver/src/lib.rs:91-97, 275`, `vfs/src/lib.rs:266-290` |
 | G10 | **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
-| G11 | **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
-| G12 | **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
+| G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot; the table is still fixed (16 sessions), with no per-app cap.* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
+| G12 | *Partly closed since: per-uid limits on space and metadata; the tree is still 1 MiB, now kept on disk when there is one.* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
 | G13 | **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
-| G14 | **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
+| G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
 | G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
 | G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
-| G17 | **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |
-| G18 | **Single-CPU round-robin scheduler**: CPU share cannot be enforced (only `ticks` are counted), a CPU hog affects everyone. No ASLR/PAC/BTI/KASLR (M21). | `sched.rs`, README "Not done" |
+| G17 | *Partly closed since: there is an entropy source (virtio-rng) and programs can be started from files; there are still no signed packages.* **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |
+| G18 | *Partly closed since: the scheduler runs on all CPUs with three priority classes; there is still no CPU share.* **Single-CPU round-robin scheduler**: CPU share cannot be enforced (only `ticks` are counted), a CPU hog affects everyone. No ASLR/PAC/BTI/KASLR (M21). | `sched.rs`, README "Not done" |
 | G19 | **Shared memory is writable by both sides while the service reads**; `vfsd` copies with volatile reads (good) but the rule is not enforced by the kernel and every future service must follow it. Map rights are one bit (`R_WRITE`) and the caller chooses the address in the shm window. | `vfsd/src/main.rs` (`ShmBuf`, `SLOT_STRIDE` at line 25, `retire_slot` at line 179), `syscall.rs:237-256` |
 
 ## 4. Threat model
@@ -210,6 +227,8 @@ Apps get **no raw network**. A `net` capability is a send cap to `netd` badged w
 Hostnames only: the manifest cannot spell an IP literal (`HostPat::parse` rejects an all-digit last label) or "any host". DNS lookups are part of `connect`, not a separate right, so an app with no `net` line cannot even resolve. ICMP and raw sockets are `session`/`system` only (the `ping` tool is a `session` program with an `icmp` class). Until `netd` is a process (ROADMAP M12/M17), the only enforcement possible is the syscall filter denying `SYS_NET_*` to apps.
 
 ### 6.6 Syscall allow-list per class (kernel)
+*Not implemented as described here. What exists is the per-process mask and the declared-authority table (see Status); class tables and kill-on-deny are still design.*
+
 A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` = `Allow | Deny(errno) | Kill`, checked first in `dispatch`. Properties:
 - **Default deny**: numbers beyond the table and any `Kill` entry end the process with `EXIT_KILLED` and an audit event (`ENOSYS` and carry on is what an attacker probing for gaps wants).
 - **Ratchet**: for every syscall, `allowed(child_class) implies allowed(parent_class)`; checked at build time by a test over the table (a lattice property), and spawn can only select a class not above the parent's.
