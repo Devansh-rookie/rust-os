@@ -90,6 +90,8 @@ impl Queue {
         if self.used_idx() == self.last_used {
             return None;
         }
+        // the entry must not be read before the index that announces it
+        fence(Ordering::Acquire);
         let e = self.ring + 4096 + 4 + (self.last_used as usize % QN) * 8;
         // SAFETY: the slot index is masked into the QN-entry used ring; the device wrote the entry
         // before it advanced the index we observed above.
