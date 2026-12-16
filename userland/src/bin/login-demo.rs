@@ -21,6 +21,10 @@ use core::sync::atomic::{AtomicI64, Ordering};
 /// outlive the test).
 static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
 
+/// How long the file service may take to start answering: before its first receive it mounts the
+/// disk, or formats a blank one, which takes many seconds on a slow disk.
+const VFSD_START_MS: u64 = 60_000;
+
 const INSTALLER_BADGE: u64 = 1;
 const CHECKER_BADGE: u64 = 2;
 /// The badge of the sandboxed application started after the login scenario, and its uid and root.
@@ -42,6 +46,24 @@ fn fail(why: &str) -> ! {
 fn check(ok: bool, why: &str) {
     if !ok {
         fail(why);
+    }
+}
+
+/// Opens the control channel to a file service that was just started, trying again for as long as
+/// it is still getting ready.
+fn connect_control(cap: u64) -> Control {
+    let t0 = uptime_ms();
+    loop {
+        match Control::connect(cap) {
+            Ok(c) => return c,
+            Err(FsError(e)) if i64::from(e) == ETIMEDOUT && uptime_ms() < t0 + VFSD_START_MS => {
+                // a service that has given up (an unusable disk) will never answer
+                if wait_timeout(0).0 >= 0 {
+                    fail("the file service exited");
+                }
+            }
+            Err(_) => fail("cannot reach the file service control channel"),
+        }
     }
 }
 
@@ -162,8 +184,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let root_cap = cap_derive(ep, R_SEND | R_GRANT);
     check(root_cap >= 0, "cannot derive the control capability");
     let root_cap = root_cap as u64;
-    let control = Control::connect(root_cap)
-        .unwrap_or_else(|_| fail("cannot reach the file service control channel"));
+    let control = connect_control(root_cap);
     for (badge, uid, gid) in [
         (INSTALLER_BADGE, 0, 0),
         (CHECKER_BADGE, 0, 0),
