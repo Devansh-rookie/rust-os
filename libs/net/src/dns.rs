@@ -3,7 +3,9 @@
 //! Only A records over UDP. A response is accepted only if its id matches, it is a response to a
 //! standard query, it echoes our single question, and every length and name pointer inside it is
 //! in bounds. Compression pointers must point strictly backwards, so name decoding always ends.
-//! CNAME chains in the answer section are followed (at most [`MAX_CNAME`] links).
+//! CNAME chains in the answer section are followed (at most [`MAX_CNAME`] links). A records that
+//! point at this host or at a special-purpose range (see [`usable_answer`]) are skipped, so a name
+//! cannot be rebound to services listening on loopback.
 use crate::{Error, Ipv4};
 
 pub const PORT: u16 = 53;
@@ -112,6 +114,13 @@ pub struct Answer {
     pub ttl: u32,
 }
 
+/// Whether a name may resolve to `a`: not "this network" (0/8), loopback (127/8), link-local
+/// (169.254/16), multicast or reserved (224/3, which includes the broadcast address). Private
+/// ranges are allowed.
+pub fn usable_answer(a: Ipv4) -> bool {
+    !matches!(a, [0 | 127 | 224..=255, ..] | [169, 254, ..])
+}
+
 /// Parses the response to a query for `name` with transaction `id`.
 pub fn parse_response(m: &[u8], id: u16, name: &[u8]) -> Result<Answer, Error> {
     if m.len() < HEADER_LEN {
@@ -178,10 +187,10 @@ pub fn parse_response(m: &[u8], id: u16, name: &[u8]) -> Result<Answer, Error> {
                 if rdlen != 4 {
                     return Err(Error::BadLength);
                 }
-                return Ok(Answer {
-                    addr: [rd[0], rd[1], rd[2], rd[3]],
-                    ttl,
-                });
+                let addr = [rd[0], rd[1], rd[2], rd[3]];
+                if usable_answer(addr) {
+                    return Ok(Answer { addr, ttl });
+                }
             }
             TYPE_CNAME => {
                 cnames += 1;

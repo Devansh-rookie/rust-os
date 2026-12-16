@@ -106,7 +106,7 @@ fn xmit(nic: &mut Option<Nic>, tx_errors: &mut u32, f: &[u8]) {
     if let Some(nic) = nic
         && nic.send(f).is_err()
     {
-        *tx_errors += 1;
+        *tx_errors = tx_errors.wrapping_add(1);
     }
 }
 
@@ -158,7 +158,7 @@ impl Net {
                     stack.rx(now, &rx[..n], &mut |f| xmit(nic, tx_errors, f));
                 }
                 Ok(None) => break,
-                Err(NicError::BadFrame(_)) => self.bad_rx += 1,
+                Err(NicError::BadFrame(_)) => self.bad_rx = self.bad_rx.wrapping_add(1),
                 Err(_) => break, // device broken: nothing more can be received
             }
         }

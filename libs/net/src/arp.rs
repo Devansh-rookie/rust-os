@@ -5,8 +5,10 @@
 //! [`FAIL_MS`], so a dead address is not asked about in a loop; when the cache is full the
 //! resolved entry closest to expiry is evicted, and if every slot holds an unresolved entry new
 //! lookups fail with `CacheFull`. Entries are created only for addresses we want to talk to or
-//! that ask us a question, never from unsolicited replies, so a flood of forged ARP traffic cannot
-//! displace the gateway entry for long.
+//! that ask us a question, never from unsolicited replies. Up to [`MAX_PINNED`] addresses can be
+//! pinned (the gateway and the servers the lease names): their entries are never evicted for
+//! another address, and they get a slot even when the cache is full of unresolved entries, so
+//! forged traffic cannot cut them off.
 use crate::{Error, Ipv4, Mac};
 
 pub const PACKET_LEN: usize = 28;
@@ -17,6 +19,7 @@ pub const TTL_MS: u64 = 60_000;
 pub const RETRY_MS: u64 = 500;
 pub const MAX_REQUESTS: u8 = 3;
 pub const FAIL_MS: u64 = 5_000;
+pub const MAX_PINNED: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet {
@@ -100,6 +103,7 @@ pub enum Due {
 
 pub struct Cache {
     e: [Entry; CACHE_SIZE],
+    pinned: [Option<Ipv4>; MAX_PINNED],
 }
 
 impl Default for Cache {
@@ -115,6 +119,25 @@ impl Cache {
                 ip: [0; 4],
                 slot: Slot::Free,
             }; CACHE_SIZE],
+            pinned: [None; MAX_PINNED],
+        }
+    }
+
+    /// Sets the addresses whose entries are protected from eviction, replacing the previous set.
+    pub fn pin(&mut self, addrs: [Option<Ipv4>; MAX_PINNED]) {
+        self.pinned = addrs;
+    }
+
+    /// Whether `ip` is one of the pinned addresses.
+    pub fn is_pinned(&self, ip: Ipv4) -> bool {
+        self.pinned.contains(&Some(ip))
+    }
+
+    /// The resolved hardware address of `ip`, if there is one. Never creates an entry.
+    pub fn peek(&self, ip: Ipv4, now: u64) -> Option<Mac> {
+        match self.e[self.find(ip)?].slot {
+            Slot::Resolved { mac, expires } if expires > now => Some(mac),
+            _ => None,
         }
     }
 
@@ -134,21 +157,32 @@ impl Cache {
             .position(|e| e.slot != Slot::Free && e.ip == ip)
     }
 
-    /// A free slot, or the resolved entry closest to expiry. Never an unresolved one.
-    fn victim(&self) -> Option<usize> {
+    /// Slot for a new entry for `ip`: a free one, or the resolved or failed entry closest to
+    /// expiry that is not pinned. An unresolved entry is given up only for a pinned address.
+    fn victim(&self, ip: Ipv4) -> Option<usize> {
         if let Some(i) = self.e.iter().position(|e| e.slot == Slot::Free) {
             return Some(i);
         }
-        self.e
-            .iter()
-            .enumerate()
+        let others = || {
+            self.e
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !self.is_pinned(e.ip))
+        };
+        let settled = others()
             .filter_map(|(i, e)| match e.slot {
                 Slot::Resolved { expires, .. } => Some((expires, i)),
                 Slot::Failed { until } => Some((until, i)),
                 _ => None,
             })
             .min()
-            .map(|(_, i)| i)
+            .map(|(_, i)| i);
+        settled.or_else(|| {
+            if !self.is_pinned(ip) {
+                return None;
+            }
+            others().next().map(|(i, _)| i)
+        })
     }
 
     pub fn lookup(&mut self, ip: Ipv4, now: u64) -> Result<Lookup, Error> {
@@ -160,7 +194,7 @@ impl Cache {
                 _ => Lookup::Pending,
             });
         }
-        let i = self.victim().ok_or(Error::CacheFull)?;
+        let i = self.victim(ip).ok_or(Error::CacheFull)?;
         self.e[i] = Entry {
             ip,
             slot: Slot::Incomplete {
@@ -181,7 +215,7 @@ impl Cache {
         };
         if let Some(i) = self.find(ip) {
             self.e[i].slot = slot;
-        } else if create && let Some(i) = self.victim() {
+        } else if create && let Some(i) = self.victim(ip) {
             self.e[i] = Entry { ip, slot };
         }
     }
@@ -209,7 +243,7 @@ impl Cache {
         None
     }
 
-    /// Forgets everything (the interface address changed).
+    /// Forgets everything, pins included (the interface address changed).
     pub fn clear(&mut self) {
         *self = Self::new();
     }

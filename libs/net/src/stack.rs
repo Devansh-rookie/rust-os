@@ -17,7 +17,10 @@
 //!   source port, from the configured server); everything else is counted and dropped, no ICMP
 //!   error is generated;
 //! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
-//!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer.
+//!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer;
+//! - an immediate answer to a received packet (echo reply, RST, SYN-ACK) to an on-link sender we
+//!   have no neighbour entry for goes to the hardware address the packet came from and creates no
+//!   entry (unless the sender is pinned, which is resolved as usual); the gateway and the servers named by the lease are pinned in the ARP cache.
 use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
 use crate::dns::{self, Answer, Resolver};
@@ -56,6 +59,7 @@ pub enum Event {
     Dns(Result<Answer, Error>),
 }
 
+/// Event counters. They are driven by remote traffic, so they wrap instead of overflowing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub rx_frames: u32,
@@ -171,7 +175,7 @@ impl Stack {
             // the consumer is not reading: keep the newest, count the loss
             self.ev_head = (self.ev_head + 1) % EVENT_QUEUE;
             self.ev_len -= 1;
-            self.stats.events_dropped += 1;
+            self.stats.events_dropped = self.stats.events_dropped.wrapping_add(1);
         }
         self.events[(self.ev_head + self.ev_len) % EVENT_QUEUE] = Some(e);
         self.ev_len += 1;
@@ -222,6 +226,16 @@ impl Stack {
         }
     }
 
+    /// Hardware address for an immediate answer to a packet that came from `dst` via `from`. An
+    /// on-link sender we have no entry for is answered at `from`, without starting a lookup: its
+    /// address may be made up, and every lookup takes a slot of the small neighbour cache.
+    fn route_reply(&mut self, now: u64, dst: Ipv4, from: Mac) -> Result<Mac, Error> {
+        if self.configured() && self.on_link(dst) && !self.arp.is_pinned(dst) && from[0] & 1 == 0 {
+            return Ok(self.arp.peek(dst, now).unwrap_or(from));
+        }
+        self.route(now, dst)
+    }
+
     /// Writes the IPv4 and Ethernet headers around a payload already placed at `IP_UDP..`.
     fn finish_ip(
         &mut self,
@@ -253,7 +267,7 @@ impl Stack {
 
     fn transmit(&mut self, n: usize, tx: &mut dyn FnMut(&[u8])) {
         tx(&self.buf[..n]);
-        self.stats.tx_frames += 1;
+        self.stats.tx_frames = self.stats.tx_frames.wrapping_add(1);
     }
 
     fn send_arp(&mut self, p: &arp::Packet, dst_mac: Mac, tx: &mut dyn FnMut(&[u8])) {
@@ -300,9 +314,9 @@ impl Stack {
     /// Processes one received Ethernet frame. Dropped frames are counted and the reason kept in
     /// [`Stack::last_drop`]; nothing a peer sends can make this panic or allocate.
     pub fn rx(&mut self, now: u64, frame: &[u8], tx: &mut dyn FnMut(&[u8])) {
-        self.stats.rx_frames += 1;
+        self.stats.rx_frames = self.stats.rx_frames.wrapping_add(1);
         if let Err(e) = self.rx_inner(now, frame, tx) {
-            self.stats.rx_dropped += 1;
+            self.stats.rx_dropped = self.stats.rx_dropped.wrapping_add(1);
             self.last_drop = Some(e);
         }
     }
@@ -314,7 +328,7 @@ impl Stack {
         }
         match h.ethertype {
             eth::ETHERTYPE_ARP => self.rx_arp(now, &h, payload, tx),
-            eth::ETHERTYPE_IPV4 => self.rx_ip(now, payload, tx),
+            eth::ETHERTYPE_IPV4 => self.rx_ip(now, h.src, payload, tx),
             _ => Err(Error::Unsupported),
         }
     }
@@ -358,7 +372,13 @@ impl Stack {
         Ok(())
     }
 
-    fn rx_ip(&mut self, now: u64, payload: &[u8], tx: &mut dyn FnMut(&[u8])) -> Result<(), Error> {
+    fn rx_ip(
+        &mut self,
+        now: u64,
+        from: Mac,
+        payload: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
         let (ih, body) = ipv4::parse(payload)?;
         if self.configured() {
             if ih.dst != self.ip && ih.dst != IP_BROADCAST && ih.dst != self.subnet_broadcast() {
@@ -368,9 +388,9 @@ impl Stack {
             return Err(Error::NotForUs); // unconfigured: DHCP replies only
         }
         match ih.proto {
-            ipv4::PROTO_ICMP => self.rx_icmp(now, &ih, body, tx),
+            ipv4::PROTO_ICMP => self.rx_icmp(now, from, &ih, body, tx),
             ipv4::PROTO_UDP => self.rx_udp(now, &ih, body),
-            ipv4::PROTO_TCP => self.rx_tcp(now, &ih, body, tx),
+            ipv4::PROTO_TCP => self.rx_tcp(now, from, &ih, body, tx),
             _ => Err(Error::Unsupported),
         }
     }
@@ -380,6 +400,7 @@ impl Stack {
     fn rx_tcp(
         &mut self,
         now: u64,
+        from: Mac,
         ih: &ipv4::Header,
         body: &[u8],
         tx: &mut dyn FnMut(&[u8]),
@@ -396,7 +417,12 @@ impl Stack {
         let mut tcp = self.tcp.take();
         let r = match tcp.as_mut() {
             Some(t) => t.rx_segment(now, ih.src, ih.dst, body, &mut |s, d, seg| {
-                self.tcp_egress(now, s, d, seg, tx)
+                let mac = if d == ih.src {
+                    self.route_reply(now, d, from)?
+                } else {
+                    self.route(now, d)?
+                };
+                self.tcp_egress(mac, s, d, seg, tx)
             }),
             None => Ok(()),
         };
@@ -408,13 +434,12 @@ impl Stack {
     /// hop is reported so the engine retries), IP and Ethernet headers around it.
     fn tcp_egress(
         &mut self,
-        now: u64,
+        mac: Mac,
         src: Ipv4,
         dst: Ipv4,
         seg: &[u8],
         tx: &mut dyn FnMut(&[u8]),
     ) -> Result<(), Error> {
-        let mac = self.route(now, dst)?;
         let dst_buf = self
             .buf
             .get_mut(IP_UDP..IP_UDP + seg.len())
@@ -428,6 +453,7 @@ impl Stack {
     fn rx_icmp(
         &mut self,
         now: u64,
+        from: Mac,
         ih: &ipv4::Header,
         body: &[u8],
         tx: &mut dyn FnMut(&[u8]),
@@ -437,8 +463,7 @@ impl Stack {
             if ih.dst != self.ip {
                 return Err(Error::NotForUs); // never answer broadcast pings
             }
-            // answer along the path the request came (the sender must be resolvable)
-            let mac = self.route(now, ih.src)?;
+            let mac = self.route_reply(now, ih.src, from)?;
             let n = icmp::emit(
                 &mut self.buf[IP_UDP..],
                 &icmp::Echo {
@@ -491,6 +516,7 @@ impl Stack {
                     self.mask = l.mask;
                     self.gateway = l.router;
                     self.dns = l.dns;
+                    self.arp.pin([l.router, l.dns, Some(l.server)]);
                     if let Some(t) = self.tcp.as_mut() {
                         t.set_local_ip(l.ip);
                     }
@@ -595,7 +621,10 @@ impl Stack {
     fn poll_tcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
         let mut tcp = self.tcp.take();
         if let Some(t) = tcp.as_mut() {
-            t.poll(now, &mut |s, d, seg| self.tcp_egress(now, s, d, seg, tx));
+            t.poll(now, &mut |s, d, seg| {
+                let mac = self.route(now, d)?;
+                self.tcp_egress(mac, s, d, seg, tx)
+            });
         }
         self.tcp = tcp;
     }
@@ -799,5 +828,30 @@ impl Stack {
             Ok(None) => {}
             Err(e) => self.push_event(Event::Dns(Err(e))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statistics_wrap_instead_of_panicking() {
+        let mut s = Stack::new([2, 0, 0, 0, 0, 1], 1);
+        let m = u32::MAX;
+        s.stats = Stats {
+            rx_frames: m,
+            rx_dropped: m,
+            tx_frames: m,
+            events_dropped: m,
+        };
+        s.rx(0, &[0; 4], &mut |_| {});
+        assert_eq!((s.stats().rx_frames, s.stats().rx_dropped), (0, 0));
+        s.poll(0, &mut |_| {}); // sends a DHCP DISCOVER
+        assert_eq!(s.stats().tx_frames, 0);
+        for _ in 0..=EVENT_QUEUE {
+            s.push_event(Event::DhcpFailed);
+        }
+        assert_eq!(s.stats().events_dropped, 0);
     }
 }
