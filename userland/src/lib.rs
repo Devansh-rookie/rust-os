@@ -42,6 +42,7 @@ pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
 pub const SYS_SPAWN_CAPS_USER: u64 = 31;
+pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -200,6 +201,20 @@ pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
              inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
     }
     (r0 as i64, r1 as i64, r2)
+}
+
+/// Waits for the answer to a request: like [recv_timeout], but ends with EPIPE as soon as no other
+/// process holds a capability to send on `ep` (the server died, or dropped the capability without
+/// answering). Give the server a derived send capability and close your copy of it first; the
+/// capability for `ep` itself may keep its send right.
+pub fn recv_reply(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
+    let (r0, r1): (u64, u64);
+    // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_RECV_REPLY, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
+             inlateout("x2") buf.len() as u64 => _, in("x3") timeout_ms, options(nostack));
+    }
+    (r0 as i64, r1 as i64)
 }
 
 /// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no

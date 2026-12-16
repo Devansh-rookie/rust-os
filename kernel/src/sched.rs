@@ -100,9 +100,12 @@ pub struct Thread {
     pub user_args: (usize, usize),
     pub kstack_top: usize,
     pub caps: CapTable,
-    /// A confined process (the utilities) has no ambient authority over the console and may act on
-    /// the processes of the shell that started it; it works only through the capabilities it was given.
+    /// A confined process (the utilities, and everything they start) has no ambient authority over
+    /// the console; it works only through the capabilities it was given.
     pub confined: bool,
+    /// A utility started by an unconfined process (a shell) acts for that process: it may kill the
+    /// shell's other children. Not inherited, unlike `confined`.
+    acts_for_parent: bool,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
@@ -113,7 +116,7 @@ pub struct Thread {
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
     /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
-    pub serving: Vec<alloc::sync::Weak<Mutex<crate::ipc::Endpoint>>>,
+    pub serving: Vec<alloc::sync::Weak<crate::ipc::Ep>>,
     /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
     pub ident: sandbox::Identity,
     /// Id of the process that started this job (a system process starts one per unprivileged child);
@@ -165,6 +168,7 @@ impl Thread {
             kstack_top: 0,
             caps: CapTable::default(),
             confined: false,
+            acts_for_parent: false,
             killed: false,
             deadline: None,
             parent: None,
@@ -425,7 +429,8 @@ pub struct UserInit {
     pub sp: usize,
     /// Address and length of the argument block (0, 0 = none).
     pub args: (usize, usize),
-    /// Confined processes (the utilities) have no ambient console and act for the shell that started them.
+    /// Confined processes (the utilities) have no ambient console and, when a shell started them, act
+    /// for that shell (see [kill_child]).
     pub confined: bool,
     /// May the process use the network (socket syscalls)? A deliberate decision at every spawn site:
     /// the default (false) is no network; see `proc::spawn_elf`.
@@ -565,6 +570,7 @@ fn spawn_inner(
         };
         // confinement is inherited: what a confined process starts is confined too
         t.confined = confined || parent_confined;
+        t.acts_for_parent = confined && !parent_confined && parent.is_some();
         t.job_owner = job_owner;
         t.parent = parent;
         t.net_ok = net_ok;
@@ -998,14 +1004,15 @@ pub fn exit_current(code: u64) -> ! {
     thread_exit()
 }
 
-/// Kills a process on behalf of `caller`: a process may kill the processes it spawned; a confined
-/// process (a utility) acts for the shell that started it, so it may kill that shell's other
-/// children, but never the shell and never itself.
+/// Kills a process on behalf of `caller`: a process may kill the processes it spawned, except a
+/// utility, which acts for the shell that started it: it may kill that shell's other children, but
+/// never the shell and never itself. A program that is confined only because what started it is
+/// confined acts for nobody but itself.
 pub fn kill_child(caller: u32, child: u32) -> bool {
     let allowed = without_irq(|| {
         let s = SCHED.lock();
         let scope = match s.threads.iter().find(|t| t.id == caller) {
-            Some(t) if t.confined => t.parent,
+            Some(t) if t.acts_for_parent => t.parent,
             Some(_) => Some(caller),
             None => None,
         };
@@ -1091,9 +1098,11 @@ pub fn sleep_tick_uninterruptible() {
 }
 
 /// Records that the calling thread receives on `ep`, so the endpoint is told when it exits.
-pub fn note_serving(ep: &Arc<Mutex<crate::ipc::Endpoint>>) {
+pub fn note_serving(ep: &Arc<crate::ipc::Ep>) {
     with_current(|t| {
-        t.serving.retain(|w| w.strong_count() > 0);
+        // once per endpoint, however often a receive times out and is tried again
+        t.serving
+            .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ep)));
         t.serving.push(Arc::downgrade(ep));
     })
 }
