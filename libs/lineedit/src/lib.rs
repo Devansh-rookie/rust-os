@@ -909,6 +909,15 @@ impl LineReader {
         self.end - self.pos
     }
 
+    /// Zeroes the last line (and any saved draft), for a caller that has finished with a
+    /// password. Bytes typed ahead and not yet consumed are kept: they belong to the next line.
+    pub fn wipe(&mut self) {
+        self.ed.reset();
+        // the buffers may never be read again: keep the stores
+        core::hint::black_box(&self.ed.buf);
+        core::hint::black_box(&self.ed.draft);
+    }
+
     fn discard(&mut self) {
         self.ed.reset();
         self.pend.fill(0);
@@ -1318,6 +1327,31 @@ mod tests {
         assert_eq!(con.reads, 3);
         assert_eq!(con.out, b"alice\n");
         assert_eq!(con.asked, [1000, 1000, 1000]);
+    }
+
+    #[test]
+    fn wipe_leaves_no_trace_of_a_password_and_keeps_typed_ahead_input() {
+        let has = |b: &[u8]| b.windows(6).any(|w| w == b"hunter");
+        let mut con = Script::new(std::vec![Ok(b"hunter2\nnext\n".to_vec())]);
+        let mut r = LineReader::new(32);
+        assert_eq!(r.read_line(&mut con, false, 10), Ok(Done::Line));
+        assert!(has(&r.ed.buf), "the line is held until it is wiped");
+        r.wipe();
+        assert!(!has(&r.ed.buf) && !has(&r.ed.draft) && !has(&r.pend));
+        assert_eq!(r.line(), "");
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
+        assert_eq!(r.line(), "next");
+    }
+
+    #[test]
+    fn wipe_clears_a_rejected_and_an_interrupted_password() {
+        for input in [&b"hunter2\t\n"[..], b"hunter2\x03"] {
+            let mut con = Script::new(std::vec![Ok(input.to_vec())]);
+            let mut r = LineReader::new(32);
+            r.read_line(&mut con, false, 10).unwrap();
+            r.wipe();
+            assert!(r.ed.buf.iter().all(|&b| b == 0));
+        }
     }
 
     #[test]

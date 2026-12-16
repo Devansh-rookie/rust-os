@@ -155,6 +155,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut rd = LineReader::new(MAX_PASSWORD);
     let mut done = 0u64;
     loop {
+        // a password line that was abandoned or refused does not wait for the next read to go
+        rd.wipe();
         print("login: ");
         let mut user = [0u8; MAX_USER];
         let user_len = match rd.read_line(&mut con, true, IDLE_MS) {
@@ -204,6 +206,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             // a name or password that cannot be real is refused here, with the same answer
             _ => Answer::Denied,
         };
+        // the password has done its job; a session can last for hours
+        rd.wipe();
         match answer {
             Answer::Granted {
                 session,
