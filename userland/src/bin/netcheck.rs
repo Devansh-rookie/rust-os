@@ -244,21 +244,13 @@ fn ratchet() {
     let (pid, code) = wait();
     check(pid == p, "wait returned another child");
     expect("child without network access", code, 0);
-    let (c, s, _) = SAVED.0.get();
-    let unused = net_socket();
-    check(unused >= 0, "socket");
-    let unused = unused as u64;
+    let (c, s, ln) = SAVED.0.get();
     expect("drop", net_drop(), 0);
     expect("socket after drop", net_socket(), EPERM);
-    // a socket made before the drop cannot reach out after it
-    expect(
-        "connect after drop",
-        sock_connect(unused, LO, 7004, 100),
-        EPERM,
-    );
-    expect("bind after drop", sock_bind(unused, LO, 7006), EPERM);
-    expect("listen after drop", sock_listen(unused, 1), EPERM);
-    cap_close(unused);
+    // sockets made before the drop have lost the right to reach out
+    expect("connect after drop", sock_connect(c, LO, 7004, 100), EPERM);
+    expect("bind after drop", sock_bind(c, LO, 7006), EPERM);
+    expect("listen after drop", sock_listen(ln, 1), EPERM);
     // sockets already held keep working: access is by capability
     expect("send after drop", sock_send(c, b"x", 1000), 1);
     let mut b = [0u8; 4];
