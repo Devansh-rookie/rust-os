@@ -11,7 +11,6 @@ pub struct FsError(pub i32);
 
 pub type Res<T> = Result<T, FsError>;
 
-const CALL_TIMEOUT_MS: u64 = 2000;
 /// Errors that come from encoding a request locally.
 const E_ENCODE: i32 = EINVAL;
 

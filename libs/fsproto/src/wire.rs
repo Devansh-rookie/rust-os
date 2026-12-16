@@ -2,6 +2,9 @@
 //! or non-UTF-8 strings and strings containing NUL are errors, never panics or silent repairs.
 
 pub const MAX_MSG: usize = 256;
+/// How long a client waits for the service to take its request, and then for the answer. The
+/// service must not take a client for dead before this has passed.
+pub const CALL_TIMEOUT_MS: u64 = 2000;
 /// Longest path or name. Two of them (rename) plus framing must fit in one message.
 pub const MAX_PATH: usize = 120;
 const _: () = assert!(2 * (1 + MAX_PATH) < MAX_MSG);
