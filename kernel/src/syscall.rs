@@ -427,6 +427,7 @@ fn dispatch(f: &mut Frame) {
                 Ok(()) => 0,
                 Err(ipc::IpcError::Killed) => EINTR,
                 Err(ipc::IpcError::Timeout) => ETIMEDOUT,
+                Err(ipc::IpcError::PeerDead) => EPIPE,
             }
         }
         SYS_RECV => {
@@ -463,6 +464,7 @@ fn dispatch(f: &mut Frame) {
                 Ok(m) => m,
                 Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
                 Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
+                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only senders see this
             };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)

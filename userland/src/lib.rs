@@ -158,10 +158,12 @@ pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
 pub const EOVERFLOW: i64 = -75;
-/// Writing to a pipe nobody reads.
+/// Writing to a pipe nobody reads, or sending to an endpoint whose every receiver has exited.
 pub const EPIPE: i64 = -32;
 
-/// Sends a message (and optionally transfers a capability); blocks until received.
+/// Sends a message (and optionally transfers a capability); blocks until received. EPIPE: processes
+/// have received on the endpoint and all of them have exited (an endpoint nobody has received on
+/// yet is waited for).
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }

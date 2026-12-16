@@ -110,6 +110,8 @@ pub struct Thread {
     pub parent: Option<u32>,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
+    /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
+    pub serving: Vec<alloc::sync::Weak<Mutex<crate::ipc::Endpoint>>>,
     /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
     pub ident: sandbox::Identity,
     /// Id of the process that started this job (a system process starts one per unprivileged child);
@@ -161,6 +163,7 @@ impl Thread {
             parent: None,
             exit_code: 0,
             mailbox: None,
+            serving: Vec::new(),
             ident,
             job,
             net_ok: false,
@@ -180,6 +183,17 @@ impl Thread {
         self.base_class.effective(self.full_slices)
     }
 
+    /// False for a user thread that has been killed: it must not go to sleep or block, because the
+    /// kill that would have woken it has already happened. Call under `SCHED`, in the same hold that
+    /// sets the waiting state.
+    fn may_wait(&mut self) -> bool {
+        if KILL_BEFORE_WAIT.load(Ordering::Relaxed) && self.name == KILL_RACE_NAME {
+            // boot self-test: a kill from another CPU that lands at the worst moment
+            self.killed = true;
+        }
+        !(self.killed && self.space.is_some())
+    }
+
     /// Makes a thread that waited (blocked, slept, or is new) ready; it starts a fresh slice count.
     fn wake_up(&mut self, now: u64) {
         self.state = State::Ready;
@@ -187,6 +201,11 @@ impl Thread {
         self.full_slices = 0;
     }
 }
+
+/// Armed by the boot self-test: a process named [KILL_RACE_NAME] is marked killed right before it
+/// would start waiting.
+pub static KILL_BEFORE_WAIT: AtomicBool = AtomicBool::new(false);
+pub const KILL_RACE_NAME: &str = "kill-race";
 
 /// `Sched::cur` entry of a CPU that has not registered yet.
 const NO_THREAD: usize = usize::MAX;
@@ -208,10 +227,6 @@ struct ExitRec {
     child: u32,
     code: u64,
 }
-
-/// Cap on uncollected exit records. A parent that never calls wait() loses its oldest record when the
-/// cap is hit, so a careless parent cannot grow kernel memory without bound.
-const MAX_EXIT_RECORDS: usize = 256;
 
 /// Exit codes the kernel reports for processes it ended itself.
 pub const EXIT_KILLED: u64 = 137;
@@ -727,7 +742,10 @@ pub fn sleep_ms(ms: u64) {
     {
         let mut s = SCHED.lock();
         let c = s.current();
-        s.threads[c].state = State::Sleeping(until);
+        let t = &mut s.threads[c];
+        if t.may_wait() {
+            t.state = State::Sleeping(until);
+        }
     }
     schedule();
     irq_restore(d);
@@ -743,8 +761,20 @@ extern "C" fn thread_exit() -> ! {
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
     // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
     // the last reference to a pipe end wakes its peer, which takes that lock.
-    let (caps, mail) = with_current(|t| (core::mem::take(&mut t.caps), t.mailbox.take()));
+    let (caps, mail, serving, me) = with_current(|t| {
+        (
+            core::mem::take(&mut t.caps),
+            t.mailbox.take(),
+            core::mem::take(&mut t.serving),
+            t.id,
+        )
+    });
     drop((caps, mail));
+    // senders waiting on an endpoint this thread was the last to serve get an error
+    for ep in serving.iter().filter_map(|w| w.upgrade()) {
+        crate::ipc::receiver_gone(&ep, me);
+    }
+    drop(serving);
     // The process's memory is released here, on its own exit, and not when the scheduler later
     // reaps the thread: a finished process holds no frames, endpoints or shared memory from the
     // moment it is Dead, whenever the next schedule() call happens.
@@ -770,16 +800,9 @@ extern "C" fn thread_exit() -> ! {
             if pt.state == State::Blocked {
                 pt.wake_up(crate::irq::ticks());
             }
-            if s.exits.len() >= MAX_EXIT_RECORDS {
-                // drop this parent's oldest record rather than grow without bound
-                match s.exits.iter().position(|e| e.parent == p) {
-                    Some(i) => {
-                        s.exits.remove(i);
-                    }
-                    None => {
-                        s.exits.remove(0);
-                    }
-                }
+            // a careless parent cannot grow kernel memory without bound, and loses only its own records
+            if let Some(i) = sandbox::exits::evict_for(s.exits.iter().map(|e| e.parent), p) {
+                s.exits.remove(i);
             }
             s.exits.push(ExitRec {
                 parent: p,
@@ -946,12 +969,26 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
 
 /// Marks the calling thread Blocked. Call while holding the lock of the object it waits on (lock
 /// order is always object lock, then SCHED), so a wake cannot slip in before the state change.
+///
+/// A killed user thread is left running instead: [block] then returns at once and the caller's loop
+/// sees the kill. The check is under the lock [kill] takes, so a kill cannot fall between them.
 pub fn set_blocked(deadline: Option<u64>) {
     without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current();
-        s.threads[c].state = State::Blocked;
-        s.threads[c].deadline = deadline;
+        let t = &mut s.threads[c];
+        if t.may_wait() {
+            t.state = State::Blocked;
+            t.deadline = deadline;
+        }
+    })
+}
+
+/// Records that the calling thread receives on `ep`, so the endpoint is told when it exits.
+pub fn note_serving(ep: &Arc<Mutex<crate::ipc::Endpoint>>) {
+    with_current(|t| {
+        t.serving.retain(|w| w.strong_count() > 0);
+        t.serving.push(Arc::downgrade(ep));
     })
 }
 

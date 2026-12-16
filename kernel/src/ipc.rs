@@ -8,6 +8,12 @@
 //! Waiting follows the usual condition-variable discipline: the waiter changes its state to Blocked
 //! while still holding the endpoint lock, and after every wake-up it re-checks its condition under
 //! the lock instead of assuming why it was woken.
+//!
+//! Peer death: an endpoint remembers the processes that have received on it. Once somebody has, and
+//! all of them have exited, senders (waiting or new) get [IpcError::PeerDead] instead of blocking
+//! forever. An endpoint nobody has received on yet is not dead (its server may still be starting),
+//! and a new receiver (a restarted server) brings a dead one back. This does not depend on who still
+//! holds a receive capability, because the creator of a service endpoint usually keeps one.
 use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
@@ -43,6 +49,35 @@ struct Sender {
 pub struct Endpoint {
     senders: VecDeque<Sender>,
     receivers: VecDeque<u32>,
+    /// Live threads that have received on this endpoint.
+    servers: Vec<u32>,
+    /// Some thread has received on this endpoint at some time.
+    served: bool,
+}
+
+impl Endpoint {
+    fn peer_dead(&self) -> bool {
+        self.served && self.servers.is_empty()
+    }
+}
+
+/// Called by an exiting thread for every endpoint it received on.
+pub fn receiver_gone(ep: &Arc<Mutex<Endpoint>>, id: u32) {
+    let d = sched::irq_save();
+    let waiting: Vec<u32> = {
+        let mut e = ep.lock();
+        e.servers.retain(|&s| s != id);
+        e.receivers.retain(|&r| r != id);
+        if e.peer_dead() {
+            e.senders.iter().map(|s| s.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for sender in waiting {
+        sched::wake(sender);
+    }
+    sched::irq_restore(d);
 }
 
 impl Endpoint {
@@ -51,6 +86,8 @@ impl Endpoint {
         Endpoint {
             senders: VecDeque::new(),
             receivers: VecDeque::new(),
+            servers: Vec::new(),
+            served: false,
         }
     }
 }
@@ -176,6 +213,8 @@ pub enum IpcError {
     Killed,
     /// The deadline passed first; nothing was delivered or received.
     Timeout,
+    /// Every process that received on the endpoint has exited; nothing was delivered.
+    PeerDead,
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
@@ -205,6 +244,11 @@ fn send_masked(
             Err(back) => msg = back,
         }
     }
+    if e.peer_dead() {
+        drop(e);
+        drop(msg); // the transferred capability is dropped outside the endpoint lock
+        return Err(IpcError::PeerDead);
+    }
     e.senders.push_back(Sender { id: me, msg });
     loop {
         sched::set_blocked(deadline); // under the endpoint lock: no wake-up can be lost
@@ -214,11 +258,21 @@ fn send_masked(
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
             Some(i) if sched::killed_user() => {
-                e.senders.remove(i);
+                let undelivered = e.senders.remove(i);
+                drop(e);
+                drop(undelivered);
                 return Err(IpcError::Killed);
             }
+            Some(i) if e.peer_dead() => {
+                let undelivered = e.senders.remove(i);
+                drop(e);
+                drop(undelivered);
+                return Err(IpcError::PeerDead);
+            }
             Some(i) if sched::deadline_passed(deadline) => {
-                e.senders.remove(i);
+                let undelivered = e.senders.remove(i);
+                drop(e);
+                drop(undelivered);
                 return Err(IpcError::Timeout);
             }
             Some(_) => {} // spurious wake-up: wait again
@@ -236,6 +290,11 @@ pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result
 
 fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
+    if !e.servers.contains(&me) {
+        e.servers.push(me);
+        e.served = true;
+        sched::note_serving(ep);
+    }
     loop {
         if let Some(s) = e.senders.pop_front() {
             e.receivers.retain(|&r| r != me);

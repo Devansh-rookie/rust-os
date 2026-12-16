@@ -44,6 +44,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
+        (Some("kernel"), _) => kernel(),
+        (Some("serve-once"), _) => serve_once(),
         _ => fail(2, "unknown mode"),
     }
 }
@@ -226,6 +228,68 @@ fn nonet_child() -> ! {
         fail(94, "inherited network access");
     }
     exit(0)
+}
+
+/// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
+/// exit status names the failing check.
+fn kernel() -> ! {
+    dead_server();
+    uprintln!("sandbox-probe: kernel primitives OK");
+    exit(0)
+}
+
+/// Receives one message, stays alive for a while without receiving again, then exits.
+fn serve_once() -> ! {
+    let mut buf = [0u8; 256];
+    if recv(0, &mut buf).0 < 0 {
+        fail(110, "the server could not receive");
+    }
+    sleep_ms(300);
+    exit(0)
+}
+
+/// A client of a server that died gets EPIPE; a server that has not started yet does not look dead.
+fn dead_server() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(111, "no endpoint");
+    }
+    let ep = ep as u64;
+    if send_timeout(ep, b"early", NO_CAP, 50) != ETIMEDOUT {
+        fail(112, "an endpoint nobody has received on yet looks dead");
+    }
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(113, "cannot start the server");
+    }
+    if send(ep, b"one", NO_CAP) != 0 {
+        fail(114, "the server did not take the first message");
+    }
+    // the server is alive but not receiving: this waits until it exits, with no timeout
+    if send(ep, b"two", NO_CAP) != EPIPE {
+        fail(115, "a sender was not told that the server died");
+    }
+    if reap() != 0 {
+        fail(116, "the server failed");
+    }
+    if send(ep, b"three", NO_CAP) != EPIPE {
+        fail(117, "a new sender was not told that the server is dead");
+    }
+    // a restarted server brings the endpoint back
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(118, "cannot restart the server");
+    }
+    let t0 = uptime_ms();
+    loop {
+        match send_timeout(ep, b"four", NO_CAP, 1000) {
+            0 => break,
+            EPIPE if uptime_ms() < t0 + 5000 => sleep_ms(10),
+            _ => fail(119, "the restarted server was not reached"),
+        }
+    }
+    if reap() != 0 {
+        fail(120, "the restarted server failed");
+    }
+    cap_close(ep);
 }
 
 /// The system process: starts the unprivileged probe, then shows system spawns still work.

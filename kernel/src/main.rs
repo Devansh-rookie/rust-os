@@ -331,7 +331,9 @@ fn user_selftest() {
     settle();
     ipc_selftest();
     kill_selftest();
+    kill_race_selftest();
     sandbox_selftest();
+    primitives_selftest();
     settle();
     assert_eq!(
         mm::frame::free_count(),
@@ -421,6 +423,84 @@ fn kill_selftest() {
     println!(
         "selftest: kill OK ({VICTIMS} of {SPINNERS} runnable processes gone by the next tick, frames returned)"
     );
+}
+
+/// A kill that lands after a process decided to wait and before it is marked as waiting still ends
+/// it: once in a recv without a deadline, once in a sleep.
+fn kill_race_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let cases: [(&str, &[&str]); 2] = [("blocker-recv", &[]), ("sandbox-probe", &["nap"])];
+    for (program, args) in cases {
+        let image = proc::find_program(program).expect("embedded test program");
+        let mut blob = [0u8; spawnargs::MAX_BYTES];
+        let n = spawnargs::encode(args, &mut blob).expect("test arguments");
+        sched::KILL_BEFORE_WAIT.store(true, Relaxed);
+        let id = proc::spawn_elf(
+            sched::KILL_RACE_NAME,
+            image,
+            alloc::vec::Vec::new(),
+            &blob[..n],
+            sched::Origin::Kernel,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("spawn {program}: {e}"));
+        let t0 = desktop::uptime_ms();
+        // well inside the one second the sleeper would sleep if the kill were lost
+        while sched::snapshot()
+            .iter()
+            .any(|t| t.0 == id && t.2 != sched::State::Dead)
+        {
+            assert!(
+                desktop::uptime_ms() < t0 + 700,
+                "{program}: a kill that raced with the process going to wait was lost"
+            );
+            sched::yield_now();
+            irq::wait();
+        }
+        sched::KILL_BEFORE_WAIT.store(false, Relaxed);
+    }
+    settle();
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the kill race test leaked frames"
+    );
+    println!("selftest: kill race OK (a kill just before recv and just before sleep takes effect)");
+}
+
+/// Process and IPC primitives, checked from EL0 by sandbox-probe in its `kernel` mode.
+fn primitives_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
+        .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + 30_000,
+            "the primitives probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    settle();
+    assert!(
+        syscall::EXITS_OK.load(Relaxed) > ok0,
+        "the primitives probe failed (see its output above)"
+    );
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the primitives probe leaked frames"
+    );
+    println!("selftest: kernel primitives OK (dead server detection, no leaks)");
 }
 
 /// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the
