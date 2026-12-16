@@ -4,6 +4,7 @@ use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use sandbox::authority;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -106,6 +107,67 @@ const _: () = {
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE);
     // the highest call number there is; a number past the mask would not be filtered
     assert!(SYS_BLK_FLUSH < f::LIMIT);
+};
+
+// every call is declared in the authority table, under its name: an undeclared number is never
+// dispatched
+const _: () = {
+    macro_rules! declared {
+        ($($call:ident),* $(,)?) => {
+            $(assert!(sandbox::authority::declares($call, stringify!($call)));)*
+        };
+    }
+    declared!(
+        SYS_WRITE,
+        SYS_EXIT,
+        SYS_YIELD,
+        SYS_GETPID,
+        SYS_UPTIME,
+        SYS_EP_CREATE,
+        SYS_SEND,
+        SYS_RECV,
+        SYS_SHM_CREATE,
+        SYS_SHM_MAP,
+        SYS_CAP_CLOSE,
+        SYS_CAP_DERIVE,
+        SYS_SPAWN,
+        SYS_WAIT,
+        SYS_SLEEP,
+        SYS_KILL,
+        SYS_PS,
+        SYS_CONSOLE_READ,
+        SYS_NET_INFO,
+        SYS_NET_PING,
+        SYS_SANDBOX_INFO,
+        SYS_PIPE,
+        SYS_STREAM_READ,
+        SYS_STREAM_WRITE,
+        SYS_CONSOLE_CAP,
+        SYS_SPAWN_CAPS,
+        SYS_SHM_UNMAP,
+        SYS_SPAWN_USER,
+        SYS_SHM_MAP_EXACT,
+        SYS_KILL_JOB,
+        SYS_SPAWN_CAPS_USER,
+        SYS_RECV_REPLY,
+        SYS_FILTER,
+        SYS_SPAWN_IMAGE,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_BIND,
+        SYS_LISTEN,
+        SYS_ACCEPT,
+        SYS_SOCK_SEND,
+        SYS_SOCK_RECV,
+        SYS_SHUTDOWN,
+        SYS_RESOLVE,
+        SYS_NET_DROP,
+        SYS_GETRANDOM,
+        SYS_BLK_OPEN,
+        SYS_BLK_READ,
+        SYS_BLK_WRITE,
+        SYS_BLK_FLUSH,
+    );
 };
 
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
@@ -449,14 +511,36 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 const STREAM_MAX: u64 = 64 * 1024;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
+///
+/// What a call requires of its caller is declared in [sandbox::authority::TABLE]. The part that
+/// depends on the caller alone is enforced here; the arms check the rest (and keep their own checks
+/// of the first part).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    let call = f.x[8];
+    let (unfiltered, admitted) = sched::with_current(|t| {
+        let caller = authority::Caller {
+            confined: t.confined,
+            network: t.net_ok,
+            program: &t.name,
+        };
+        (
+            sandbox::filter::allows(t.filter, call),
+            authority::admit(call, &caller),
+        )
+    });
     // the one place the caller's syscall filter is enforced, before any call looks at anything
-    if !sandbox::filter::allows(sched::with_current(|t| t.filter), f.x[8]) {
+    if !unfiltered {
         return f.x[0] = EPERM;
     }
-    if crate::mm::heap::refuses(f.x[8]) {
+    if crate::mm::heap::refuses(call) {
         return f.x[0] = ENOMEM;
+    }
+    // after the two above, whose errors come first also for a number that is no call
+    match admitted {
+        Ok(()) => {}
+        Err(authority::Refusal::Undeclared) => return f.x[0] = ENOSYS,
+        Err(authority::Refusal::NotPermitted) => return f.x[0] = EPERM,
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {

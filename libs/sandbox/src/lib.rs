@@ -187,6 +187,7 @@ pub fn may_see(viewer: &Identity, target: &Identity) -> bool {
     viewer.class == Class::System || viewer.uid == target.uid
 }
 
+pub mod authority;
 pub mod exits;
 pub mod filter;
 pub mod quota;
