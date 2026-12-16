@@ -369,13 +369,16 @@ fn console_input() {
             "a process without the console capability made itself one",
         );
     }
-    if spawn_args("sandbox-probe", &["no-console"], NO_CAP, 0) < 0 || reap() != HELD as i64 {
+    if spawn_args("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0) < 0 || reap() != HELD as i64
+    {
         fail(
             232,
             "a child of a process without the console capability can read the console",
         );
     }
-    if spawn_user("sandbox-probe", &["no-console"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
+    if spawn_user("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0, UID) < 0
+        || reap() != HELD as i64
+    {
         fail(
             233,
             "a user's program that was not given the console can read it",
