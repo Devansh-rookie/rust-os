@@ -60,7 +60,8 @@ pub fn for_error(e: Error) -> u8 {
         | Error::UnexpectedMessage
         | Error::EmptyInnerPlaintext
         | Error::BadRecordVersion
-        | Error::FragmentedAcrossKeys => UNEXPECTED_MESSAGE,
+        | Error::FragmentedAcrossKeys
+        | Error::EmptyRecordFlood => UNEXPECTED_MESSAGE,
         Error::BadFinished | Error::BadCertificateVerify | Error::BadCertificateSignature => {
             DECRYPT_ERROR
         }
