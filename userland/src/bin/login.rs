@@ -16,6 +16,8 @@ use userland::*;
 
 /// How long a prompt waits for the next key before it gives up (the kernel allows at most 60 s).
 const IDLE_MS: u64 = 60_000;
+/// How long the processes of a finished session get to die before login says they have not.
+const JOB_END_MS: u64 = 2000;
 /// How long to wait for authd to take a request, and for its answer (one Argon2 hash and more).
 const SEND_MS: u64 = 10_000;
 const ANSWER_MS: u64 = 60_000;
@@ -116,6 +118,25 @@ fn parse_args(ptr: usize, len: usize) -> u64 {
     }
 }
 
+/// Ends what the shell `pid` left running: it headed the session's job, which still holds its
+/// background programs and whatever they started.
+fn end_job(pid: i64) {
+    let n = kill_job(pid);
+    if n <= 0 {
+        return; // nothing was left
+    }
+    // a kill only marks a process: wait until the job is empty
+    let t0 = uptime_ms();
+    while kill_job(pid) >= 0 {
+        if uptime_ms() - t0 >= JOB_END_MS {
+            uprintln!("login: programs of the session are still running");
+            return;
+        }
+        sleep_ms(10);
+    }
+    uprintln!("login: stopped {n} program(s) the session left running");
+}
+
 fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool {
     uprintln!("login: starting a session for {user} (uid {uid})");
     // the shell runs as the account's uid through the kernel's checked path: only a system process
@@ -129,6 +150,7 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
             let (p, code) = wait();
             if p == pid {
                 uprintln!("login: session ended (status {code})");
+                end_job(pid);
                 break;
             }
             if p < 0 {

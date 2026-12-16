@@ -8,11 +8,16 @@
 //! The same channel carries the terminal's bytes (what the shell reads and prints) and the file
 //! requests of the desktop's file manager and text editor, so both see the file service as the
 //! signed-in user.
+//!
+//! Sessions have an identity: every message about one names it, and the desktop acts only on the
+//! messages of the session it started last (see [session::Gate]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
+
+pub mod session;
 
 /// Longest payload of one frame.
 pub const MAX_PAYLOAD: usize = 1000;
@@ -87,8 +92,10 @@ pub enum FsRep {
 /// Kernel to daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToDeskd {
-    /// Starts the signed-in user's shell.
+    /// Starts the signed-in user's shell. A session that is still open is ended first.
     Start {
+        /// The new session's identity, never used before on this link.
+        session: u32,
         uid: u32,
         gid: u32,
         groups: Vec<u32>,
@@ -110,13 +117,24 @@ pub enum FromDeskd {
     /// The file service is up and the system files are installed.
     Ready,
     /// The shell of the session is running.
-    Started,
-    /// What the shell printed.
-    Output(Vec<u8>),
-    /// The shell ended (with its exit status); the session is closed.
-    Exited(i64),
-    /// A request could not be carried out.
-    Fail(String),
+    Started {
+        session: u32,
+    },
+    /// What the session's shell printed.
+    Output {
+        session: u32,
+        data: Vec<u8>,
+    },
+    /// The session's shell ended (with its exit status); the session is closed.
+    Exited {
+        session: u32,
+        code: i64,
+    },
+    /// A request of the session could not be carried out.
+    Fail {
+        session: u32,
+        why: String,
+    },
     Fs {
         id: u32,
         rep: FsRep,
@@ -376,6 +394,7 @@ impl Message for ToDeskd {
         let mut w = W(Vec::new());
         let ty = match self {
             ToDeskd::Start {
+                session,
                 uid,
                 gid,
                 groups,
@@ -384,6 +403,7 @@ impl Message for ToDeskd {
                 if groups.len() > MAX_GROUPS {
                     return Err(ProtoError::Malformed);
                 }
+                w.u32(*session);
                 w.u32(*uid);
                 w.u32(*gid);
                 w.u8(groups.len() as u8);
@@ -411,6 +431,7 @@ impl Message for ToDeskd {
         let mut r = R(payload);
         let m = match ty {
             1 => {
+                let session = r.u32()?;
                 let (uid, gid, n) = (r.u32()?, r.u32()?, r.u8()? as usize);
                 if n > MAX_GROUPS {
                     return Err(ProtoError::Malformed);
@@ -421,6 +442,7 @@ impl Message for ToDeskd {
                 }
                 let home = r.path()?;
                 ToDeskd::Start {
+                    session,
                     uid,
                     gid,
                     groups,
@@ -449,17 +471,23 @@ impl Message for FromDeskd {
         let mut w = W(Vec::new());
         let ty = match self {
             FromDeskd::Ready => 1,
-            FromDeskd::Started => 2,
-            FromDeskd::Output(b) => {
-                w.0.extend_from_slice(b);
+            FromDeskd::Started { session } => {
+                w.u32(*session);
+                2
+            }
+            FromDeskd::Output { session, data } => {
+                w.u32(*session);
+                w.0.extend_from_slice(data);
                 3
             }
-            FromDeskd::Exited(c) => {
-                w.i64(*c);
+            FromDeskd::Exited { session, code } => {
+                w.u32(*session);
+                w.i64(*code);
                 4
             }
-            FromDeskd::Fail(s) => {
-                w.str(s);
+            FromDeskd::Fail { session, why } => {
+                w.u32(*session);
+                w.str(why);
                 5
             }
             FromDeskd::Fs { id, rep } => {
@@ -475,14 +503,21 @@ impl Message for FromDeskd {
         let mut r = R(payload);
         let m = match ty {
             1 => FromDeskd::Ready,
-            2 => FromDeskd::Started,
+            2 => FromDeskd::Started { session: r.u32()? },
             3 => {
-                let b = r.0.to_vec();
+                let session = r.u32()?;
+                let data = r.0.to_vec();
                 r.0 = &[];
-                FromDeskd::Output(b)
+                FromDeskd::Output { session, data }
             }
-            4 => FromDeskd::Exited(r.i64()?),
-            5 => FromDeskd::Fail(r.str()?),
+            4 => FromDeskd::Exited {
+                session: r.u32()?,
+                code: r.i64()?,
+            },
+            5 => FromDeskd::Fail {
+                session: r.u32()?,
+                why: r.str()?,
+            },
             6 => FromDeskd::Fs {
                 id: r.u32()?,
                 rep: FsRep::get(&mut r)?,
@@ -534,9 +569,9 @@ impl Framer {
     }
 }
 
-/// Splits shell output or keystrokes into messages that fit a frame.
+/// Splits shell output or keystrokes into messages that fit a frame (next to a session identity).
 pub fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    data.chunks(MAX_PAYLOAD)
+    data.chunks(MAX_PAYLOAD - 4)
 }
 
 #[cfg(test)]
@@ -548,6 +583,7 @@ mod tests {
         let p = || "/home/alice/a.txt".to_string();
         vec![
             ToDeskd::Start {
+                session: 3,
                 uid: 1000,
                 gid: 100,
                 groups: vec![10, 20],
@@ -597,10 +633,19 @@ mod tests {
     fn from_all() -> Vec<FromDeskd> {
         vec![
             FromDeskd::Ready,
-            FromDeskd::Started,
-            FromDeskd::Output(b"hi \xe6\x97\xa5".to_vec()),
-            FromDeskd::Exited(-3),
-            FromDeskd::Fail("no".into()),
+            FromDeskd::Started { session: 7 },
+            FromDeskd::Output {
+                session: 7,
+                data: b"hi \xe6\x97\xa5".to_vec(),
+            },
+            FromDeskd::Exited {
+                session: u32::MAX,
+                code: -3,
+            },
+            FromDeskd::Fail {
+                session: 0,
+                why: "no".into(),
+            },
             FromDeskd::Fs {
                 id: 1,
                 rep: FsRep::Err(-2),
@@ -738,6 +783,7 @@ mod tests {
         assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
         assert!(
             ToDeskd::Start {
+                session: 1,
                 uid: 0,
                 gid: 0,
                 groups: vec![0; MAX_GROUPS + 1],
@@ -755,7 +801,14 @@ mod tests {
         let mut f = Framer::new();
         f.push(&big);
         assert_eq!(f.pop::<FromDeskd>(), Err(ProtoError::Malformed));
-        assert!(chunks(&[0; 2500]).all(|c| c.len() <= MAX_PAYLOAD));
+        assert!(chunks(&[0; 2500]).all(|c| {
+            let data = c.to_vec();
+            FromDeskd::Output { session: 1, data }
+                .encode()
+                .unwrap()
+                .len()
+                <= HEADER + MAX_PAYLOAD
+        }));
         assert_eq!(chunks(&[0; 2500]).count(), 3);
     }
 }

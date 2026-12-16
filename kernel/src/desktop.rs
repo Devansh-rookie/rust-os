@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use authd::auth::Authenticator;
 use authd::defaults::{DEV_PARAMS, DEV_POLICY, dev_db};
 use authd::userdb::UserDb;
+use deskproto::session::Gate;
 use deskproto::{FromDeskd, ToDeskd};
 use deskui::{Desk, Key, Kind, Mods, Net, Rect, Stats};
 
@@ -23,8 +24,8 @@ pub struct Desktop {
     link: Option<Link>,
     /// The daemon finished starting the file service.
     daemon_ready: bool,
-    /// A session was started at the daemon and has not ended.
-    session_open: bool,
+    /// The session at the daemon, and which of the daemon's messages are about it.
+    gate: Gate,
     mods: Mods,
 }
 
@@ -87,7 +88,7 @@ impl Desktop {
             accounts,
             link: Some(link),
             daemon_ready: false,
-            session_open: false,
+            gate: Gate::new(),
             mods: Mods::default(),
         }
     }
@@ -100,6 +101,9 @@ impl Desktop {
     /// Advances clocks and statistics; call about once per timer tick.
     pub fn tick(&mut self) {
         self.desk.tick(uptime_ms(), gather_stats);
+        // a sign-in or sign-out first, so the daemon's messages are judged against the session it
+        // leaves behind
+        self.react();
         self.pump_daemon();
         self.react();
     }
@@ -112,32 +116,40 @@ impl Desktop {
         let mut msgs = Vec::new();
         let status = link.poll(&mut msgs);
         for m in msgs {
+            if !self.gate.admit(&m) {
+                continue; // about a session that is over
+            }
             match m {
                 FromDeskd::Ready => {
                     self.daemon_ready = true;
                     crate::sys::klog("session daemon ready");
                 }
-                FromDeskd::Started => {
+                FromDeskd::Started { .. } => {
                     self.desk.term.reset();
                     self.desk.damage_kind(Kind::Terminal);
                 }
-                FromDeskd::Output(b) => {
+                FromDeskd::Output { data, .. } => {
                     let cols = self.desk.term_cols();
-                    self.desk.term.feed(&b, cols);
+                    self.desk.term.feed(&data, cols);
                     self.desk.damage_kind(Kind::Terminal);
                 }
-                FromDeskd::Exited(code) => {
+                FromDeskd::Exited { code, .. } => {
                     crate::sys::klog(&alloc::format!("shell exited with status {code}"));
-                    self.session_open = false;
                     self.desk.logout();
                 }
-                FromDeskd::Fail(why) => self.terminal_note(&alloc::format!("desktop: {why}\n")),
+                FromDeskd::Fail { why, .. } => {
+                    if !self.gate.live() {
+                        // the session did not start: nobody will answer its file requests
+                        self.desk.fs_abort();
+                    }
+                    self.terminal_note(&alloc::format!("desktop: {why}\n"));
+                }
                 FromDeskd::Fs { id, rep } => self.desk.fs_reply(id, rep),
             }
         }
         if let Err(e) = status {
             self.link = None;
-            self.session_open = false;
+            self.gate.end();
             self.desk.fs_abort();
             self.terminal_note(&alloc::format!("desktop: {e}\n"));
             crate::sys::klog(&e);
@@ -147,7 +159,7 @@ impl Desktop {
     /// Sends the file requests the applications made to the daemon.
     fn send_fs_requests(&mut self) {
         for (id, req) in self.desk.take_fs_requests() {
-            if self.session_open {
+            if self.gate.live() {
                 self.send_daemon(&ToDeskd::Fs { id, req });
             } else {
                 // no session to ask (signed out, or the daemon is gone): the apps say so
@@ -171,7 +183,7 @@ impl Desktop {
         };
         if let Err(e) = link.send(m) {
             self.link = None;
-            self.session_open = false;
+            self.gate.end();
             self.desk.fs_abort();
             self.terminal_note(&alloc::format!("desktop: {e}\n"));
             crate::sys::klog(&e);
@@ -237,7 +249,7 @@ impl Desktop {
         if self.desk.key(key, self.mods) {
             return; // the desktop used it (login and lock screens, Alt-Tab, popups)
         }
-        if self.desk.top_kind() != Some(Kind::Terminal) || !self.session_open {
+        if self.desk.top_kind() != Some(Kind::Terminal) || !self.gate.live() {
             return;
         }
         let bytes: Vec<u8> = match key {
@@ -294,8 +306,9 @@ impl Desktop {
         if self.link.is_none() {
             return;
         }
-        self.session_open = true;
+        let session = self.gate.begin();
         self.send_daemon(&ToDeskd::Start {
+            session,
             uid: cred.uid(),
             gid: cred.gid(),
             groups: cred.supplementary().to_vec(),
@@ -304,8 +317,7 @@ impl Desktop {
     }
 
     fn end_session(&mut self) {
-        if self.session_open {
-            self.session_open = false;
+        if self.gate.end() {
             self.send_daemon(&ToDeskd::Stop);
         }
         crate::sys::klog("logout");

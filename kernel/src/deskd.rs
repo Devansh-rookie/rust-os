@@ -89,11 +89,17 @@ impl Link {
     /// Sends queued bytes and collects the messages that arrived. An error means the daemon ended
     /// or sent something that is not a frame: the link cannot be used afterwards.
     pub fn poll(&mut self, out: &mut Vec<FromDeskd>) -> Result<(), String> {
+        self.poll_at_most(MAX_READ_PER_POLL, out)
+    }
+
+    /// [Link::poll], taking at most `max` bytes from the daemon (the self-test reads slowly).
+    pub fn poll_at_most(&mut self, max: usize, out: &mut Vec<FromDeskd>) -> Result<(), String> {
         self.flush()?;
         let mut buf = [0u8; 512];
         let mut taken = 0;
-        while taken < MAX_READ_PER_POLL {
-            match pipe::try_read(&self.events, &mut buf) {
+        while taken < max {
+            let room = buf.len().min(max - taken);
+            match pipe::try_read(&self.events, &mut buf[..room]) {
                 Poll::Data(n) => {
                     taken += n;
                     self.framer.push(&buf[..n]);

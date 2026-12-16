@@ -175,6 +175,8 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  # left running on purpose: the end of the session must end it
+  await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
@@ -324,6 +326,7 @@ login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
 login_text "login: session ended (status 0)"
+login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
