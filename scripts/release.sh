@@ -11,11 +11,13 @@
 # Also: --locked (Cargo.lock is law), the pinned toolchain in rust-toolchain.toml, and source, registry and
 # sysroot paths remapped to fixed names in the kernel and the embedded userland. Release builds keep overflow
 # checks (see Cargo.toml). Artifacts are not signed (no key exists yet).
-# The "disk" is the blank 8 MiB virtio-blk image the first-boot installer formats; there is no boot loader:
-#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device
-# The image is built without the dev-accounts feature, so it has no built-in password: the login
-# screen (or the console login) asks for root's password on first use. Storing it needs the random
-# number source, hence virtio-rng-device above.
+# The "disk" is the blank 8 MiB virtio-blk image the first-boot installer formats; there is no boot loader.
+# The image is built without the dev-accounts feature, so it has no built-in password: the login screen,
+# or the console login, asks for root's password on first use. Storing it needs the random number source
+# (virtio-rng-device). With the desktop in a window:
+#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -serial stdio
+# or in a terminal, with the login on the serial console:
+#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -nographic -append ferrite.login=1
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 stage=${FERRITE_RELEASE_STAGE:-/tmp/ferrite-release}

@@ -59,6 +59,7 @@ impl Gate {
         match *m {
             // not about a session (a sign-in answer is matched to its request by its identity)
             FromDeskd::Ready { .. }
+            | FromDeskd::NoDisk
             | FromDeskd::Accounts { .. }
             | FromDeskd::Auth { .. }
             | FromDeskd::Setup { .. } => true,

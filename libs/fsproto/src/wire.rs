@@ -121,6 +121,19 @@ pub enum Request<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// The whole contents of the file behind `handle` (opened for writing) become the first `len`
+    /// bytes of the transfer buffer, in one step: a failure or a power cut leaves the old contents.
+    Replace {
+        handle: u32,
+        len: u32,
+    },
+    /// The file `to`, which must exist and be writable, gets the contents of the file `from`, and
+    /// the name `from` is removed, in one step. Unlike a rename, `to` stays the same file, with
+    /// its owner, group and mode; the two need not be in one directory.
+    ReplaceFrom {
+        from: &'a str,
+        to: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -199,6 +212,8 @@ impl Request<'_> {
             | Request::Rmdir { .. }
             | Request::Rename { .. }
             | Request::RenameNew { .. }
+            | Request::Replace { .. }
+            | Request::ReplaceFrom { .. }
             | Request::Chmod { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
@@ -243,6 +258,8 @@ const OP_DELEGATE: u8 = 21;
 const OP_REVOKE: u8 = 22;
 const OP_BIND_CONFINED: u8 = 23;
 const OP_RENAME_NEW: u8 = 24;
+const OP_REPLACE: u8 = 25;
+const OP_REPLACE_FROM: u8 = 26;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -433,6 +450,16 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::Replace { handle, len } => {
+                o.put(&[OP_REPLACE])?;
+                o.put(&handle.to_le_bytes())?;
+                o.put(&len.to_le_bytes())?;
+            }
+            Request::ReplaceFrom { from, to } => {
+                o.put(&[OP_REPLACE_FROM])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -529,6 +556,14 @@ impl<'a> Request<'a> {
                 to: i.str()?,
             },
             OP_RENAME_NEW => Request::RenameNew {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_REPLACE => Request::Replace {
+                handle: i.u32()?,
+                len: i.u32()?,
+            },
+            OP_REPLACE_FROM => Request::ReplaceFrom {
                 from: i.str()?,
                 to: i.str()?,
             },
@@ -705,11 +740,16 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 31] {
+    fn all() -> [Request<'static>; 33] {
         [
             Request::RenameNew {
                 from: "/a",
                 to: "/b",
+            },
+            Request::Replace { handle: 3, len: 17 },
+            Request::ReplaceFrom {
+                from: "/tmp/new",
+                to: "/a",
             },
             Request::AttachReply,
             Request::AttachShm { pages: 4 },

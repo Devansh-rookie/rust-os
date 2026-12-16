@@ -25,9 +25,10 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use authd::userdb::UserDb;
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
+use deskproto::files::{Files, UserFs};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
 use deskproto::{
-    AuthReply, Framer, FromDeskd, FsRep, FsReq, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
+    AuthReply, Framer, FromDeskd, FsRep, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
 };
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
@@ -39,6 +40,8 @@ const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
 /// How long the daemon waits for the desktop between looks at the shell's output.
 const TICK_MS: u64 = 10;
+/// How long it waits between looks at its services while nobody is signed in.
+const IDLE_TICK_MS: u64 = 200;
 /// How long the last output of a shell that has ended is waited for. Its job has been killed by
 /// then, so this is the time those processes take to die.
 const LAST_OUTPUT_MS: u64 = 500;
@@ -120,7 +123,8 @@ fn ask(authd: u64, req: &Request) -> Answer {
         return Answer::Failed;
     }
     let mut b = [0u8; MAX_MSG];
-    let (n, cap, _) = recv_full(reply_ep, &mut b, AUTHD_ANSWER_MS);
+    // ends at once if authd dies before it has answered
+    let (n, cap) = recv_reply(reply_ep, &mut b, AUTHD_ANSWER_MS);
     cap_close(reply_ep);
     if n < 0 {
         return Answer::Failed;
@@ -175,6 +179,8 @@ struct Session {
     fs: Fs,
     /// The capability `fs` was connected with.
     fs_cap: u64,
+    /// What the desktop's file requests are served with.
+    files: Files,
     /// Handle of the pipe the shell reads, and of the one it prints to.
     to_shell: u64,
     from_shell: u64,
@@ -188,6 +194,9 @@ struct Daemon {
     vfsd: i64,
     /// The file service keeps its files on the disk.
     persistent: bool,
+    /// The file service runs in memory in the place of a disk that cannot be used: there is no
+    /// first password to set on it.
+    fallback: bool,
     authd_pid: i64,
     /// (name, primary group) of the accounts, for telling the desktop who signed in.
     groups: Vec<(String, u32)>,
@@ -199,8 +208,10 @@ struct Daemon {
 }
 
 /// Starts the file service on `ep` and connects to its control channel. With `disk` the files are
-/// kept on the block device; a disk the service refuses to use is left alone and the files are kept
-/// in memory instead, which is said. Returns the service, the channel and whether it is on disk.
+/// kept on the block device. A disk the service refuses to use is left alone, and the daemon ends
+/// after telling the desktop: the accounts are on that disk, so a file service in memory would be a
+/// system without a password, open to whoever is at the screen. Only a build with the development
+/// accounts goes on in memory. Returns the service, the channel and whether it is on disk.
 fn file_service(ep: u64, root: u64, mut disk: bool) -> (i64, Control, bool) {
     let start = |disk: bool| {
         let args: &[&str] = if disk { &["--disk"] } else { &[] };
@@ -226,6 +237,10 @@ fn file_service(ep: u64, root: u64, mut disk: bool) -> (i64, Control, bool) {
                 die("the file service stopped while starting")
             }
             uprintln!("deskd: the disk cannot be used (see the file service's message above)");
+            if !cfg!(feature = "dev-accounts") {
+                send(&FromDeskd::NoDisk);
+                exit(1)
+            }
             disk = false;
             vfsd = start(disk);
         } else if uptime_ms() > t0 + 120_000 {
@@ -281,106 +296,86 @@ fn read_accounts(ep: u64, control: &Control) -> UserDb {
     db
 }
 
-fn is_dir(kind: u8) -> bool {
-    kind == b'd'
+/// The user's file-service session as the desktop's file requests use it (see [deskproto::files]).
+struct UserSession<'a>(&'a Fs);
+
+fn no(e: FsError) -> i32 {
+    e.0
 }
 
-/// Gives the finished file `from` the name `to` in one rename: until that succeeds, what `to` names
-/// is untouched.
-fn commit(fs: &Fs, from: &str, to: &str, replace: bool) -> Result<(), FsError> {
-    let mut mode = 0o644;
-    if replace {
-        match fs.stat(to) {
-            Ok(st) => {
-                if is_dir(st.kind) {
-                    return Err(FsError(EISDIR));
-                }
-                // a rename asks only about the directory: whether the file may be written is asked here
-                fs.open(to, O_WRITE)?.close()?;
-                // and it takes the place of the old file, so it has to be the same people's
-                let owner = fs.owner(to)?;
-                if fs.owner(from)? != owner {
-                    fs.chown(from, Some(owner.0), Some(owner.1))?;
-                }
-                mode = st.mode & 0o777;
-            }
-            Err(FsError(ENOENT)) => {}
-            Err(e) => return Err(e),
-        }
+impl UserFs for UserSession<'_> {
+    fn stat(&mut self, path: &str) -> Result<(u64, bool, u16), i32> {
+        let st = self.0.stat(path).map_err(no)?;
+        Ok((st.size, st.kind == b'd', st.mode))
     }
-    fs.chmod(from, mode)?;
-    if replace {
-        fs.rename(from, to)
-    } else {
-        fs.rename_new(from, to)
+    fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32> {
+        let name = self.0.read_dir(path, index).map_err(no)?;
+        Ok(name.map(|n| String::from(n.as_str())))
     }
-}
-
-fn serve(fs: &Fs, req: FsReq) -> FsRep {
-    let r: Result<FsRep, FsError> = (|| {
-        Ok(match req {
-            FsReq::Stat { path } => {
-                let st = fs.stat(&path)?;
-                FsRep::Stat {
-                    size: st.size,
-                    dir: is_dir(st.kind),
-                    mode: st.mode,
-                }
-            }
-            FsReq::Entry { path, index } => {
-                FsRep::Entry(fs.read_dir(&path, index)?.map(|n| String::from(n.as_str())))
-            }
-            FsReq::Read { path, offset, len } => {
-                let f = fs.open(&path, O_READ)?;
-                let mut buf = vec![0u8; len as usize];
-                let n = f.read(offset, &mut buf)?;
-                buf.truncate(n);
-                f.close()?;
-                FsRep::Data(buf)
-            }
-            FsReq::Write {
-                path,
-                offset,
-                truncate,
-                data,
-            } => {
-                let flags = if truncate {
-                    O_WRITE | O_CREATE | O_TRUNC
-                } else {
-                    O_WRITE
-                };
-                let f = fs.open(&path, flags)?;
-                let n = f.write(offset, &data)?;
-                f.close()?;
-                FsRep::Wrote(n as u32)
-            }
-            FsReq::Mkdir { path } => {
-                fs.mkdir(&path)?;
-                FsRep::Done
-            }
-            FsReq::Remove { path } => {
-                if is_dir(fs.stat(&path)?.kind) {
-                    fs.rmdir(&path)?;
-                } else {
-                    fs.unlink(&path)?;
-                }
-                FsRep::Done
-            }
-            FsReq::Create { path } => {
-                fs.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)?
-                    .close()?;
-                FsRep::Done
-            }
-            FsReq::Commit { from, to, replace } => {
-                commit(fs, &from, &to, replace)?;
-                FsRep::Done
-            }
-        })
-    })();
-    r.unwrap_or_else(|e| FsRep::Err(e.0))
+    fn read(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let f = self.0.open(path, O_READ).map_err(no)?;
+        let mut buf = vec![0u8; len];
+        let n = f.read(offset, &mut buf).map_err(no)?;
+        buf.truncate(n);
+        f.close().map_err(no)?;
+        Ok(buf)
+    }
+    fn write(
+        &mut self,
+        path: &str,
+        offset: u64,
+        truncate: bool,
+        data: &[u8],
+    ) -> Result<usize, i32> {
+        let flags = if truncate {
+            O_WRITE | O_CREATE | O_TRUNC
+        } else {
+            O_WRITE
+        };
+        let f = self.0.open(path, flags).map_err(no)?;
+        let n = f.write(offset, data).map_err(no)?;
+        f.close().map_err(no)?;
+        Ok(n)
+    }
+    fn create(&mut self, path: &str) -> Result<(), i32> {
+        let flags = O_WRITE | O_CREATE | O_EXCL | O_PRIVATE;
+        self.0.open(path, flags).map_err(no)?.close().map_err(no)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), i32> {
+        self.0.mkdir(path).map_err(no)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), i32> {
+        self.0.unlink(path).map_err(no)
+    }
+    fn rmdir(&mut self, path: &str) -> Result<(), i32> {
+        self.0.rmdir(path).map_err(no)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.rename(from, to).map_err(no)
+    }
+    fn rename_new(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.rename_new(from, to).map_err(no)
+    }
+    fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
+        self.0.chmod(path, mode).map_err(no)
+    }
+    fn replace_from(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.replace_from(from, to).map_err(no)
+    }
 }
 
 impl Daemon {
+    /// `pid` is a child that has been collected. Without one of its services the daemon ends: the
+    /// desktop's supervisor kills what is left and starts over with a new daemon.
+    fn collected(&self, pid: i64) {
+        if pid == self.vfsd {
+            die("the file service stopped")
+        }
+        if pid == self.authd_pid {
+            die("the login service stopped")
+        }
+    }
+
     fn boot(disk: bool) -> Daemon {
         let ep = ep_create();
         if ep < 0 {
@@ -451,9 +446,10 @@ impl Daemon {
             authd: auth_ep,
             vfsd,
             persistent,
+            fallback: disk && !persistent,
             authd_pid,
             groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
-            setup: authd::firstboot::password_needed(&db),
+            setup: authd::firstboot::password_needed(&db) && !(disk && !persistent),
             users,
             grant: None,
             session: None,
@@ -522,6 +518,9 @@ impl Daemon {
     }
 
     fn set_first_password(&mut self, password: &[u8]) -> SetupReply {
+        if self.fallback {
+            return SetupReply::Failed;
+        }
         match ask(self.authd, &Request::SetFirst { password }) {
             Answer::Refused(Status::SetupDone, _) => {
                 self.setup = false;
@@ -604,6 +603,7 @@ impl Daemon {
             login,
             fs,
             fs_cap: mine,
+            files: Files::new(&home),
             to_shell: in_w,
             from_shell: out_r,
             pending: Vec::new(),
@@ -632,6 +632,7 @@ impl Daemon {
             if p == s.shell || p < 0 {
                 break; // collected now, or there is no such child any more
             }
+            self.collected(p);
         }
         self.teardown(s);
     }
@@ -669,8 +670,8 @@ impl Daemon {
                 self.drop_grant();
             }
             ToDeskd::Fs { id, req } => {
-                let rep = match &self.session {
-                    Some(s) => serve(&s.fs, req),
+                let rep = match &mut self.session {
+                    Some(s) => s.files.serve(&mut UserSession(&s.fs), req),
                     None => FsRep::Err(EACCES),
                 };
                 send(&FromDeskd::Fs { id, rep });
@@ -681,6 +682,11 @@ impl Daemon {
     /// Moves keystrokes into the shell's pipe and a bounded amount of its output out; reports the
     /// shell's end. True if more output is waiting.
     fn pump(&mut self) -> bool {
+        if self.session.is_none() {
+            let (p, _) = wait_timeout(0);
+            self.collected(p);
+            return false;
+        }
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -719,6 +725,7 @@ impl Daemon {
             send(&FromDeskd::Exited { session: id, code });
             return false;
         } else if p >= 0 {
+            self.collected(p);
             uprintln!("deskd: unexpected child {p} exited");
         }
         drained == Drained::More
@@ -746,7 +753,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     loop {
         // with output waiting, only look whether a command has arrived
         let wait_ms = match (&d.session, more) {
-            (None, _) => FOREVER,
+            (None, _) => IDLE_TICK_MS,
             (Some(_), false) => TICK_MS,
             (Some(_), true) => 0,
         };

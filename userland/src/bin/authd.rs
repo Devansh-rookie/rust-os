@@ -34,7 +34,7 @@ use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
 };
 use linked_list_allocator::LockedHeap;
-use userland::fs::{Control, Fs, FsError};
+use userland::fs::{Control, Fs};
 use userland::*;
 
 const HEAP_SIZE: usize = 6 * 1024 * 1024;
@@ -91,19 +91,6 @@ fn read_text(fs: &Fs, path: &str) -> String {
         }
     }
     String::from_utf8(data).unwrap_or_else(|_| die(2, &alloc::format!("{path} is not valid UTF-8")))
-}
-
-/// Replaces the contents of /etc/shadow. One write puts the whole new text in place; a longer old
-/// text is cut off afterwards. Truncating first would leave a moment with no accounts at all.
-fn write_shadow(fs: &Fs, text: &str) -> Result<(), FsError> {
-    let f = fs.open("/etc/shadow", fsproto::wire::O_WRITE)?;
-    if f.write(0, text.as_bytes())? != text.len() {
-        return Err(FsError(fsproto::wire::ENOSPC));
-    }
-    if f.stat()?.size != text.len() as u64 {
-        f.truncate(text.len() as u64)?;
-    }
-    f.close()
 }
 
 fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
@@ -322,10 +309,10 @@ impl Service {
             &mut self.scratch,
         )
         .map_err(refused)?;
-        write_shadow(&self.fs, &db.to_shadow()).map_err(|e| {
+        authd::sysfs::store_shadow(&mut self.fs, &db.to_shadow()).map_err(|e| {
             print(&alloc::format!(
                 "authd: cannot store the password: {}\n",
-                fsproto::wire::status_msg(e.0)
+                fsproto::wire::status_msg(e)
             ));
             Status::Failed
         })?;

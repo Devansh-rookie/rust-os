@@ -17,7 +17,9 @@
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
+pub mod files;
 pub mod session;
+pub mod supervise;
 
 /// Longest payload of one frame.
 pub const MAX_PAYLOAD: usize = 1000;
@@ -76,8 +78,8 @@ pub enum FsReq {
     Create {
         path: String,
     },
-    /// Renames the finished file `from` to `to` in one step. With `replace` a file at `to` is
-    /// replaced, its mode and owner staying as they were (and nothing happens if it may not be
+    /// Makes the finished file `from` what `to` names, in one step. With `replace` a file at `to`
+    /// takes its contents and keeps its owner, group and mode (nothing happens if it may not be
     /// written); without it anything at `to` is EEXIST.
     Commit {
         from: String,
@@ -212,6 +214,9 @@ pub enum FromDeskd {
         id: u32,
         rep: FsRep,
     },
+    /// The machine has a disk and the file service cannot use it. The daemon starts nothing in its
+    /// place (the accounts are on that disk) and ends.
+    NoDisk,
 }
 
 struct W(Vec<u8>);
@@ -648,6 +653,7 @@ impl Message for FromDeskd {
                 rep.put(&mut w);
                 6
             }
+            FromDeskd::NoDisk => 10,
         };
         frame(ty, w)
     }
@@ -655,6 +661,7 @@ impl Message for FromDeskd {
     fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
         let mut r = R(payload);
         let m = match ty {
+            10 => FromDeskd::NoDisk,
             1 => FromDeskd::Ready {
                 persistent: match r.u8()? {
                     0 => false,
@@ -871,6 +878,7 @@ mod tests {
         vec![
             FromDeskd::Ready { persistent: true },
             FromDeskd::Ready { persistent: false },
+            FromDeskd::NoDisk,
             FromDeskd::Accounts {
                 setup: true,
                 users: vec![],

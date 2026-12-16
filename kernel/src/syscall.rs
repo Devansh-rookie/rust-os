@@ -315,6 +315,7 @@ fn blk_open() -> u64 {
     match crate::virtio_blk::claim(id, alive) {
         Ok(blocks) => blocks,
         Err(crate::virtio_blk::ClaimError::NoDevice) => ENODEV,
+        Err(crate::virtio_blk::ClaimError::Unusable) => EIO,
         Err(crate::virtio_blk::ClaimError::ReadOnly) => EROFS,
         Err(crate::virtio_blk::ClaimError::Busy) => EBUSY,
     }
