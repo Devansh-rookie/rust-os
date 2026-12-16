@@ -70,6 +70,16 @@ impl Fs {
                 }
                 None => FsRep::Err(-2),
             },
+            FsReq::Load { path, offset, len } => match self.0.get(&path) {
+                Some(d) => {
+                    let s = (offset as usize).min(d.len());
+                    FsRep::Loaded {
+                        file: deskproto::Ident { ino: 1, uid: 1000 },
+                        data: d[s..(s + len as usize).min(d.len())].to_vec(),
+                    }
+                }
+                None => FsRep::Err(-2),
+            },
             FsReq::Write {
                 path,
                 truncate,
@@ -98,15 +108,15 @@ impl Fs {
                 self.0.insert(path, Vec::new());
                 FsRep::Done
             }
-            FsReq::Commit { from, to, replace } => {
-                if !replace && self.0.contains_key(&to) {
+            FsReq::Commit { from, to, over } => {
+                if over.is_none() && self.0.contains_key(&to) {
                     return FsRep::Err(-17);
                 }
                 let Some(data) = self.0.remove(&from) else {
                     return FsRep::Err(-2);
                 };
                 self.0.insert(to, data);
-                FsRep::Done
+                FsRep::Saved(deskproto::Ident { ino: 1, uid: 1000 })
             }
         }
     }

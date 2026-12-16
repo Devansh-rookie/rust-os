@@ -1,7 +1,7 @@
 //! Text editor: a buffer of lines with a cursor, plus loading and saving through file requests.
 use crate::xfer::{Loader, MAX_FILE, Saver, Step, XferError};
 use alloc::{format, string::String, vec, vec::Vec};
-use deskproto::{FsRep, FsReq, MAX_PATH};
+use deskproto::{FsRep, FsReq, Ident, MAX_PATH};
 use fsproto::wire::{EEXIST, ENAMETOOLONG};
 
 /// Longest line in characters (the window scrolls sideways).
@@ -88,8 +88,12 @@ pub struct Editor {
     /// Counts changes to the text, so a finished save knows whether it wrote the latest text.
     edits: u64,
     /// `path` is only a suggested name: no file has been read from or written to it yet, so the
-    /// first save must not replace whatever is there.
+    /// first save takes the first numbered name that is free.
     untitled: bool,
+    /// The file the text was loaded from or last saved as. A save goes over this file or not at
+    /// all; without one it takes only a name that is free. It stays with the text when the text
+    /// outlives its session.
+    file: Option<Ident>,
     io: Io,
 }
 
@@ -130,6 +134,7 @@ impl Editor {
             status: format!("New file {path}"),
             edits: 0,
             untitled: false,
+            file: None,
             io: Io::Idle,
         }
     }
@@ -270,14 +275,15 @@ impl Editor {
                     FsReq::Commit {
                         from: temp.clone(),
                         to: path.clone(),
-                        replace: !self.untitled,
+                        over: self.file,
                     },
                 ),
                 Step::Failed(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
             },
             Phase::Committing => {
                 let why = match rep {
-                    FsRep::Done => {
+                    FsRep::Saved(file) => {
+                        self.file = Some(file);
                         self.dirty = self.edits != edits;
                         self.status = if self.dirty {
                             format!("Saved {path}, without the changes made since")
@@ -302,7 +308,7 @@ impl Editor {
                     let r = FsReq::Commit {
                         from: temp.clone(),
                         to: path.clone(),
-                        replace: false,
+                        over: None,
                     };
                     (Phase::Committing, r)
                 } else {
@@ -331,12 +337,13 @@ impl Editor {
                     self.io = Io::Loading { path, loader };
                     Some(r)
                 }
-                Step::Done(bytes) => {
+                Step::Done((file, bytes)) => {
                     match self.set_text(&bytes) {
                         Ok(()) => {
                             self.status = format!("Loaded {path} ({} bytes)", bytes.len());
                             self.path = path;
                             self.untitled = false;
+                            self.file = Some(file);
                         }
                         Err(e) => self.status = format!("{path}: {}", e.message()),
                     }

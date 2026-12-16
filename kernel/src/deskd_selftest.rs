@@ -327,10 +327,10 @@ fn editor_saves(link: &mut deskd::Link) {
         truncate: true,
         data: data.to_vec(),
     };
-    let commit = |to: &str, replace| FsReq::Commit {
+    let commit = |to: &str, over| FsReq::Commit {
         from: p(temp),
         to: p(to),
-        replace,
+        over,
     };
     let stat = |path: &str| FsReq::Stat { path: p(path) };
     assert_eq!(ask(link, create()), FsRep::Done);
@@ -339,9 +339,11 @@ fn editor_saves(link: &mut deskd::Link) {
         ask(link, stat(temp)),
         FsRep::Stat { mode: 0o600, .. }
     ));
-    let taken = commit("/home/alice/desk-note.txt", false);
+    let taken = commit("/home/alice/desk-note.txt", None);
     assert_eq!(ask(link, taken), FsRep::Err(EEXIST));
-    assert_eq!(ask(link, commit(dst, false)), FsRep::Done);
+    let FsRep::Saved(file) = ask(link, commit(dst, None)) else {
+        panic!("a commit to a free name failed")
+    };
     assert!(matches!(
         ask(link, stat(dst)),
         FsRep::Stat {
@@ -352,8 +354,11 @@ fn editor_saves(link: &mut deskd::Link) {
     ));
     assert_eq!(ask(link, create()), FsRep::Done);
     assert_eq!(ask(link, write(b"12345")), FsRep::Wrote(5));
-    assert_eq!(ask(link, commit("/etc/passwd", true)), FsRep::Err(EACCES));
-    assert_eq!(ask(link, commit(dst, true)), FsRep::Done);
+    assert_eq!(
+        ask(link, commit("/etc/passwd", Some(file))),
+        FsRep::Err(EACCES)
+    );
+    assert_eq!(ask(link, commit(dst, Some(file))), FsRep::Saved(file));
     assert_eq!(ask(link, stat(temp)), FsRep::Err(ENOENT));
     let read = FsReq::Read {
         path: p(dst),

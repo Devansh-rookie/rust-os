@@ -44,6 +44,14 @@ pub enum ProtoError {
     Malformed,
 }
 
+/// Which file a name stood for when it was loaded or saved.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ident {
+    pub ino: u64,
+    /// The owner: inode numbers are used again.
+    pub uid: u32,
+}
+
 /// What a file request asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsReq {
@@ -78,13 +86,22 @@ pub enum FsReq {
     Create {
         path: String,
     },
-    /// Makes the finished file `from` what `to` names, in one step. With `replace` a file at `to`
-    /// takes its contents and keeps its owner, group and mode (nothing happens if it may not be
-    /// written); without it anything at `to` is EEXIST.
+    /// Makes the finished file `from` what `to` names, in one step, and answers with
+    /// [FsRep::Saved]. With `over`, the document was loaded from or saved as that file: the file
+    /// takes the contents and keeps its owner, group and mode, and nothing happens (ESTALE) if
+    /// `to` names another file by now. Without `over` anything at `to` is EEXIST.
     Commit {
         from: String,
         to: String,
-        replace: bool,
+        over: Option<Ident>,
+    },
+    /// Reads a document to edit, answered with [FsRep::Loaded]. A load starts at offset 0, which
+    /// opens the file; the chunks after it come from that same open file, whatever the path names
+    /// by then. It ends with the first chunk shorter than `len`.
+    Load {
+        path: String,
+        offset: u64,
+        len: u32,
     },
 }
 
@@ -104,6 +121,13 @@ pub enum FsRep {
     /// How many bytes a write took.
     Wrote(u32),
     Done,
+    /// A chunk of a document, and the file it was read from.
+    Loaded {
+        file: Ident,
+        data: Vec<u8>,
+    },
+    /// A commit happened; this is the file the document is now.
+    Saved(Ident),
 }
 
 /// Kernel to daemon.
@@ -247,6 +271,10 @@ impl W {
     fn str(&mut self, s: &str) {
         self.bytes(s.as_bytes());
     }
+    fn ident(&mut self, id: Ident) {
+        self.u64(id.ino);
+        self.u32(id.uid);
+    }
 }
 
 struct R<'a>(&'a [u8]);
@@ -284,6 +312,12 @@ impl<'a> R<'a> {
     }
     fn str(&mut self) -> Result<String, ProtoError> {
         String::from_utf8(self.bytes()?).map_err(|_| ProtoError::Malformed)
+    }
+    fn ident(&mut self) -> Result<Ident, ProtoError> {
+        Ok(Ident {
+            ino: self.u64()?,
+            uid: self.u32()?,
+        })
     }
     fn path(&mut self) -> Result<String, ProtoError> {
         let s = self.str()?;
@@ -354,11 +388,20 @@ impl FsReq {
                 w.u8(7);
                 w.str(path);
             }
-            FsReq::Commit { from, to, replace } => {
+            FsReq::Commit { from, to, over } => {
                 w.u8(8);
                 w.str(from);
                 w.str(to);
-                w.u8(*replace as u8);
+                w.u8(over.is_some() as u8);
+                if let Some(id) = over {
+                    w.ident(*id);
+                }
+            }
+            FsReq::Load { path, offset, len } => {
+                w.u8(9);
+                w.str(path);
+                w.u64(*offset);
+                w.u32(*len);
             }
         }
     }
@@ -401,12 +444,19 @@ impl FsReq {
             8 => FsReq::Commit {
                 from: r.path()?,
                 to: r.path()?,
-                replace: match r.u8()? {
-                    0 => false,
-                    1 => true,
+                over: match r.u8()? {
+                    0 => None,
+                    1 => Some(r.ident()?),
                     _ => return Err(ProtoError::Malformed),
                 },
             },
+            9 => {
+                let (path, offset, len) = (r.path()?, r.u64()?, r.u32()?);
+                if len as usize > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsReq::Load { path, offset, len }
+            }
             _ => return Err(ProtoError::Malformed),
         })
     }
@@ -443,6 +493,15 @@ impl FsRep {
                 w.u32(*n);
             }
             FsRep::Done => w.u8(6),
+            FsRep::Loaded { file, data } => {
+                w.u8(7);
+                w.ident(*file);
+                w.bytes(data);
+            }
+            FsRep::Saved(file) => {
+                w.u8(8);
+                w.ident(*file);
+            }
         }
     }
 
@@ -476,6 +535,14 @@ impl FsRep {
             }
             5 => FsRep::Wrote(r.u32()?),
             6 => FsRep::Done,
+            7 => {
+                let (file, data) = (r.ident()?, r.bytes()?);
+                if data.len() > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsRep::Loaded { file, data }
+            }
+            8 => FsRep::Saved(r.ident()?),
             _ => return Err(ProtoError::Malformed),
         })
     }
@@ -860,7 +927,10 @@ mod tests {
                 req: FsReq::Commit {
                     from: "/home/alice/.save~00".into(),
                     to: p(),
-                    replace: true,
+                    over: Some(Ident {
+                        ino: u64::MAX,
+                        uid: 1000,
+                    }),
                 },
             },
             ToDeskd::Fs {
@@ -868,7 +938,15 @@ mod tests {
                 req: FsReq::Commit {
                     from: "/".repeat(MAX_PATH),
                     to: "/".repeat(MAX_PATH),
-                    replace: false,
+                    over: None,
+                },
+            },
+            ToDeskd::Fs {
+                id: 16,
+                req: FsReq::Load {
+                    path: p(),
+                    offset: 1 << 40,
+                    len: 800,
                 },
             },
         ]
@@ -965,6 +1043,23 @@ mod tests {
             FromDeskd::Fs {
                 id: 7,
                 rep: FsRep::Done,
+            },
+            FromDeskd::Fs {
+                id: 8,
+                rep: FsRep::Loaded {
+                    file: Ident {
+                        ino: u64::MAX,
+                        uid: 1000,
+                    },
+                    data: vec![9; MAX_DATA],
+                },
+            },
+            FromDeskd::Fs {
+                id: 9,
+                rep: FsRep::Saved(Ident {
+                    ino: 7,
+                    uid: u32::MAX,
+                }),
             },
         ]
     }

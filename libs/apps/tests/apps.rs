@@ -2,8 +2,8 @@
 use apps::editor::Editor;
 use apps::files::{Act, Files, join, parent};
 use apps::xfer::MAX_FILE;
-use deskproto::{FsRep, FsReq, MAX_DATA};
-use fsproto::wire::{EACCES, EEXIST, ENOENT, ENOSPC};
+use deskproto::{FsRep, FsReq, Ident, MAX_DATA};
+use fsproto::wire::{EACCES, EEXIST, ENOENT, ENOSPC, ESTALE};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -12,9 +12,22 @@ struct Fake {
     dirs: Vec<String>,
     /// Bytes that can still be written before the disk is full (None: no end).
     room: Option<usize>,
+    /// Which file each name stands for, once somebody has asked.
+    inos: BTreeMap<String, u64>,
+    last_ino: u64,
 }
 
 impl Fake {
+    fn ident(&mut self, path: &str) -> Ident {
+        if !self.inos.contains_key(path) {
+            self.last_ino += 1;
+            self.inos.insert(path.into(), self.last_ino);
+        }
+        Ident {
+            ino: self.inos[path],
+            uid: 1000,
+        }
+    }
     fn new() -> Fake {
         let mut f = Fake {
             dirs: vec!["/".into(), "/home".into(), "/home/alice".into()],
@@ -71,6 +84,15 @@ impl Fake {
                 }
                 None => FsRep::Err(ENOENT),
             },
+            FsReq::Load { path, offset, len } => {
+                let Some(d) = self.files.get(&path) else {
+                    return FsRep::Err(ENOENT);
+                };
+                let s = (offset as usize).min(d.len());
+                let data = d[s..(s + len as usize).min(d.len())].to_vec();
+                let file = self.ident(&path);
+                FsRep::Loaded { file, data }
+            }
             FsReq::Write {
                 path,
                 offset,
@@ -118,18 +140,25 @@ impl Fake {
                 self.files.insert(path, Vec::new());
                 FsRep::Done
             }
-            FsReq::Commit { from, to, replace } => {
+            FsReq::Commit { from, to, over } => {
                 if to.ends_with("/secret") {
                     return FsRep::Err(EACCES);
                 }
-                if !replace && (self.files.contains_key(&to) || self.dirs.contains(&to)) {
-                    return FsRep::Err(EEXIST);
+                let taken = self.files.contains_key(&to) || self.dirs.contains(&to);
+                match over {
+                    Some(file) if !taken || self.ident(&to) != file => return FsRep::Err(ESTALE),
+                    None if taken => return FsRep::Err(EEXIST),
+                    _ => {}
                 }
                 let Some(data) = self.files.remove(&from) else {
                     return FsRep::Err(ENOENT);
                 };
+                if over.is_none() {
+                    self.inos.remove(&to);
+                }
+                let file = self.ident(&to);
                 self.files.insert(to, data);
-                FsRep::Done
+                FsRep::Saved(file)
             }
         }
     }
@@ -607,4 +636,59 @@ fn a_file_that_appears_while_a_new_document_is_being_saved_is_not_replaced() {
         assert_eq!(fs.files["/home/alice/untitled-2.txt"], b"m");
         assert!(!e.dirty, "{}", e.status);
     }
+}
+
+// ---- regressions: a document is saved over the file it came from, or not at all ----
+
+#[test]
+fn a_document_is_not_saved_over_another_file_of_the_same_name() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/x");
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    e.type_char('!');
+    // the session ends, and while its user is away the name is given to another file
+    e.interrupted();
+    fs.inos.remove("/home/alice/a.txt");
+    fs.files
+        .insert("/home/alice/a.txt".into(), b"bait".to_vec());
+    fs.ident("/home/alice/a.txt");
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/home/alice/a.txt"], b"bait");
+    assert!(e.dirty && e.status.contains("replaced"), "{}", e.status);
+}
+
+#[test]
+fn a_load_that_is_rejected_leaves_the_document_with_the_file_it_came_from() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/x");
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    let was = fs.ident("/home/alice/a.txt");
+    // the same name, another file by now, and one the Editor does not take
+    fs.inos.remove("/home/alice/a.txt");
+    fs.files.insert("/home/alice/a.txt".into(), vec![0]);
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(e.text(), "hello\nworld\n");
+    assert_ne!(fs.ident("/home/alice/a.txt"), was);
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/home/alice/a.txt"], [0]);
+    assert!(e.status.contains("replaced"), "{}", e.status);
+}
+
+#[test]
+fn chunks_of_two_different_files_are_not_one_document() {
+    let mut e = Editor::new("/x");
+    e.open("/home/alice/a.txt");
+    let file = Ident { ino: 1, uid: 1000 };
+    let data = vec![b'a'; MAX_DATA];
+    assert!(e.reply(FsRep::Loaded { file, data }).is_some());
+    let file = Ident { ino: 2, uid: 1000 };
+    let data = b"b".to_vec();
+    assert!(e.reply(FsRep::Loaded { file, data }).is_none());
+    assert_eq!(e.text(), "");
+    assert_eq!(e.path, "/x");
 }

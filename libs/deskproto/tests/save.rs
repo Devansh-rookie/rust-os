@@ -8,6 +8,7 @@ use perm::Cred;
 
 const ROOT: u64 = 1;
 const ALICE: u64 = 2;
+const BOBS: u64 = 3;
 
 struct Service {
     s: Server,
@@ -60,8 +61,29 @@ impl UserFs for Service {
             len,
         });
         let data = n.map(|r| self.buf[..r.a as usize].to_vec());
-        self.close(handle);
+        Service::close(self, handle);
         data
+    }
+    fn open(&mut self, path: &str) -> Result<(u32, Ident), i32> {
+        let handle = Service::open(self, path, O_READ)?;
+        let r = self.call(Request::Fident { handle })?;
+        let file = Ident {
+            ino: r.a,
+            uid: r.b as u32,
+        };
+        Ok((handle, file))
+    }
+    fn read_open(&mut self, handle: u32, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let len = len as u32;
+        let r = self.call(Request::Read {
+            handle,
+            offset,
+            len,
+        })?;
+        Ok(self.buf[..r.a as usize].to_vec())
+    }
+    fn close(&mut self, handle: u32) {
+        self.call(Request::Close { handle }).unwrap();
     }
     fn write(
         &mut self,
@@ -83,12 +105,12 @@ impl UserFs for Service {
             offset,
             len,
         });
-        self.close(handle);
+        Service::close(self, handle);
         Ok(n?.a as usize)
     }
     fn create(&mut self, path: &str) -> Result<(), i32> {
         let handle = self.open(path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)?;
-        self.close(handle);
+        Service::close(self, handle);
         Ok(())
     }
     fn mkdir(&mut self, path: &str) -> Result<(), i32> {
@@ -130,6 +152,8 @@ impl Service {
 struct Desk {
     fs: Service,
     files: Files,
+    /// What the Editor holds besides its text: the file the document was loaded from or saved as.
+    doc: Option<(String, Ident)>,
 }
 
 impl Desk {
@@ -137,6 +161,7 @@ impl Desk {
         let mut s = Server::new(1 << 20);
         s.bind(ROOT, Cred::ROOT).unwrap();
         s.bind(ALICE, Cred::new(1000, 100, &[]).unwrap()).unwrap();
+        s.bind(BOBS, Cred::new(1001, 100, &[]).unwrap()).unwrap();
         let mut fs = Service {
             s,
             buf: vec![0; BUF_SIZE],
@@ -150,6 +175,7 @@ impl Desk {
         Desk {
             fs,
             files: Files::new("/home/alice", 1000),
+            doc: None,
         }
     }
 
@@ -204,14 +230,21 @@ impl Desk {
             data: text.as_bytes().to_vec(),
         });
         assert_eq!(wrote, FsRep::Wrote(text.len() as u32));
+        // a document that has a file is saved over that file, any other only to a free name
+        let over = match &self.doc {
+            Some((path, file)) if replace && path == to => Some(*file),
+            _ => None,
+        };
         let done = self.ask(FsReq::Commit {
             from: path(),
             to: to.into(),
-            replace,
+            over,
         });
-        if done != FsRep::Done {
-            assert_eq!(self.ask(FsReq::Remove { path: path() }), FsRep::Done);
+        if let FsRep::Saved(file) = done {
+            self.doc = Some((to.into(), file));
+            return FsRep::Done;
         }
+        assert_eq!(self.ask(FsReq::Remove { path: path() }), FsRep::Done);
         done
     }
 }
@@ -220,6 +253,7 @@ impl Desk {
 fn a_file_of_the_users_own_keeps_its_mode() {
     let mut d = Desk::new();
     d.file("/home/alice/notes", "old", (1000, 100), 0o640);
+    d.load("/home/alice/notes");
     assert_eq!(d.save("/home/alice/notes", "new text", true), FsRep::Done);
     assert_eq!(
         d.look("/home/alice/notes"),
@@ -232,6 +266,7 @@ fn a_file_of_the_users_own_keeps_its_mode() {
 fn a_file_of_somebody_else_that_everyone_may_write() {
     let mut d = Desk::new();
     d.file("/home/alice/shared", "old", (0, 0), 0o666);
+    d.load("/home/alice/shared");
     assert_eq!(d.save("/home/alice/shared", "new text", true), FsRep::Done);
     assert_eq!(
         d.look("/home/alice/shared"),
@@ -244,6 +279,7 @@ fn a_file_of_somebody_else_that_everyone_may_write() {
 fn a_file_of_somebody_else_that_the_users_group_may_write() {
     let mut d = Desk::new();
     d.file("/home/alice/team", "old", (1001, 100), 0o664);
+    d.load("/home/alice/team");
     assert_eq!(d.save("/home/alice/team", "new text", true), FsRep::Done);
     assert_eq!(
         d.look("/home/alice/team"),
@@ -255,6 +291,7 @@ fn a_file_of_somebody_else_that_the_users_group_may_write() {
 fn a_file_in_a_group_the_user_cannot_give_files_to() {
     let mut d = Desk::new();
     d.file("/home/alice/odd", "old", (1000, 7), 0o644);
+    d.load("/home/alice/odd");
     assert_eq!(d.save("/home/alice/odd", "new text", true), FsRep::Done);
     assert_eq!(
         d.look("/home/alice/odd"),
@@ -266,6 +303,7 @@ fn a_file_in_a_group_the_user_cannot_give_files_to() {
 fn a_writable_file_in_a_directory_that_is_not() {
     let mut d = Desk::new();
     d.file("/srv/board", "old", (0, 0), 0o666);
+    d.load("/srv/board");
     assert_eq!(d.save("/srv/board", "new text", true), FsRep::Done);
     assert_eq!(d.look("/srv/board"), ("new text".into(), (0, 0), 0o666));
     assert_eq!(d.names("/srv"), ["board"]);
@@ -276,6 +314,7 @@ fn a_writable_file_in_a_directory_that_is_not() {
 fn a_file_the_user_may_not_write_is_refused_and_nothing_is_left_behind() {
     let mut d = Desk::new();
     d.file("/home/alice/roots", "old", (0, 0), 0o644);
+    d.load("/home/alice/roots");
     assert_eq!(
         d.save("/home/alice/roots", "new text", true),
         FsRep::Err(EACCES)
@@ -283,6 +322,7 @@ fn a_file_the_user_may_not_write_is_refused_and_nothing_is_left_behind() {
     assert_eq!(d.look("/home/alice/roots"), ("old".into(), (0, 0), 0o644));
     assert_eq!(d.names("/home/alice"), ["roots"]);
     d.file("/srv/roots", "old", (0, 0), 0o644);
+    d.load("/srv/roots");
     assert_eq!(d.save("/srv/roots", "new text", true), FsRep::Err(EACCES));
     assert_eq!(d.look("/srv/roots"), ("old".into(), (0, 0), 0o644));
     assert_eq!(d.names("/home/alice"), ["roots"]);
@@ -344,12 +384,22 @@ fn until_the_commit_the_target_is_untouched() {
 const BOB: (u32, u32) = (1001, 100);
 
 impl Desk {
-    /// What the Editor does to open a file.
+    /// What the Editor does to open a file it then accepts. The reply is shortened to the text.
     fn load(&mut self, path: &str) -> FsRep {
-        self.ask(FsReq::Read {
+        match self.read_document(path, 0) {
+            FsRep::Loaded { file, data } => {
+                self.doc = Some((path.into(), file));
+                FsRep::Data(data)
+            }
+            other => other,
+        }
+    }
+
+    fn read_document(&mut self, path: &str, offset: u64) -> FsRep {
+        self.ask(FsReq::Load {
             path: path.into(),
-            offset: 0,
-            len: 4096,
+            offset,
+            len: 800,
         })
     }
 
@@ -456,5 +506,178 @@ fn the_text_is_not_written_where_somebody_else_could_put_another_file() {
     assert_eq!(d.names("/srv/bob"), ["notes"]);
     assert_eq!(d.names("/home/alice"), [".save~00"]);
     assert_eq!(d.ask(FsReq::Remove { path: temp() }), FsRep::Done);
+    assert!(d.names("/home/alice").is_empty());
+}
+
+impl Desk {
+    /// What bob does from a session of his own.
+    fn bob(&mut self, f: impl FnOnce(&mut Service)) {
+        self.fs.badge = BOBS;
+        f(&mut self.fs);
+        self.fs.badge = ALICE;
+    }
+
+    /// The session ends and its user signs in again: the daemon's state of it is gone.
+    fn sign_in_again(&mut self) {
+        self.files = Files::new("/home/alice", 1000);
+    }
+}
+
+#[test]
+fn a_file_that_was_swapped_while_the_user_was_signed_out() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    d.file("/shared/notes", "text", (1000, 100), 0o600);
+    assert_eq!(d.load("/shared/notes"), FsRep::Data(b"text".to_vec()));
+    d.sign_in_again();
+    d.bob(|fs| {
+        fs.unlink("/shared/notes").unwrap();
+        fs.write("/shared/notes", 0, true, b"bait").unwrap();
+        fs.chmod("/shared/notes", 0o666).unwrap();
+    });
+    assert_eq!(d.save("/shared/notes", "private", true), FsRep::Err(ESTALE));
+    assert_eq!(d.look("/shared/notes"), ("bait".into(), BOB, 0o666));
+}
+
+#[test]
+fn a_file_that_was_taken_away_while_the_user_was_signed_out() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    d.file("/shared/notes", "text", (1000, 100), 0o600);
+    assert_eq!(d.load("/shared/notes"), FsRep::Data(b"text".to_vec()));
+    d.sign_in_again();
+    d.bob(|fs| fs.unlink("/shared/notes").unwrap());
+    assert_eq!(d.save("/shared/notes", "private", true), FsRep::Err(ESTALE));
+    assert!(d.names("/shared").is_empty());
+}
+
+#[test]
+fn a_load_that_the_editor_rejects_changes_nothing_about_the_next_save() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    d.file("/shared/notes", "text", (1000, 100), 0o600);
+    assert_eq!(d.load("/shared/notes"), FsRep::Data(b"text".to_vec()));
+    d.bob(|fs| {
+        fs.unlink("/shared/notes").unwrap();
+        fs.write("/shared/notes", 0, true, b"\0").unwrap();
+        fs.chmod("/shared/notes", 0o666).unwrap();
+    });
+    // the Editor does not take a file with a NUL in it, and keeps the text, the path and the file
+    // it has
+    let rejected = d.read_document("/shared/notes", 0);
+    assert!(matches!(rejected, FsRep::Loaded { data, .. } if data == [0]));
+    assert_eq!(d.save("/shared/notes", "private", true), FsRep::Err(ESTALE));
+    assert_eq!(d.look("/shared/notes"), ("\0".into(), BOB, 0o666));
+}
+
+#[test]
+fn a_directory_that_is_swapped_from_above_during_a_save() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o777);
+    d.fs.mkdir("/srv/bob/mine").unwrap();
+    let temp = || String::from("/srv/bob/mine/.save~00");
+    assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
+    d.bob(|fs| {
+        fs.rename("/srv/bob/mine", "/srv/bob/was").unwrap();
+        fs.mkdir("/srv/bob/mine").unwrap();
+        fs.write("/srv/bob/mine/.save~00", 0, true, b"").unwrap();
+        fs.chmod("/srv/bob/mine/.save~00", 0o666).unwrap();
+    });
+    let req = FsReq::Write {
+        path: temp(),
+        offset: 0,
+        truncate: true,
+        data: b"private".to_vec(),
+    };
+    assert_eq!(d.ask(req), FsRep::Wrote(7));
+    assert_eq!(d.look("/srv/bob/mine/.save~00").0, "");
+}
+
+#[test]
+fn all_chunks_of_a_load_come_from_the_file_that_was_opened() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    let text = "a".repeat(1000);
+    d.file("/shared/notes", &text, (1000, 100), 0o644);
+    let FsRep::Loaded { file, data } = d.read_document("/shared/notes", 0) else {
+        panic!("the load did not start");
+    };
+    assert_eq!(data, text.as_bytes()[..800]);
+    d.bob(|fs| {
+        fs.unlink("/shared/notes").unwrap();
+        fs.write("/shared/notes", 0, true, &[b'b'; 1000]).unwrap();
+    });
+    let data = text.as_bytes()[800..].to_vec();
+    assert_eq!(
+        d.read_document("/shared/notes", 800),
+        FsRep::Loaded { file, data }
+    );
+    // that was the end of it: there is nothing to go on with, least of all the new file
+    assert_eq!(d.read_document("/shared/notes", 800), FsRep::Err(ESTALE));
+}
+
+#[test]
+fn a_load_is_not_taken_up_in_the_middle() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", &"a".repeat(1000), (1000, 100), 0o644);
+    d.file("/home/alice/other", "text", (1000, 100), 0o644);
+    assert_eq!(
+        d.read_document("/home/alice/notes", 800),
+        FsRep::Err(ESTALE)
+    );
+    d.read_document("/home/alice/notes", 0);
+    assert_eq!(
+        d.read_document("/home/alice/other", 800),
+        FsRep::Err(ESTALE)
+    );
+    d.sign_in_again();
+    assert_eq!(
+        d.read_document("/home/alice/notes", 800),
+        FsRep::Err(ESTALE)
+    );
+}
+
+#[test]
+fn loads_do_not_use_up_the_sessions_handles() {
+    let mut d = Desk::new();
+    d.file("/home/alice/long", &"a".repeat(1000), (1000, 100), 0o644);
+    d.file("/home/alice/short", "text", (1000, 100), 0o644);
+    for _ in 0..3 * fsserver::MAX_HANDLES {
+        d.read_document("/home/alice/long", 0);
+        d.read_document("/home/alice/short", 0);
+    }
+    assert_eq!(d.load("/home/alice/short"), FsRep::Data(b"text".to_vec()));
+}
+
+#[test]
+fn text_kept_over_a_new_sign_in_is_saved_if_the_file_is_unchanged() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", "text", (1000, 100), 0o600);
+    d.load("/home/alice/notes");
+    d.sign_in_again();
+    assert_eq!(d.save("/home/alice/notes", "more text", true), FsRep::Done);
+    assert_eq!(
+        d.look("/home/alice/notes"),
+        ("more text".into(), (1000, 100), 0o600)
+    );
+}
+
+#[test]
+fn a_commit_without_a_file_never_goes_over_one() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", "text", (1000, 100), 0o600);
+    assert_eq!(
+        d.save("/home/alice/notes", "private", true),
+        FsRep::Err(EEXIST)
+    );
+    assert_eq!(d.look("/home/alice/notes").0, "text");
+}
+
+#[test]
+fn no_text_is_staged_in_a_home_that_others_can_rearrange() {
+    let mut d = Desk::new();
+    d.fs.chmod("/home/alice", 0o777).unwrap();
+    let path = String::from("/home/alice/.save~00");
+    assert_eq!(d.ask(FsReq::Create { path }), FsRep::Err(EACCES));
     assert!(d.names("/home/alice").is_empty());
 }
