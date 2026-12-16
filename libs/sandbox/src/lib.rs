@@ -188,6 +188,7 @@ pub fn may_see(viewer: &Identity, target: &Identity) -> bool {
 }
 
 pub mod exits;
+pub mod filter;
 pub mod quota;
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub const HELD: u64 = 42;
 pub fn run() {
     console_input();
     process_list();
+    syscall_filters();
 }
 
 /// The pids the calling process is shown by SYS_PS.
@@ -102,6 +103,160 @@ fn console_input() {
             "a user's program that was not given the console can read it",
         );
     }
+}
+
+const ESRCH: i64 = -3;
+const EINVAL: i64 = -22;
+const ENOSYS: i64 = -38;
+
+const fn bit(n: u64) -> u64 {
+    1 << n
+}
+
+fn can_list() -> i64 {
+    let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+    ps(&mut buf)
+}
+
+/// A process's syscall filter narrows only, and what it starts inherits it.
+fn syscall_filters() {
+    if spawn_args("sandbox-probe", &["filter-self"], NO_CAP, 0) < 0 || reap() != 0 {
+        fail(250, "a self-imposed syscall filter does not hold");
+    }
+    if spawn_args("sandbox-probe", &["filter-children"], NO_CAP, 0) < 0 || reap() != 0 {
+        fail(251, "a syscall filter for children does not hold");
+    }
+    // a utility is filtered from its first instruction, a program that is no utility is not
+    let Ok((r, w)) = pipe() else {
+        fail(252, "no pipe")
+    };
+    let header = [
+        "stage1", "/", "nofs", "in:null", "out:cap", "err:cap", "30000",
+    ];
+    let pid = spawn_caps("sleep", &header, &[(w, R_SEND), (w, R_SEND)]);
+    if pid < 0 {
+        fail(253, "cannot start a utility");
+    }
+    let (status, mask) = syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0);
+    let mask = mask as u64;
+    let needed = bit(SYS_EXIT) | bit(SYS_SLEEP) | bit(SYS_STREAM_WRITE) | bit(SYS_CAP_CLOSE);
+    let denied = [
+        SYS_SPAWN,
+        SYS_SPAWN_CAPS,
+        SYS_SPAWN_USER,
+        SYS_SPAWN_CAPS_USER,
+        SYS_WRITE,
+        SYS_CONSOLE_READ,
+        SYS_CONSOLE_CAP,
+        SYS_PS,
+        SYS_KILL,
+        SYS_KILL_JOB,
+        SYS_PIPE,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_RESOLVE,
+        SYS_NET_PING,
+        SYS_BLK_OPEN,
+    ];
+    if status != 0 || mask & needed != needed || denied.iter().any(|&n| mask & bit(n) != 0) {
+        fail(254, "a utility was not started with its syscall filter");
+    }
+    if kill(pid) != 0 || reap() != 137 {
+        fail(255, "cannot end the utility");
+    }
+    cap_close(r);
+    cap_close(w);
+    let pid = spawn_args("sandbox-probe", &["nap"], NO_CAP, 0);
+    if syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0) != (0, -1) {
+        fail(
+            246,
+            "a program that is no utility was started with a filter",
+        );
+    }
+    if kill(pid) != 0 || reap() != 137 {
+        fail(247, "cannot end the unfiltered child");
+    }
+    if syscall2(SYS_SANDBOX_INFO, 2, getpid(), 0).0 != ESRCH {
+        fail(
+            248,
+            "the filter of a process that is no child was disclosed",
+        );
+    }
+}
+
+/// Exits with the number of the first check that does not hold, or 0.
+fn expect(n: u64, holds: bool) {
+    if !holds {
+        uprintln!("sandbox-probe: FAILED: syscall filter check {n}");
+        exit(n)
+    }
+}
+
+/// Mode `filter-self`: narrows its own filter step by step.
+pub fn filter_self() -> ! {
+    expect(1, filter(u64::MAX, FILTER_SELF) == (0, u64::MAX));
+    expect(2, can_list() > 0);
+    expect(3, filter(!bit(SYS_PS), FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(4, can_list() == EPERM);
+    expect(5, getpid() as i64 > 0);
+    // asking for everything again gives nothing back
+    expect(6, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(7, can_list() == EPERM);
+    expect(8, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
+    expect(9, filter(u64::MAX, 2).0 == EINVAL);
+    // nor does a child get it back, or a child of the child
+    expect(
+        10,
+        spawn_args("sandbox-probe", &["filter-child"], NO_CAP, 0) >= 0 && reap() == HELD as i64,
+    );
+    // down to nothing: every call is refused except narrowing further and exiting
+    expect(11, filter(0, FILTER_SELF) == (0, 0));
+    expect(12, getpid() as i64 == EPERM);
+    expect(13, cap_close(0) == EPERM);
+    expect(14, syscall(9999, 0, 0, 0) == ENOSYS);
+    expect(15, filter(u64::MAX, FILTER_SELF) == (0, 0));
+    exit(0)
+}
+
+/// Mode `filter-children`: narrows what it starts and keeps its own calls.
+pub fn filter_children() -> ! {
+    expect(
+        21,
+        filter(!bit(SYS_PS), FILTER_CHILDREN) == (0, !bit(SYS_PS)),
+    );
+    expect(22, can_list() > 0);
+    expect(
+        23,
+        spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
+            && reap() == HELD as i64,
+    );
+    expect(24, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
+    expect(
+        25,
+        spawn_caps("sandbox-probe", &["filter-grandchild"], &[]) >= 0 && reap() == HELD as i64,
+    );
+    expect(26, can_list() > 0);
+    exit(0)
+}
+
+/// Mode `filter-child`: started by a process that may not list processes.
+pub fn filter_child() -> ! {
+    expect(31, can_list() == EPERM);
+    expect(32, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(33, can_list() == EPERM);
+    expect(
+        34,
+        spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
+            && reap() == HELD as i64,
+    );
+    exit(HELD)
+}
+
+pub fn filter_grandchild() -> ! {
+    expect(41, can_list() == EPERM);
+    expect(42, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(43, can_list() == EPERM);
+    exit(HELD)
 }
 
 /// True if this process has no way to console input: not by the read call, not by minting a

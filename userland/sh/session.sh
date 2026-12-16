@@ -91,5 +91,6 @@ rm -r /big1 /big2 /big3 /big4 /big5 /big6 /big7 /big8 /big9 /big10 /big11
 rm /nested.sh /home/user/first.txt /home/c.txt
 ls /home/user
 ls /
+mkdir /ft && stat /ft && rmdir /ft && tail -n 1 /test.sh && sleep 1 && uptime && echo 'sh: every utility ran'
 echo sh: session end
 exit 0

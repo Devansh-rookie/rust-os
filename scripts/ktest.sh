@@ -285,7 +285,7 @@ for l in \
   "cat: write error: broken pipe" "broken-pipe-status=0" \
   "sh: ls: cannot start: too many open files" "emfile-status=1" "after-emfile" \
   "bgjob" "wait-status=0" "none" \
-  "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
+  "home" "test.sh" "sh: every utility ran" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
 sh_line 'sh: $HOME: variable is not set'

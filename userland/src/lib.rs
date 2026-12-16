@@ -43,6 +43,7 @@ pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
 pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_RECV_REPLY: u64 = 32;
+pub const SYS_FILTER: u64 = 33;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -445,6 +446,20 @@ pub fn ps(buf: &mut [u8]) -> i64 {
 pub fn signal_ready() {
     let pid = getpid().to_le_bytes();
     send(0, &pid, NO_CAP);
+}
+
+/// [filter] scope: this process and everything it starts from now on.
+pub const FILTER_SELF: u64 = 0;
+/// [filter] scope: only what this process starts from now on.
+pub const FILTER_CHILDREN: u64 = 1;
+
+/// Narrows the system calls this process or its future children may make: bit n of `mask` allows
+/// call number n, and a call that is not allowed fails with EPERM. The mask is intersected with the
+/// one in force, so nothing is ever given back; children inherit it. Exiting and this call itself
+/// stay allowed. Returns (0 or a negative error, the mask now in force for the scope).
+pub fn filter(mask: u64, scope: u64) -> (i64, u64) {
+    let (r, m) = syscall2(SYS_FILTER, mask, scope, 0);
+    (r, m as u64)
 }
 
 pub fn cap_close(h: u64) -> i64 {

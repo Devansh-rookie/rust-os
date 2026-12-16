@@ -106,6 +106,10 @@ pub struct Thread {
     /// A utility started by an unconfined process (a shell) acts for that process: it may kill the
     /// shell's other children. Not inherited, unlike `confined`.
     acts_for_parent: bool,
+    /// The system calls the process may make (see [sandbox::filter]), and the ones what it starts
+    /// from now on may make, which are never more. Both only narrow.
+    pub filter: u64,
+    pub child_filter: u64,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
@@ -169,6 +173,8 @@ impl Thread {
             caps: CapTable::default(),
             confined: false,
             acts_for_parent: false,
+            filter: sandbox::filter::ALL,
+            child_filter: sandbox::filter::ALL,
             killed: false,
             deadline: None,
             parent: None,
@@ -485,7 +491,7 @@ fn spawn_inner(
             return Err((SpawnFail::Full, caps));
         }
         let id = s.next_id;
-        let (ident, job, parent, meter, job_owner, parent_confined) = match origin {
+        let (ident, job, parent, meter, job_owner, parent_confined, filter) = match origin {
             Origin::Kernel => (
                 sandbox::Identity::KERNEL,
                 id,
@@ -493,6 +499,7 @@ fn spawn_inner(
                 Arc::new(Meter::new(page_limit(sandbox::Class::System))),
                 None,
                 false,
+                sandbox::filter::ALL,
             ),
             Origin::Process | Origin::ProcessAs(_) => {
                 let p = &s.threads[s.current()];
@@ -533,7 +540,13 @@ fn spawn_inner(
                 } else {
                     (p.job, p.job_owner)
                 };
-                (ident, job, Some(p.id), meter, job_owner, p.confined)
+                // the child's system calls: what the parent leaves its children, less for a utility
+                let filter = if utilspec::is_utility(name) {
+                    p.child_filter & sandbox::filter::for_utility(name)
+                } else {
+                    p.child_filter
+                };
+                (ident, job, Some(p.id), meter, job_owner, p.confined, filter)
             }
         };
         let image = if image_pages == 0 {
@@ -571,6 +584,8 @@ fn spawn_inner(
         // confinement is inherited: what a confined process starts is confined too
         t.confined = confined || parent_confined;
         t.acts_for_parent = confined && !parent_confined && parent.is_some();
+        t.filter = filter;
+        t.child_filter = filter;
         t.job_owner = job_owner;
         t.parent = parent;
         t.net_ok = net_ok;
@@ -1037,6 +1052,18 @@ pub fn kill_child(caller: u32, child: u32) -> bool {
             && s.threads.iter().any(|t| t.id == child && t.parent == scope)
     });
     allowed && kill(child)
+}
+
+/// The syscall filter of the live process `child`, if `caller` started it.
+pub fn filter_of_child(caller: u32, child: u32) -> Option<u64> {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .find(|t| t.id == child && t.parent == Some(caller) && t.state != State::Dead)
+            .map(|t| t.filter)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
