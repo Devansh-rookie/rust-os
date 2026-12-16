@@ -22,7 +22,7 @@ extern crate alloc;
 use core::ptr::{read_volatile, write_volatile};
 use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
-use fsserver::{BindPolicy, Buf, MAX_SESSIONS, Server};
+use fsserver::{BindPolicy, Buf, MAX_SESSIONS, Outbox, Sent, Server};
 use linked_list_allocator::LockedHeap;
 use persist::{OpenError, Origin, Store};
 use userland::*;
@@ -32,8 +32,11 @@ const HEAP_SIZE: usize = 6 * 1024 * 1024;
 const FS_CAPACITY: usize = 1024 * 1024;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
-/// How long to wait for a client to take a reply before treating it as dead.
+/// How long a client has to take a reply before it is treated as dead. Nobody waits for it in the
+/// meantime (see [Outbox]).
 const REPLY_TIMEOUT_MS: u64 = 200;
+/// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
+const MAX_REFUSALS: usize = 4;
 
 /// What the control channel (badge 0) may bind. Today vfsd has exactly one control channel, held by
 /// whoever created the endpoint and passed on to authd and the installer, so it is unrestricted.
@@ -167,10 +170,10 @@ fn open_disk(server: &mut Server) -> Option<Store<KernelDisk>> {
     }
 }
 
-/// Saves the tree; failing to do so is fatal (stopping is better than telling clients that data is
-/// safe when it is not).
+/// Saves the tree if it has changed (a request that was refused has not changed it); failing to
+/// do so is fatal (stopping is better than telling clients that data is safe when it is not).
 fn save(store: &mut Store<KernelDisk>, server: &Server) {
-    if let Err(e) = store.commit(server.vfs()) {
+    if let Err(e) = store.commit_if_changed(server.vfs()) {
         print(&alloc::format!(
             "vfsd: FATAL: cannot save the tree to the disk: {e:?}\n"
         ));
@@ -188,17 +191,65 @@ struct Link {
     mapped: bool,
 }
 
-fn send_reply(reply: i64, r: &Reply) -> bool {
-    send_reply_cap(reply, r, NO_CAP)
+/// An answer its client has not taken yet.
+struct Owed {
+    /// The capability to answer on. A session's belongs to its [Link]; a refusal's belongs to this.
+    to: i64,
+    reply: Reply,
+    /// The capability handed over with the reply (Delegate), closed once the answer is settled.
+    xfer: u64,
+    badge: u64,
+    /// The session this answer delegates, revoked if the answer is never taken.
+    delegated: Option<u64>,
 }
 
-/// Answers a client, handing it the capability `xfer` (a handle of ours, or NO_CAP) along with it.
-fn send_reply_cap(reply: i64, r: &Reply, xfer: u64) -> bool {
+/// Answers on the control channel, waiting for the (trusted) client to take it.
+fn send_reply(reply: i64, r: &Reply) -> bool {
     let mut m = [0u8; MAX_MSG];
     let Ok(n) = r.encode(&mut m) else {
         return false;
     };
-    send_timeout(reply as u64, &m[..n], xfer, REPLY_TIMEOUT_MS) == 0
+    send_timeout(reply as u64, &m[..n], NO_CAP, REPLY_TIMEOUT_MS) == 0
+}
+
+/// One attempt to hand a client its answer, with the capability that goes with it. A timeout of 0
+/// waits one clock tick at most.
+fn try_reply(o: &Owed) -> Sent {
+    let mut m = [0u8; MAX_MSG];
+    let Ok(n) = o.reply.encode(&mut m) else {
+        return Sent::Gone;
+    };
+    match send_timeout(o.to as u64, &m[..n], o.xfer, 0) {
+        0 => Sent::Taken,
+        ETIMEDOUT => Sent::Waiting,
+        _ => Sent::Gone,
+    }
+}
+
+/// What follows once an answer has been taken or given up on.
+fn settle(
+    server: &mut Server,
+    links: &mut [Link; MAX_SESSIONS],
+    outbox: &mut Outbox<Owed>,
+    key: usize,
+    o: Owed,
+    taken: bool,
+) {
+    if key >= MAX_SESSIONS {
+        cap_close(o.to as u64); // a refusal: there is no session behind it
+        return;
+    }
+    if !taken {
+        // the client is gone or stuck: forget it and release what it held open
+        print("vfsd: client unresponsive, dropping session\n");
+        if let Some(child) = o.delegated {
+            let _ = server.revoke(o.badge, child);
+        }
+        release(server, links, outbox, key, o.badge);
+    }
+    if o.xfer != NO_CAP {
+        cap_close(o.xfer);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -228,22 +279,38 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     print("vfsd: serving\n");
     // the control channel's reply endpoint (-1 = not attached)
     let mut ctl_reply: i64 = -1;
+    let mut outbox: Outbox<Owed> = Outbox::new();
     let mut buf = [0u8; 256];
     loop {
-        let (n, cap, badge) = recv_full(0, &mut buf, FOREVER);
+        if let Some((key, o, taken)) = outbox.turn(uptime_ms(), try_reply) {
+            settle(&mut server, &mut links, &mut outbox, key, o, taken);
+        }
+        // with answers still to deliver, only look for a request (one tick at most)
+        let wait = if outbox.is_empty() { FOREVER } else { 0 };
+        let (n, cap, badge) = recv_full(0, &mut buf, wait);
+        if n == ETIMEDOUT {
+            continue;
+        }
         if n < 0 {
             print("vfsd: receive failed\n");
             exit(1);
         }
         let msg = &buf[..n as usize];
         if badge == 0 {
-            control(&mut server, &mut links, &mut ctl_reply, msg, cap);
+            control(
+                &mut server,
+                &mut links,
+                &mut outbox,
+                &mut ctl_reply,
+                msg,
+                cap,
+            );
             continue;
         }
         let Ok(slot) = server.session_for(badge) else {
             // a badge nobody bound (or too many clients): no session. The only thing a client can
             // be told is the refusal of its attach request, which carries the capability to answer on.
-            refuse(msg, cap);
+            refuse(&mut outbox, msg, cap, badge);
             continue;
         };
         let req = match Request::decode(msg) {
@@ -252,12 +319,41 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 if cap >= 0 {
                     cap_close(cap as u64);
                 }
-                if links[slot].reply >= 0 {
-                    send_reply(links[slot].reply, &Reply::err(EPROTO));
+                if links[slot].reply >= 0 && outbox.free_key(slot..slot + 1).is_some() {
+                    let o = Owed {
+                        to: links[slot].reply,
+                        reply: Reply::err(EPROTO),
+                        xfer: NO_CAP,
+                        badge,
+                        delegated: None,
+                    };
+                    match try_reply(&o) {
+                        Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
+                        sent => settle(
+                            &mut server,
+                            &mut links,
+                            &mut outbox,
+                            slot,
+                            o,
+                            sent == Sent::Taken,
+                        ),
+                    }
                 }
                 continue;
             }
         };
+        if let Some(old) = outbox.take(slot) {
+            // a client waits for each answer before it asks again. One that did not has given up
+            // on the answer: attaching a new reply endpoint is fine, anything else ends the session.
+            let reattach = matches!(req, Request::AttachReply);
+            settle(&mut server, &mut links, &mut outbox, slot, old, reattach);
+            if !reattach {
+                if cap >= 0 {
+                    cap_close(cap as u64);
+                }
+                continue;
+            }
+        }
         let mutates = req.mutates();
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
@@ -298,7 +394,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 match server.revoke(badge, child) {
                     Ok(()) => {
                         if let Some(s) = child_slot {
-                            release_link(&mut links[s]);
+                            release_link(&mut links[s], &mut outbox, s);
                         }
                         Reply::new(OK, 0, 0)
                     }
@@ -352,30 +448,53 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         if mutates && let Some(st) = store.as_mut() {
             save(st, &server);
         }
-        let reply_to = links[slot].reply;
-        if reply_to >= 0 && !send_reply_cap(reply_to, &reply, xfer) {
-            // the client is gone or stuck: forget it and release what it held open
-            print("vfsd: client unresponsive, dropping session\n");
-            if let Some(child) = delegated {
-                let _ = server.revoke(badge, child);
+        let o = Owed {
+            to: links[slot].reply,
+            reply,
+            xfer,
+            badge,
+            delegated,
+        };
+        if o.to < 0 {
+            if xfer != NO_CAP {
+                cap_close(xfer);
             }
-            release(&mut server, &mut links, slot, badge);
+            continue;
         }
-        if xfer != NO_CAP {
-            cap_close(xfer);
+        match try_reply(&o) {
+            Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
+            sent => settle(
+                &mut server,
+                &mut links,
+                &mut outbox,
+                slot,
+                o,
+                sent == Sent::Taken,
+            ),
         }
     }
 }
 
 /// Ends the session in this slot: closes its handles, its reply endpoint and unmaps its window.
-fn release(server: &mut Server, links: &mut [Link; MAX_SESSIONS], slot: usize, badge: u64) {
+fn release(
+    server: &mut Server,
+    links: &mut [Link; MAX_SESSIONS],
+    outbox: &mut Outbox<Owed>,
+    slot: usize,
+    badge: u64,
+) {
     server.close_session(badge);
-    release_link(&mut links[slot]);
+    release_link(&mut links[slot], outbox, slot);
 }
 
 /// Closes a session slot's reply endpoint and unmaps its shared buffer, so the slot can serve the
-/// next client.
-fn release_link(link: &mut Link) {
+/// next client. An answer still owed to the session goes with it.
+fn release_link(link: &mut Link, outbox: &mut Outbox<Owed>, slot: usize) {
+    if let Some(o) = outbox.take(slot)
+        && o.xfer != NO_CAP
+    {
+        cap_close(o.xfer);
+    }
     if link.reply >= 0 {
         cap_close(link.reply as u64);
     }
@@ -390,12 +509,24 @@ fn release_link(link: &mut Link) {
 }
 
 /// Answers the refusal of an attach request from a badge without a session, and drops anything else.
-fn refuse(msg: &[u8], cap: i64) {
+fn refuse(outbox: &mut Outbox<Owed>, msg: &[u8], cap: i64, badge: u64) {
     if cap < 0 {
         return;
     }
     if matches!(Request::decode(msg), Ok(Request::AttachReply)) {
-        send_reply(cap, &Reply::err(EACCES));
+        let o = Owed {
+            to: cap,
+            reply: Reply::err(EACCES),
+            xfer: NO_CAP,
+            badge,
+            delegated: None,
+        };
+        if try_reply(&o) == Sent::Waiting
+            && let Some(key) = outbox.free_key(MAX_SESSIONS..MAX_SESSIONS + MAX_REFUSALS)
+        {
+            outbox.park(key, uptime_ms() + REPLY_TIMEOUT_MS, o);
+            return;
+        }
     }
     cap_close(cap as u64);
 }
@@ -404,6 +535,7 @@ fn refuse(msg: &[u8], cap: i64) {
 fn control(
     server: &mut Server,
     links: &mut [Link; MAX_SESSIONS],
+    outbox: &mut Outbox<Owed>,
     ctl_reply: &mut i64,
     msg: &[u8],
     cap: i64,
@@ -449,7 +581,7 @@ fn control(
     let reply = server.control_with(&CONTROL_POLICY, req);
     if reply.status == OK {
         for slot in ending {
-            release_link(&mut links[slot]);
+            release_link(&mut links[slot], outbox, slot);
         }
     }
     if !send_reply(*ctl_reply, &reply) {

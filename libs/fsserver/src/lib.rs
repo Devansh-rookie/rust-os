@@ -16,7 +16,9 @@ use fsproto::wire::*;
 use perm::{Access, Cred};
 use vfs::{Errno, Ino, Kind, Vfs};
 
+mod outbox;
 mod policy;
+pub use outbox::{Outbox, Sent};
 pub use policy::{APP_ID_MIN, BindPolicy, Confine};
 
 pub const MAX_SESSIONS: usize = 16;
