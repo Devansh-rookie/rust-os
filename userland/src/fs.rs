@@ -163,6 +163,13 @@ impl Fs {
     }
 }
 
+/// Puts the data of the next request into the buffer shared with the file service.
+fn fill_buffer(data: &[u8]) {
+    assert!(data.len() <= BUF_SIZE);
+    // SAFETY: as in read: the buffer is mapped, and the data fits it.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
+}
+
 impl fsproto::sysfs::SystemFs for Fs {
     fn size(&mut self, path: &str) -> Result<Option<u64>, i32> {
         match self.stat(path) {
@@ -267,8 +274,7 @@ impl File<'_> {
         let mut done = 0;
         while done < data.len() {
             let n = (data.len() - done).min(BUF_SIZE);
-            // SAFETY: as in read: the buffer is mapped and n <= BUF_SIZE.
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), shm_slice(), n) };
+            fill_buffer(&data[done..done + n]);
             let r = self.fs.call(Request::Write {
                 handle: self.h,
                 offset: offset + done as u64,
@@ -288,8 +294,7 @@ impl File<'_> {
         if data.len() > BUF_SIZE {
             return Err(FsError(EINVAL));
         }
-        // SAFETY: as in read: the buffer is mapped, and data.len() <= BUF_SIZE was checked above.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
+        fill_buffer(data);
         self.fs
             .call(Request::Replace {
                 handle: self.h,
