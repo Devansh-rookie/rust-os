@@ -141,6 +141,15 @@ impl<'a> Sys for UserSys<'a> {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.fs.rename(from, to).map_err(code)
     }
+    fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
+        self.fs.chmod(path, mode).map_err(code)
+    }
+    fn owner(&mut self, path: &str) -> Res<(u32, u32)> {
+        self.fs.owner(path).map_err(code)
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()> {
+        self.fs.chown(path, Some(uid), Some(gid)).map_err(code)
+    }
     fn kill(&mut self, pid: u64) -> Res<()> {
         status(userland::kill(i64::try_from(pid).map_err(|_| EFAULT)?)).map(|_| ())
     }

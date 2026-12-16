@@ -3,7 +3,7 @@
 //! streams: nothing here holds a whole input in memory except where the text says so.
 use crate::path::{basename, is_ancestor_or_same, join, resolve};
 use crate::stdio::Stdio;
-use crate::{CHUNK, E, ESRCH, Sys, errmsg};
+use crate::{CHUNK, E, ESRCH, Res, Sys, errmsg};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
@@ -495,35 +495,115 @@ fn is_dir<S: Sys>(cx: &mut Cx<'_, S>, p: &str) -> bool {
     cx.sys.stat(p).is_ok_and(|s| s.kind == b'd')
 }
 
-/// Copies one file: opens the target with O_TRUNC, so the caller must have ruled out source == target.
-fn copy_file<S: Sys>(cx: &mut Cx<'_, S>, from: &str, to: &str) -> Result<(), (bool, E)> {
-    let src = cx.sys.open(from, O_READ).map_err(|e| (true, e))?;
-    let dst = match cx.sys.open(to, O_WRITE | O_CREATE | O_TRUNC) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = cx.sys.close(src);
-            return Err((false, e));
-        }
-    };
+/// Why one file was not copied.
+enum CopyErr {
+    Source(E),
+    Target(E),
+    /// The copy that would replace the target could not be set up beside it.
+    Temp(E),
+    /// Replacing the target would give it another owner or group.
+    Owner(E),
+}
+
+/// Writes all of `src` into `dst` and closes `dst`, also on failure.
+fn copy_into<S: Sys>(cx: &mut Cx<'_, S>, src: &S::File, dst: S::File) -> Result<(), CopyErr> {
     let mut buf = alloc::vec![0u8; CHUNK];
     let mut off = 0u64;
     let res = loop {
-        match cx.sys.read(&src, off, &mut buf) {
+        match cx.sys.read(src, off, &mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 if let Err(e) = cx.sys.write(&dst, off, &buf[..n]) {
-                    break Err((false, e));
+                    break Err(CopyErr::Target(e));
                 }
                 off += n as u64;
             }
-            Err(e) => break Err((true, e)),
+            Err(e) => break Err(CopyErr::Source(e)),
         }
     };
-    let c1 = cx.sys.close(src);
-    let c2 = cx.sys.close(dst);
+    let closed = cx.sys.close(dst);
     res?;
-    c1.map_err(|e| (true, e))?;
-    c2.map_err(|e| (false, e))
+    closed.map_err(CopyErr::Target)
+}
+
+/// Creates an empty file next to `to` under a name nothing else has: its path and the open file.
+fn create_temp<S: Sys>(cx: &mut Cx<'_, S>, to: &str) -> Res<(String, S::File)> {
+    let dir = &to[..to.len() - basename(to).len()]; // with its trailing slash
+    // a path can be so close to the length limit that only a very short name fits beside it; the
+    // target's own name fit, so one character always does
+    let short = MAX_PATH - dir.len() < 5;
+    for (i, c) in "0123456789~#%+=@".chars().enumerate() {
+        let path = if short {
+            format!("{dir}{c}")
+        } else {
+            format!("{dir}.cp~{i:x}")
+        };
+        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL) {
+            Ok(f) => return Ok((path, f)),
+            Err(EEXIST) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(EEXIST)
+}
+
+/// Replaces the existing file `to` by a finished copy of `src`, renamed over it, so a full disk, a
+/// read error or a power cut on the way leaves the old contents in place. The copy gets the mode,
+/// owner and group of the file it replaces; when it cannot, nothing is replaced.
+fn replace_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    src: &S::File,
+    to: &str,
+    mode: u16,
+) -> Result<(), CopyErr> {
+    // a rename asks only about the directory: whether the file itself may be written is asked here
+    let probe = cx.sys.open(to, O_WRITE).map_err(CopyErr::Target)?;
+    cx.sys.close(probe).map_err(CopyErr::Target)?;
+    let owner = cx.sys.owner(to).map_err(CopyErr::Target)?;
+    let (tmp, dst) = create_temp(cx, to).map_err(CopyErr::Temp)?;
+    // private until it is complete, whatever the mode of the file it will replace
+    let mut ready = cx.sys.chmod(&tmp, 0o600).map_err(CopyErr::Temp);
+    if ready.is_ok() {
+        ready = match cx.sys.owner(&tmp) {
+            Ok(o) if o == owner => Ok(()),
+            Ok(_) => cx.sys.chown(&tmp, owner.0, owner.1).map_err(CopyErr::Owner),
+            Err(e) => Err(CopyErr::Temp(e)),
+        };
+    }
+    let res = match ready {
+        Ok(()) => copy_into(cx, src, dst)
+            .and_then(|()| cx.sys.chmod(&tmp, mode & 0o777).map_err(CopyErr::Temp))
+            .and_then(|()| cx.sys.rename(&tmp, to).map_err(CopyErr::Target)),
+        Err(e) => {
+            let _ = cx.sys.close(dst);
+            Err(e)
+        }
+    };
+    if res.is_err() {
+        // the failure being reported is the one that matters, not one of cleaning up
+        let _ = cx.sys.unlink(&tmp);
+    }
+    res
+}
+
+/// Copies one file. A target that existed is untouched if the copy fails, and one that did not
+/// exist does not exist afterwards.
+fn copy_file<S: Sys>(cx: &mut Cx<'_, S>, from: &str, to: &str) -> Result<(), CopyErr> {
+    let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
+    let res = match cx.sys.stat(to) {
+        Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
+        Ok(st) => replace_file(cx, &src, to, st.mode),
+        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL) {
+            Ok(dst) => copy_into(cx, &src, dst).inspect_err(|_| {
+                let _ = cx.sys.unlink(to);
+            }),
+            Err(e) => Err(CopyErr::Target(e)),
+        },
+        Err(e) => Err(CopyErr::Target(e)),
+    };
+    let closed = cx.sys.close(src);
+    res?;
+    closed.map_err(CopyErr::Source)
 }
 
 /// One cp/mv source: (as typed, absolute path, absolute target).
@@ -595,9 +675,25 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             ok = false;
             continue;
         }
-        if let Err((at_source, e)) = copy_file(cx, &from, &to) {
-            let p = if at_source { &arg } else { &to };
-            cx.err_path("cp", p, e);
+        if let Err(why) = copy_file(cx, &from, &to) {
+            match why {
+                CopyErr::Source(e) => cx.err_path("cp", &arg, e),
+                CopyErr::Target(e) => cx.err_path("cp", &to, e),
+                CopyErr::Temp(e) => cx.err(
+                    "cp",
+                    &format!(
+                        "{to}: cannot write a temporary file beside it: {} (left as it was)",
+                        errmsg(e)
+                    ),
+                ),
+                CopyErr::Owner(e) => cx.err(
+                    "cp",
+                    &format!(
+                        "{to}: replacing it would change its owner or group: {} (left as it was)",
+                        errmsg(e)
+                    ),
+                ),
+            }
             ok = false;
         }
     }

@@ -82,6 +82,15 @@ impl Sys for OneFile<'_> {
     fn rename(&mut self, _: &str, _: &str) -> Res<()> {
         unreachable!()
     }
+    fn chmod(&mut self, _: &str, _: u16) -> Res<()> {
+        unreachable!()
+    }
+    fn owner(&mut self, _: &str) -> Res<(u32, u32)> {
+        unreachable!()
+    }
+    fn chown(&mut self, _: &str, _: u32, _: u32) -> Res<()> {
+        unreachable!()
+    }
     fn kill(&mut self, _: u64) -> Res<()> {
         unreachable!()
     }
