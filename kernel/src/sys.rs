@@ -30,6 +30,12 @@ pub fn unix_time() -> u64 {
 static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static BLK_WRITE_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `ferrite.blk-write-test=1` was given: the disk is scratch and the virtio-blk self-test may write to it.
+pub fn blk_write_test() -> bool {
+    BLK_WRITE_TEST.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 /// `ferrite.persist-check=1` was given: this is the second boot of the persistence test.
 pub fn persist_check() -> bool {
@@ -100,6 +106,7 @@ pub fn probe_dtb(x0: usize) {
         core::sync::atomic::Ordering::Relaxed,
     );
     PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
+    BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
     crate::power::set_conduit(f.string("psci", "method"));
     let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];
     let (cpus, total) = match f.cpu_ids(&mut cpu_ids) {

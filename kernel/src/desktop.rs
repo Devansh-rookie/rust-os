@@ -39,7 +39,8 @@ pub fn uptime_ms() -> u64 {
         frq != 0,
         "CNTFRQ_EL0 is zero: the firmware did not program the generic timer"
     );
-    cnt * 1000 / frq
+    // in 128 bits: cnt * 1000 overflows 64 bits after 213 days of a 1 GHz counter
+    (u128::from(cnt) * 1000 / u128::from(frq)) as u64
 }
 
 /// The tray's network state from the network stack.

@@ -22,6 +22,8 @@ trap 'rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
 dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
+# the disk is scratch, so the virtio-blk self-test may write to it (no other boot passes this)
+blk_append=" ferrite.blk-write-test=1"
 # A virtio-net NIC on QEMU user networking (slirp: gateway 10.0.2.2, DNS 10.0.2.3, DHCP lease 10.0.2.15).
 # KTEST_NO_NET=1 boots without it and then requires the kernel's explicit "virtio-net SKIPPED" line.
 net_args="-netdev user,id=n0 -device virtio-net-device,netdev=n0"
@@ -103,7 +105,7 @@ mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
 timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
-  -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
+  -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
 # await TEXT SECONDS: waits for the next occurrence of TEXT in the log after the previous one
@@ -360,6 +362,7 @@ if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"
 else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
+  echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
   ! echo "$out" | grep -q "^vfsd: mounted the disk"
@@ -473,5 +476,22 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
   echo "second boot passed: files, accounts and password hashes survived a reboot"
+
+  # Third boot, without any boot argument, on a disk of random bytes: a normal boot must not write to
+  # the disk at all, not even a test pattern that it restores (the modification time would show that).
+  ro=$dir/ro.img
+  dd if=/dev/urandom of="$ro" bs=1048576 count=8 2>/dev/null
+  touch -t 200001010000 "$ro" "$dir/ro.stamp"
+  sum=$(cksum <"$ro")
+  status=0
+  out3=$(timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting \
+    -drive if=none,id=d0,file="$ro",format=raw -device virtio-blk-device,drive=d0 \
+    -kernel target/aarch64-unknown-none-softfloat/$profile/kernel </dev/null 2>&1) || status=$?
+  echo "$out3"
+  [ "$status" -eq 0 ] || { echo "third boot FAILED: qemu exited with status $status (124 = timeout/hang)"; exit 1; }
+  echo "$out3" | grep -q "^selftest: virtio-blk OK (16384 sectors, read-only checks" || { echo "third boot FAILED: the read-only disk self-test did not run"; exit 1; }
+  [ "$(cksum <"$ro")" = "$sum" ] || { echo "third boot FAILED: a boot without arguments changed the disk"; exit 1; }
+  [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
+  echo "third boot passed: a boot without arguments did not write to the disk"
 fi
 echo "boot test passed"

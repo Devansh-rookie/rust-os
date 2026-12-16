@@ -1,5 +1,10 @@
 //! virtio-blk driver (polled, one request in flight): 512-byte sector read/write and FLUSH.
 //!
+//! A caller waiting for the device polls for a moment and then sleeps between polls, so a slow
+//! request does not keep its CPU's interrupts masked. A request that exceeds its deadline fails with
+//! [BlkError::Timeout] and stays outstanding; later requests wait for it to finish before they touch
+//! the queue or the bounce buffer, so the disk works again as soon as the device does.
+//!
 //! Request validation, status mapping and the 4096-byte block adapter live in the host-tested
 //! `blkdev` crate; this file only moves requests across the virtqueue.
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
@@ -10,7 +15,7 @@ use blkdev::{
     BLOCK_SIZE, BlkError, Block4k, BlockDevice, Geometry, SECTOR_SIZE, T_FLUSH, T_IN, T_OUT,
     request_header, status_to_result,
 };
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 
 const DEVICE_ID: u32 = 2;
 const QN: usize = 8;
@@ -21,7 +26,21 @@ const F_FLUSH: u32 = 1 << 9;
 const BOUNCE_PAGES: usize = 8;
 const BOUNCE_BYTES: usize = BOUNCE_PAGES * 4096;
 const STATUS_PENDING: u8 = 0xff; // not a valid virtio-blk status: tells us the device never wrote one
-const POLL_LIMIT: u32 = 50_000_000;
+/// How long a waiter polls before it starts sleeping between polls (well under a 10 ms tick).
+const SPIN_MS: u64 = 2;
+/// How long a request may take before its caller gets [BlkError::Timeout].
+const TIMEOUT_MS: u64 = 10_000;
+/// How long a later request waits for one that timed out, before it times out itself.
+const STALE_WAIT_MS: u64 = 1_000;
+
+/// Gives up the CPU until the next timer tick. Whatever runs meanwhile (the idle thread, if nothing
+/// else) has interrupts enabled, also when the caller has them masked.
+fn sleep_tick() {
+    crate::sched::without_irq(|| {
+        crate::sched::set_blocked(Some(crate::irq::ticks() + 1));
+        crate::sched::block();
+    })
+}
 
 const DESC_NEXT: u16 = 1;
 const DESC_WRITE: u16 = 2;
@@ -48,6 +67,8 @@ pub struct BlockDev {
     bounce: usize,
     last_used: u16,
     avail_idx: u16,
+    /// A request was handed to the device and its completion has not been seen yet.
+    in_flight: bool,
     broken: bool,
 }
 
@@ -82,6 +103,7 @@ impl BlockDev {
             bounce: mem + 12288,
             last_used: 0,
             avail_idx: 0,
+            in_flight: false,
             broken: false,
         })
     }
@@ -99,9 +121,37 @@ impl BlockDev {
         data: usize,
         device_writes: bool,
     ) -> Result<(), BlkError> {
+        self.start(ty, sector, data, device_writes)?;
+        self.t.notify(0);
+        self.wait_done(TIMEOUT_MS)?;
+        // SAFETY: status byte in the io frame, written by the device before the used entry.
+        let s = unsafe { ((self.io + 16) as *const u8).read_volatile() };
+        status_to_result(s)
+    }
+
+    /// Makes sure the queue and the bounce buffer are ours: a request that timed out earlier has
+    /// to finish first. The queue is notified again, in case the device never saw that request.
+    fn settle(&mut self) -> Result<(), BlkError> {
         if self.broken {
             return Err(BlkError::DeviceBroken);
         }
+        if self.in_flight {
+            self.t.notify(0);
+            // its status is dropped: that caller was already told Timeout
+            self.wait_done(STALE_WAIT_MS)?;
+        }
+        Ok(())
+    }
+
+    /// Puts one request on the queue, without notifying the device.
+    fn start(
+        &mut self,
+        ty: u32,
+        sector: u64,
+        data: usize,
+        device_writes: bool,
+    ) -> Result<(), BlkError> {
+        self.settle()?;
         let status = self.io + 16;
         let hdr = request_header(ty, sector);
         // SAFETY: ring, io and bounce are private frames owned by this driver; descriptors 0..3 and
@@ -131,33 +181,45 @@ impl BlockDev {
             fence(Ordering::SeqCst);
             ((avail + 2) as *mut u16).write_volatile(self.avail_idx);
         }
-        self.t.notify(0);
+        self.in_flight = true;
+        Ok(())
+    }
+
+    /// Waits until the device has finished the request on the queue, at most `timeout_ms`.
+    fn wait_done(&mut self, timeout_ms: u64) -> Result<(), BlkError> {
         let used = self.ring + 4096;
-        for _ in 0..POLL_LIMIT {
+        let t0 = crate::desktop::uptime_ms();
+        loop {
             fence(Ordering::SeqCst);
             // SAFETY: reading the used ring the device updates in our queue memory.
             let idx = unsafe { ((used + 2) as *const u16).read_volatile() };
             if idx != self.last_used {
+                // the entry, the status and the data may only be read after the index
+                fence(Ordering::Acquire);
                 // SAFETY: slot index is masked into the QN-entry used ring.
                 let id = unsafe {
                     ((used + 4 + (self.last_used as usize % QN) * 8) as *const u32).read_volatile()
                 };
                 self.last_used = self.last_used.wrapping_add(1);
+                self.in_flight = false;
                 self.t.ack_interrupts();
                 if id != 0 {
                     // we only ever submit head 0: anything else means the device is not behaving
                     self.broken = true;
                     return Err(BlkError::DeviceBroken);
                 }
-                // SAFETY: status byte in the io frame, written by the device before the used entry.
-                let s = unsafe { (status as *const u8).read_volatile() };
-                return status_to_result(s);
+                return Ok(());
             }
-            core::hint::spin_loop();
+            let waited = crate::desktop::uptime_ms() - t0;
+            if waited >= timeout_ms {
+                return Err(BlkError::Timeout);
+            }
+            if waited < SPIN_MS {
+                core::hint::spin_loop();
+            } else {
+                sleep_tick();
+            }
         }
-        // the device may still DMA into the bounce buffer: never reuse it
-        self.broken = true;
-        Err(BlkError::Timeout)
     }
 }
 
@@ -188,6 +250,7 @@ impl BlockDevice for BlockDev {
         self.geo.check_io(sector, buf.len(), true)?;
         let mut s = sector;
         for chunk in buf.chunks(BOUNCE_BYTES) {
+            self.settle()?;
             // SAFETY: bounce holds BOUNCE_BYTES >= chunk.len() bytes and no request is in flight.
             unsafe {
                 core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.bounce as *mut u8, chunk.len())
@@ -204,16 +267,31 @@ impl BlockDevice for BlockDev {
     }
 }
 
+/// A request the device is slow to answer (here: one it is never notified of) times out without
+/// taking the disk out of service. Only reads.
+fn timeout_selftest(dev: &mut BlockDev) {
+    let mut sec = [0u8; SECTOR_SIZE];
+    dev.start(T_IN, 0, SECTOR_SIZE, true).expect("start");
+    assert_eq!(dev.wait_done(30), Err(BlkError::Timeout));
+    assert!(dev.in_flight);
+    dev.read(0, &mut sec)
+        .expect("read after a timed-out request");
+    assert!(!dev.in_flight);
+    crate::println!("selftest: virtio-blk timeout OK (a timed-out request left the disk usable)");
+}
+
 fn pattern(sector: u64, buf: &mut [u8]) {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = (sector as u8) ^ (i as u8).wrapping_mul(31) ^ 0xa5;
     }
 }
 
-/// Boot self-test. Non-destructive: every sector it touches is restored, so it is safe on a disk
-/// that holds data. Prints SKIPPED (not OK) when no device is attached; ktest decides whether that
-/// is acceptable (scripts/ktest.sh with KTEST_NO_DISK=1).
-pub fn selftest() -> Option<BlockDev> {
+/// Boot self-test. Without `write_test` it only reads, so it is safe on a disk that holds data. With
+/// it (`ferrite.blk-write-test=1`, for a scratch disk) it writes patterns over live sectors, the
+/// superblock included, and restores them afterwards: a machine that stops in between loses them.
+/// Prints SKIPPED (not OK) when no device is attached; ktest decides whether that is acceptable
+/// (scripts/ktest.sh with KTEST_NO_DISK=1).
+pub fn selftest(write_test: bool) -> Option<BlockDev> {
     let mut dev = match BlockDev::init() {
         Ok(d) => d,
         Err(InitError::NoDevice) => {
@@ -243,6 +321,8 @@ pub fn selftest() -> Option<BlockDev> {
     assert_eq!(dev.write(0, &sec[..511]), Err(BlkError::Misaligned));
     const REJECTED: usize = 7;
 
+    timeout_selftest(&mut dev);
+
     if geo.read_only {
         assert_eq!(dev.write(0, &sec), Err(BlkError::ReadOnly));
         dev.read(0, &mut sec).expect("read sector 0");
@@ -255,6 +335,25 @@ pub fn selftest() -> Option<BlockDev> {
     // single sectors: first, second, middle, last
     let mut sectors = [0, 1, cap / 2, cap - 1];
     sectors.sort_unstable();
+    // a transfer larger than the bounce buffer exercises the chunking (70 sectors = 35 KiB)
+    const N: usize = 70;
+
+    if !write_test {
+        for &s in &sectors {
+            dev.read(s, &mut sec).expect("read sector");
+        }
+        let mut big = vec![0u8; N * SECTOR_SIZE];
+        dev.read(2, &mut big).expect("read multi");
+        for (i, part) in big.chunks(SECTOR_SIZE).enumerate() {
+            dev.read(2 + i as u64, &mut sec).expect("read single");
+            assert!(sec == *part, "virtio-blk: multi-chunk read corrupted");
+        }
+        crate::println!(
+            "selftest: virtio-blk OK ({cap} sectors, read-only checks: first/last/middle read, 35 KiB multi-chunk read, {REJECTED} bad requests rejected; the write test needs ferrite.blk-write-test=1)"
+        );
+        return Some(dev);
+    }
+
     let mut saved: Vec<[u8; SECTOR_SIZE]> = Vec::new();
     for &s in &sectors {
         dev.read(s, &mut sec).expect("save sector");
@@ -273,8 +372,6 @@ pub fn selftest() -> Option<BlockDev> {
         assert!(sec == want, "virtio-blk: sector {s} read back wrong data");
     }
 
-    // a transfer larger than the bounce buffer exercises the chunking (70 sectors = 35 KiB)
-    const N: usize = 70;
     let mut orig = vec![0u8; N * SECTOR_SIZE];
     dev.read(2, &mut orig).expect("save multi");
     let mut big = vec![0u8; N * SECTOR_SIZE];
@@ -319,16 +416,35 @@ pub fn selftest() -> Option<BlockDev> {
     Some(b4.into_inner())
 }
 
+enum Slot {
+    Absent,
+    Idle(BlockDev),
+    /// A thread has taken the device out to run a request, and may be asleep waiting for it.
+    Busy(Geometry),
+}
+
 /// The one device, kept after the boot self-test for the file service (the driver stays in the
 /// kernel, like the network driver: EL0 has no way to map device registers or get DMA memory).
-static DEV: spin::Mutex<Option<BlockDev>> = spin::Mutex::new(None);
+/// The lock is only held to look at or swap the slot, never across a request: see [with_dev].
+static DEV: spin::Mutex<Slot> = spin::Mutex::new(Slot::Absent);
+/// Threads waiting for the device. While there are any, a newcomer waits too, so a process that
+/// issues one request after the other cannot keep the shutdown flush out.
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+fn geometry() -> Option<Geometry> {
+    crate::sched::without_irq(|| match &*DEV.lock() {
+        Slot::Absent => None,
+        Slot::Idle(d) => Some(d.geometry()),
+        Slot::Busy(g) => Some(*g),
+    })
+}
 const NO_OWNER: u64 = u64::MAX;
 /// Thread id of the process that holds the device (see [claim]).
 static OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_OWNER);
 
 /// Keeps the device the self-test brought up.
 pub fn install(dev: BlockDev) {
-    *DEV.lock() = Some(dev);
+    *DEV.lock() = Slot::Idle(dev);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -344,9 +460,7 @@ pub enum ClaimError {
 /// 4 KiB blocks. Callers decide who may ask; this only enforces exclusivity.
 pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
     crate::sched::without_irq(|| {
-        let g = DEV.lock();
-        let dev = g.as_ref().ok_or(ClaimError::NoDevice)?;
-        let geo = dev.geometry();
+        let geo = geometry().ok_or(ClaimError::NoDevice)?;
         if geo.read_only {
             return Err(ClaimError::ReadOnly);
         }
@@ -364,10 +478,47 @@ pub fn holds(id: u32) -> bool {
     OWNER.load(Ordering::Acquire) == u64::from(id)
 }
 
+/// Takes the device out of its slot, waiting while another thread (on this or another CPU) has it.
+fn take_dev() -> Result<BlockDev, BlkError> {
+    let t0 = crate::desktop::uptime_ms();
+    let mut waiting = false;
+    let r = loop {
+        {
+            let mut g = DEV.lock();
+            match &*g {
+                Slot::Absent => break Err(BlkError::DeviceBroken),
+                Slot::Idle(d) if waiting || WAITERS.load(Ordering::Relaxed) == 0 => {
+                    let busy = Slot::Busy(d.geometry());
+                    if let Slot::Idle(d) = core::mem::replace(&mut *g, busy) {
+                        break Ok(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if crate::sched::killed_user() || crate::desktop::uptime_ms() - t0 >= TIMEOUT_MS {
+            break Err(BlkError::Timeout);
+        }
+        if !waiting {
+            waiting = true;
+            WAITERS.fetch_add(1, Ordering::Relaxed);
+        }
+        sleep_tick();
+    };
+    if waiting {
+        WAITERS.fetch_sub(1, Ordering::Relaxed);
+    }
+    r
+}
+
+/// Runs f on the device. IRQs stay masked while this thread runs, so a kill cannot tear it down
+/// from the timer interrupt with the device taken out; they are served whenever it sleeps.
 fn with_dev<R>(f: impl FnOnce(&mut BlockDev) -> Result<R, BlkError>) -> Result<R, BlkError> {
     crate::sched::without_irq(|| {
-        let mut g = DEV.lock();
-        f(g.as_mut().ok_or(BlkError::DeviceBroken)?)
+        let mut dev = take_dev()?;
+        let r = f(&mut dev);
+        *DEV.lock() = Slot::Idle(dev);
+        r
     })
 }
 
@@ -404,9 +555,7 @@ pub fn flush() -> Result<(), BlkError> {
 /// Called before the machine stops: makes everything written so far durable. Silent when there is
 /// no (writable) device; a failure is reported, there is nothing else left to do about it.
 pub fn shutdown_flush() {
-    let present =
-        crate::sched::without_irq(|| DEV.lock().as_ref().is_some_and(|d| !d.geometry().read_only));
-    if !present {
+    if !geometry().is_some_and(|g| !g.read_only) {
         return;
     }
     match flush() {
