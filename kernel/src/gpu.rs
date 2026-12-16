@@ -12,9 +12,11 @@ pub struct Gpu {
     t: Transport,
     ring: usize,
     cmd: usize,
-    last_used: u16,
     avail_idx: u16,
+    /// The resource the scanout shows (0 before the first successful mode set).
     res: u32,
+    /// Id for the next resource. Ids are not reused, also not after a failed mode set.
+    next_res: u32,
 }
 
 impl Gpu {
@@ -31,9 +33,9 @@ impl Gpu {
             t,
             ring: mem,
             cmd: mem + 8192,
-            last_used: 0,
             avail_idx: 0,
             res: 0,
+            next_res: 1,
         })
     }
 
@@ -44,6 +46,17 @@ impl Gpu {
     fn get32(&self, off: usize) -> u32 {
         // SAFETY: cmd is a private page owned by this driver.
         unsafe { ((self.cmd + off) as *const u32).read_volatile() }
+    }
+
+    /// True when the device has answered every request sent so far. A request that timed out
+    /// still owns the command page, and its late answer must not pass for the answer to a newer one.
+    fn idle(&self) -> bool {
+        fence(Ordering::SeqCst);
+        // SAFETY: reading the used ring index the device updates.
+        let idx = unsafe { ((self.ring + 4096 + 2) as *const u16).read_volatile() };
+        // the response may only be read after the index
+        fence(Ordering::Acquire);
+        idx == self.avail_idx
     }
 
     /// Sends the request currently built in the command page and waits for the response type.
@@ -69,13 +82,8 @@ impl Gpu {
             ((avail + 2) as *mut u16).write_volatile(self.avail_idx);
         }
         self.t.notify(0);
-        let used = self.ring + 4096;
         for _ in 0..50_000_000u32 {
-            fence(Ordering::SeqCst);
-            // SAFETY: reading the used ring index the device updates.
-            let idx = unsafe { ((used + 2) as *const u16).read_volatile() };
-            if idx != self.last_used {
-                self.last_used = idx;
+            if self.idle() {
                 self.t.ack_interrupts();
                 return Some(self.get32(2048));
             }
@@ -84,15 +92,25 @@ impl Gpu {
         None
     }
 
-    fn header(&self, req_len: usize, ty: u32) {
+    /// Starts building a request in the command page. None while an earlier request is unanswered.
+    fn header(&self, req_len: usize, ty: u32) -> Option<()> {
+        if !self.idle() {
+            return None;
+        }
         // SAFETY: zeroing the private command page region before building a request.
         unsafe { core::ptr::write_bytes(self.cmd as *mut u8, 0, req_len) };
         self.put32(0, ty);
+        Some(())
+    }
+
+    /// Sends a request whose only answer is success or failure.
+    fn command(&mut self, req_len: usize) -> Option<()> {
+        (self.submit(req_len, 24)? == OK_NODATA).then_some(())
     }
 
     /// Preferred size of scanout 0 as reported by the host window.
     pub fn display_size(&mut self) -> Option<(u32, u32)> {
-        self.header(24, 0x100);
+        self.header(24, 0x100)?;
         if self.submit(24, 24 + 16 * 24)? != OK_DISPLAY_INFO {
             return None;
         }
@@ -105,40 +123,47 @@ impl Gpu {
     }
 
     /// Creates a w*h resource backed by memory at physical address `backing` and makes it the scanout.
+    /// On failure the previous mode, if any, stays in place.
     pub fn set_mode(&mut self, w: u32, h: u32, backing: usize) -> bool {
-        let old = self.res;
-        self.res += 1;
-        let r = self.res;
-        self.header(40, 0x101);
+        let r = self.next_res;
+        self.next_res += 1;
+        if self.scanout_new(r, w, h, backing).is_none() {
+            self.unref(r);
+            return false;
+        }
+        let old = core::mem::replace(&mut self.res, r);
+        if old != 0 {
+            self.unref(old);
+        }
+        true
+    }
+
+    fn scanout_new(&mut self, r: u32, w: u32, h: u32, backing: usize) -> Option<()> {
+        self.header(40, 0x101)?;
         self.put32(24, r);
         self.put32(28, FORMAT_B8G8R8X8);
         self.put32(32, w);
         self.put32(36, h);
-        if self.submit(40, 24) != Some(OK_NODATA) {
-            return false;
-        }
-        self.header(48, 0x106);
+        self.command(40)?;
+        self.header(48, 0x106)?;
         self.put32(24, r);
         self.put32(28, 1);
         self.put32(32, backing as u32);
         self.put32(36, (backing as u64 >> 32) as u32);
         self.put32(40, w * h * 4);
-        if self.submit(48, 24) != Some(OK_NODATA) {
-            return false;
-        }
-        self.header(48, 0x103);
+        self.command(48)?;
+        self.header(48, 0x103)?;
         self.put32(32, w);
         self.put32(36, h);
         self.put32(44, r);
-        if self.submit(48, 24) != Some(OK_NODATA) {
-            return false;
-        }
-        if old != 0 {
-            self.header(32, 0x102);
-            self.put32(24, old);
+        self.command(48)
+    }
+
+    fn unref(&mut self, r: u32) {
+        if self.header(32, 0x102).is_some() {
+            self.put32(24, r);
             self.submit(32, 24);
         }
-        true
     }
 
     /// Copies the rectangle (x, y, w, h) of the framebuffer, whose rows are `pitch` pixels long, to
@@ -149,7 +174,9 @@ impl Gpu {
     /// around a small update, such as the pointer's, a fraction of a pixel off from the rest and
     /// makes the text there look morphed. The caller keeps the rectangle inside the scanout.
     pub fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pitch: u32, scan_h: u32) {
-        self.header(56, 0x105);
+        if self.header(56, 0x105).is_none() {
+            return;
+        }
         self.put32(24, x);
         self.put32(28, y);
         self.put32(32, w);
@@ -159,7 +186,9 @@ impl Gpu {
         self.put32(44, (off >> 32) as u32);
         self.put32(48, self.res);
         self.submit(56, 24);
-        self.header(48, 0x104);
+        if self.header(48, 0x104).is_none() {
+            return;
+        }
         self.put32(24, 0);
         self.put32(28, 0);
         self.put32(32, pitch);

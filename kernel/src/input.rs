@@ -67,6 +67,8 @@ impl Dev {
             if idx == self.last_used {
                 break;
             }
+            // the entry and the event it points at may only be read after the index
+            fence(Ordering::Acquire);
             // SAFETY: indices are masked into the QN-entry rings allocated in setup().
             unsafe {
                 let slot = self.last_used as usize % QN;
