@@ -87,10 +87,13 @@ pub struct Thread {
     pub ticks: u64,
     sp: usize,
     _stack: Option<KStack>,
-    /// Address space of a user process (None for kernel threads).
-    pub space: Option<Box<AddrSpace>>,
+    /// Address space of a user process (None for kernel threads). It has a lock of its own, taken
+    /// only by the process itself, so copies to and from user memory do not hold `SCHED`.
+    pub space: Option<Arc<Mutex<AddrSpace>>>,
     ttbr: usize,
     sp_el0: u64,
+    /// The thread's TPIDR_EL0, which EL0 can read and write: it must not carry over to another process.
+    tpidr_el0: u64,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -109,11 +112,15 @@ pub struct Thread {
     pub parent: Option<u32>,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
+    /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
+    pub serving: Vec<alloc::sync::Weak<Mutex<crate::ipc::Endpoint>>>,
     /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
     pub ident: sandbox::Identity,
     /// Id of the process that started this job (a system process starts one per unprivileged child);
     /// system processes and kernel threads are their own job.
     pub job: u32,
+    /// The system process that started the job's first process; it may end the job ([kill_job]).
+    job_owner: Option<u32>,
     /// May create sockets and use the resolver and the interface queries. Inherited by children
     /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
     pub net_ok: bool,
@@ -130,6 +137,8 @@ pub struct Thread {
     full_slices: u32,
     /// The CPU this thread is the idle thread of (runs only there, only when nothing else is ready).
     idle_of: Option<usize>,
+    /// The thread is inside [preempt_point]: interrupts may preempt it in the kernel.
+    preemptible: bool,
     /// The job's page meter: shared by every process of an unprivileged job, one per system process.
     pub meter: Arc<Meter>,
     /// This process's image and stack, charged to the meter until the thread is reaped.
@@ -149,6 +158,7 @@ impl Thread {
             space: None,
             ttbr: mmu::empty_root(),
             sp_el0: 0,
+            tpidr_el0: 0,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -160,8 +170,10 @@ impl Thread {
             parent: None,
             exit_code: 0,
             mailbox: None,
+            serving: Vec::new(),
             ident,
             job,
+            job_owner: None,
             net_ok: false,
             meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
             _image: None,
@@ -171,12 +183,24 @@ impl Thread {
             base_class: Class::of_privilege(ident.class),
             full_slices: 0,
             idle_of: None,
+            preemptible: false,
         }
     }
 
     /// The class the thread competes in now.
     fn class(&self) -> Class {
         self.base_class.effective(self.full_slices)
+    }
+
+    /// False for a user thread that has been killed: it must not go to sleep or block, because the
+    /// kill that would have woken it has already happened. Call under `SCHED`, in the same hold that
+    /// sets the waiting state.
+    fn may_wait(&mut self) -> bool {
+        if KILL_BEFORE_WAIT.load(Ordering::Relaxed) && self.name == KILL_RACE_NAME {
+            // boot self-test: a kill from another CPU that lands at the worst moment
+            self.killed = true;
+        }
+        !(self.killed && self.space.is_some())
     }
 
     /// Makes a thread that waited (blocked, slept, or is new) ready; it starts a fresh slice count.
@@ -186,6 +210,11 @@ impl Thread {
         self.full_slices = 0;
     }
 }
+
+/// Armed by the boot self-test: a process named [KILL_RACE_NAME] is marked killed right before it
+/// would start waiting.
+pub static KILL_BEFORE_WAIT: AtomicBool = AtomicBool::new(false);
+pub const KILL_RACE_NAME: &str = "kill-race";
 
 /// `Sched::cur` entry of a CPU that has not registered yet.
 const NO_THREAD: usize = usize::MAX;
@@ -207,10 +236,6 @@ struct ExitRec {
     child: u32,
     code: u64,
 }
-
-/// Cap on uncollected exit records. A parent that never calls wait() loses its oldest record when the
-/// cap is hit, so a careless parent cannot grow kernel memory without bound.
-const MAX_EXIT_RECORDS: usize = 256;
 
 /// Exit codes the kernel reports for processes it ended itself.
 pub const EXIT_KILLED: u64 = 137;
@@ -355,6 +380,8 @@ pub enum SpawnFail {
     Denied(sandbox::Deny),
     /// The job's page quota (or the free-frame reserve) refused the process image.
     Quota(Refused),
+    /// The spawning process has been killed; it must not leave a child behind.
+    Killed,
 }
 
 /// Creates a kernel thread running entry(arg). Returns its id.
@@ -433,6 +460,8 @@ fn spawn_inner(
         return Err(SpawnFail::NoMemory);
     };
     let top = stack.top();
+    let root = space.as_ref().map(|s| s.root());
+    let space = space.map(|s| Arc::new(Mutex::new(*s)));
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
     // matches what switch_to pops (x19=entry, x20=arg, x29=0, x30=trampoline).
@@ -451,15 +480,21 @@ fn spawn_inner(
             return Err((SpawnFail::Full, caps));
         }
         let id = s.next_id;
-        let (ident, job, parent, meter) = match origin {
+        let (ident, job, parent, meter, job_owner, parent_confined) = match origin {
             Origin::Kernel => (
                 sandbox::Identity::KERNEL,
                 id,
                 None,
                 Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+                None,
+                false,
             ),
             Origin::Process | Origin::ProcessAs(_) => {
                 let p = &s.threads[s.current()];
+                // checked under the lock kill() and kill_job() take: nothing is started behind them
+                if p.killed {
+                    return Err((SpawnFail::Killed, caps));
+                }
                 let load = sandbox::Load {
                     total: s.threads.len(),
                     max_total: MAX_THREADS,
@@ -488,12 +523,12 @@ fn spawn_inner(
                 };
                 // a system process starts a fresh job for each unprivileged child; an unprivileged
                 // process's children stay in its job
-                let job = if p.ident.class == sandbox::Class::System {
-                    id
+                let (job, job_owner) = if p.ident.class == sandbox::Class::System {
+                    (id, Some(p.id))
                 } else {
-                    p.job
+                    (p.job, p.job_owner)
                 };
-                (ident, job, Some(p.id), meter)
+                (ident, job, Some(p.id), meter, job_owner, p.confined)
             }
         };
         let image = if image_pages == 0 {
@@ -514,10 +549,7 @@ fn spawn_inner(
         t.ready_since = crate::irq::ticks();
         t.sp = sp;
         t._stack = Some(stack);
-        t.ttbr = space
-            .as_ref()
-            .map(|s| s.root())
-            .unwrap_or_else(mmu::empty_root);
+        t.ttbr = root.unwrap_or_else(mmu::empty_root);
         t.space = space;
         t.user_entry = user_entry;
         t.user_sp = user_sp;
@@ -531,7 +563,9 @@ fn spawn_inner(
             }
             c
         };
-        t.confined = confined;
+        // confinement is inherited: what a confined process starts is confined too
+        t.confined = confined || parent_confined;
+        t.job_owner = job_owner;
         t.parent = parent;
         t.net_ok = net_ok;
         t.meter = meter;
@@ -639,16 +673,26 @@ fn schedule() {
         s.threads[next].cpu = cpu;
         s.threads[next].on_cpu.store(true, Ordering::Release);
         s.cur[cpu] = next;
-        let sp_el0: u64;
-        // SAFETY: reads the EL0 stack pointer register of the thread being switched out.
-        unsafe { asm!("mrs {}, sp_el0", out(reg) sp_el0, options(nomem, nostack)) };
+        let (sp_el0, tpidr_el0): (u64, u64);
+        // SAFETY: reads the EL0 stack pointer and thread-pointer registers of the thread being
+        // switched out.
+        unsafe {
+            asm!("mrs {}, sp_el0", "mrs {}, tpidr_el0", out(reg) sp_el0, out(reg) tpidr_el0, options(nomem, nostack))
+        };
         s.threads[cur].sp_el0 = sp_el0;
-        let (nt, ns) = (s.threads[next].ttbr, s.threads[next].sp_el0);
+        s.threads[cur].tpidr_el0 = tpidr_el0;
+        let (nt, ns, ntp) = (
+            s.threads[next].ttbr,
+            s.threads[next].sp_el0,
+            s.threads[next].tpidr_el0,
+        );
         if nt != s.threads[cur].ttbr {
             mmu::switch_root(nt);
         }
-        // SAFETY: restores the incoming thread's EL0 stack pointer.
-        unsafe { asm!("msr sp_el0, {}", in(reg) ns, options(nomem, nostack)) };
+        // SAFETY: restores the incoming thread's EL0 stack pointer and thread pointer.
+        unsafe {
+            asm!("msr sp_el0, {}", "msr tpidr_el0, {}", in(reg) ns, in(reg) ntp, options(nomem, nostack))
+        };
         let slot = &mut s.threads[cur].sp as *mut usize;
         let flag = &s.threads[cur].on_cpu as *const AtomicBool;
         (slot, s.threads[next].sp, flag)
@@ -684,11 +728,30 @@ pub fn ipi() {
 
 fn reschedule() {
     schedule();
-    // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked), so this
-    // IRQ frame holds no locks or Arcs and the thread can be torn down here.
-    if killed_user() {
+    // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked) or in a
+    // [preempt_point]. In the first case this IRQ frame holds no locks or Arcs and the thread can
+    // be torn down here; in the second the syscall below it unwinds first.
+    if killed_user() && !with_current(|t| t.preemptible) {
         exit_current(EXIT_KILLED);
     }
+}
+
+/// Lets pending interrupts in (the timer tick, and with it preemption) in the middle of a long
+/// system call. The caller must hold no locks. A kill that arrives here does not end the thread on
+/// the spot: the caller checks [killed_user] and unwinds.
+pub fn preempt_point() {
+    with_current(|t| t.preemptible = true);
+    // SAFETY: opens a window in which pending IRQs are taken and masks them again; the vector table
+    // is installed, the caller holds no locks, and the syscall's own ELR/SPSR are saved in its frame.
+    unsafe {
+        asm!(
+            "msr daifclr, #2",
+            "isb",
+            "msr daifset, #2",
+            options(nostack)
+        )
+    };
+    with_current(|t| t.preemptible = false);
 }
 
 /// True if the current thread is a user process that has been killed.
@@ -727,7 +790,10 @@ pub fn sleep_ms(ms: u64) {
     {
         let mut s = SCHED.lock();
         let c = s.current();
-        s.threads[c].state = State::Sleeping(until);
+        let t = &mut s.threads[c];
+        if t.may_wait() {
+            t.state = State::Sleeping(until);
+        }
     }
     schedule();
     irq_restore(d);
@@ -743,8 +809,20 @@ extern "C" fn thread_exit() -> ! {
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
     // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
     // the last reference to a pipe end wakes its peer, which takes that lock.
-    let (caps, mail) = with_current(|t| (core::mem::take(&mut t.caps), t.mailbox.take()));
+    let (caps, mail, serving, me) = with_current(|t| {
+        (
+            core::mem::take(&mut t.caps),
+            t.mailbox.take(),
+            core::mem::take(&mut t.serving),
+            t.id,
+        )
+    });
     drop((caps, mail));
+    // senders waiting on an endpoint this thread was the last to serve get an error
+    for ep in serving.iter().filter_map(|w| w.upgrade()) {
+        crate::ipc::receiver_gone(&ep, me);
+    }
+    drop(serving);
     // The process's memory is released here, on its own exit, and not when the scheduler later
     // reaps the thread: a finished process holds no frames, endpoints or shared memory from the
     // moment it is Dead, whenever the next schedule() call happens.
@@ -770,16 +848,9 @@ extern "C" fn thread_exit() -> ! {
             if pt.state == State::Blocked {
                 pt.wake_up(crate::irq::ticks());
             }
-            if s.exits.len() >= MAX_EXIT_RECORDS {
-                // drop this parent's oldest record rather than grow without bound
-                match s.exits.iter().position(|e| e.parent == p) {
-                    Some(i) => {
-                        s.exits.remove(i);
-                    }
-                    None => {
-                        s.exits.remove(0);
-                    }
-                }
+            // a careless parent cannot grow kernel memory without bound, and loses only its own records
+            if let Some(i) = sandbox::exits::evict_for(s.exits.iter().map(|e| e.parent), p) {
+                s.exits.remove(i);
             }
             s.exits.push(ExitRec {
                 parent: p,
@@ -853,6 +924,49 @@ pub fn kill(id: u32) -> bool {
         }
     }
     ok
+}
+
+/// Asks every live process of job `job` to die, as [kill] does for one, on behalf of `caller`, who
+/// must be the process that started the job. All of them are marked under one hold of the scheduler
+/// lock, and a killed process cannot spawn, so none is missed. Returns how many were newly marked,
+/// or None if the job has no live process or is not the caller's.
+pub fn kill_job(caller: u32, job: u32) -> Option<usize> {
+    let (found, marked, running) = without_irq(|| {
+        let mut s = SCHED.lock();
+        let now = crate::irq::ticks();
+        let me = cpu::cpu_id();
+        let (mut found, mut marked, mut running) = (false, 0, 0u64);
+        for t in s.threads.iter_mut() {
+            if t.job != job
+                || t.job_owner != Some(caller)
+                || t.state == State::Dead
+                || t.space.is_none()
+            {
+                continue;
+            }
+            found = true;
+            if t.killed {
+                continue;
+            }
+            t.killed = true;
+            marked += 1;
+            match t.state {
+                State::Blocked | State::Sleeping(_) => t.wake_up(now),
+                State::Running if t.cpu != me => running |= 1 << t.cpu,
+                _ => {}
+            }
+        }
+        (found, marked, running)
+    });
+    for c in (0..MAX_CPUS).filter(|c| running >> c & 1 == 1) {
+        if cpu::is_online(c) {
+            crate::irq::send_ipi(c);
+        }
+    }
+    if marked > 0 {
+        kick_idle();
+    }
+    found.then_some(marked)
 }
 
 /// Hands the running thread's id and name to f, for the fatal fault report. Never blocks and never
@@ -946,12 +1060,26 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
 
 /// Marks the calling thread Blocked. Call while holding the lock of the object it waits on (lock
 /// order is always object lock, then SCHED), so a wake cannot slip in before the state change.
+///
+/// A killed user thread is left running instead: [block] then returns at once and the caller's loop
+/// sees the kill. The check is under the lock [kill] takes, so a kill cannot fall between them.
 pub fn set_blocked(deadline: Option<u64>) {
     without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current();
-        s.threads[c].state = State::Blocked;
-        s.threads[c].deadline = deadline;
+        let t = &mut s.threads[c];
+        if t.may_wait() {
+            t.state = State::Blocked;
+            t.deadline = deadline;
+        }
+    })
+}
+
+/// Records that the calling thread receives on `ep`, so the endpoint is told when it exits.
+pub fn note_serving(ep: &Arc<Mutex<crate::ipc::Endpoint>>) {
+    with_current(|t| {
+        t.serving.retain(|w| w.strong_count() > 0);
+        t.serving.push(Arc::downgrade(ep));
     })
 }
 

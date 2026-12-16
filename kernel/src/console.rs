@@ -131,16 +131,40 @@ fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError
     }
 }
 
-/// Writes raw bytes (user program output) to the UART.
-pub fn write_bytes(b: &[u8]) {
-    with_out(|| {
-        for &c in b {
-            if c == b'\n' {
-                put(b'\r');
+/// Most bytes written to the UART in one hold of the output lock.
+const WRITE_CHUNK: usize = 512;
+
+/// Writes raw bytes (user program output) to the UART. A long write goes out in chunks, split after
+/// a line end where there is one, with the lock released and interrupts let in between them; it
+/// stops early if the calling process is killed.
+pub fn write_bytes(mut b: &[u8]) {
+    loop {
+        let n = if b.len() <= WRITE_CHUNK {
+            b.len()
+        } else {
+            b[..WRITE_CHUNK]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map_or(WRITE_CHUNK, |i| i + 1)
+        };
+        let (now, rest) = b.split_at(n);
+        with_out(|| {
+            for &c in now {
+                if c == b'\n' {
+                    put(b'\r');
+                }
+                put(c);
             }
-            put(c);
+        });
+        if rest.is_empty() {
+            return;
         }
-    });
+        b = rest;
+        crate::sched::preempt_point();
+        if crate::sched::killed_user() {
+            return;
+        }
+    }
 }
 
 pub fn _print(args: fmt::Arguments) {

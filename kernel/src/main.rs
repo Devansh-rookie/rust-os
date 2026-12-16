@@ -88,6 +88,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     mm::init();
     selftest();
     mm::mmu::selftest();
+    mm::uspace::selftest();
     irq::init();
     sched::init();
     console::init_rx();
@@ -340,7 +341,10 @@ fn user_selftest() {
     settle();
     ipc_selftest();
     kill_selftest();
+    kill_race_selftest();
     sandbox_selftest();
+    primitives_selftest();
+    confinement_selftest();
     settle();
     assert_eq!(
         mm::frame::free_count(),
@@ -430,6 +434,131 @@ fn kill_selftest() {
     println!(
         "selftest: kill OK ({VICTIMS} of {SPINNERS} runnable processes gone by the next tick, frames returned)"
     );
+}
+
+/// A kill that lands after a process decided to wait and before it is marked as waiting still ends
+/// it: once in a recv without a deadline, once in a sleep.
+fn kill_race_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let cases: [(&str, &[&str]); 2] = [("blocker-recv", &[]), ("sandbox-probe", &["nap"])];
+    for (program, args) in cases {
+        let image = proc::find_program(program).expect("embedded test program");
+        let mut blob = [0u8; spawnargs::MAX_BYTES];
+        let n = spawnargs::encode(args, &mut blob).expect("test arguments");
+        sched::KILL_BEFORE_WAIT.store(true, Relaxed);
+        let id = proc::spawn_elf(
+            sched::KILL_RACE_NAME,
+            image,
+            alloc::vec::Vec::new(),
+            &blob[..n],
+            sched::Origin::Kernel,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("spawn {program}: {e}"));
+        let t0 = desktop::uptime_ms();
+        // well inside the one second the sleeper would sleep if the kill were lost
+        while sched::snapshot()
+            .iter()
+            .any(|t| t.0 == id && t.2 != sched::State::Dead)
+        {
+            assert!(
+                desktop::uptime_ms() < t0 + 700,
+                "{program}: a kill that raced with the process going to wait was lost"
+            );
+            sched::yield_now();
+            irq::wait();
+        }
+        sched::KILL_BEFORE_WAIT.store(false, Relaxed);
+    }
+    settle();
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the kill race test leaked frames"
+    );
+    println!("selftest: kill race OK (a kill just before recv and just before sleep takes effect)");
+}
+
+/// Process and IPC primitives, checked from EL0 by sandbox-probe in its `kernel` mode.
+fn primitives_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
+        .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + 30_000,
+            "the primitives probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    settle();
+    assert!(
+        syscall::EXITS_OK.load(Relaxed) > ok0,
+        "the primitives probe failed (see its output above)"
+    );
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "the primitives probe leaked frames"
+    );
+    println!(
+        "selftest: kernel primitives OK (dead server detection, exact shared mapping, job kill, spawn with capabilities as a user, EL0 state, no leaks)"
+    );
+}
+
+/// What a confined process starts is confined too. No utility starts programs, so the probe is
+/// started under a utility's name; it reports through a pipe.
+fn confinement_selftest() {
+    settle();
+    let (read, write) = pipe::create().expect("pipe");
+    let image = proc::find_program("sandbox-probe").expect("embedded test program");
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
+    let cap = ipc::Cap {
+        obj: ipc::Obj::Pipe(write),
+        rights: ipc::R_SEND,
+        badge: 0,
+    };
+    proc::spawn_elf(
+        "true",
+        image,
+        alloc::vec![cap],
+        &blob[..n],
+        sched::Origin::Kernel,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("spawn the confined probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    let mut verdict = [0u8; 1];
+    loop {
+        match pipe::try_read(&read, &mut verdict) {
+            pipe::Poll::Data(_) => break,
+            pipe::Poll::Eof => panic!("the confined probe ended without a verdict"),
+            pipe::Poll::Empty => {}
+        }
+        assert!(
+            desktop::uptime_ms() < t0 + 10_000,
+            "the confined probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        verdict[0], b'y',
+        "a program started by a confined process is not confined"
+    );
+    settle();
+    println!("selftest: confinement OK (a program started by a confined process is confined)");
 }
 
 /// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the

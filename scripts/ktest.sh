@@ -209,6 +209,7 @@ else
 fi
 echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
 echo "$out" | grep -q "selftest: kernel stack guard pages OK"
+echo "$out" | grep -q "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
 echo "$out" | grep -q "data segment ok"
@@ -357,6 +358,11 @@ echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
 echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memory quota enforced)"
 echo "$out" | grep -q "selftest: sandbox OK"
+echo "$out" | grep -q "selftest: kill race OK"
+echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+echo "$out" | grep -q "selftest: kernel primitives OK"
+echo "$out" | grep -q "selftest: confinement OK"
+[ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"

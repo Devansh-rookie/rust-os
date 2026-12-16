@@ -10,6 +10,8 @@ use sandbox::{Class, MAX_JOB_PROCS, MAX_SPAWN_DEPTH, SYSTEM_PROGRAMS};
 use userland::*;
 
 const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
 
@@ -44,6 +46,15 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
+        (Some("kernel"), _) => kernel(),
+        (Some("serve-once"), _) => serve_once(),
+        (Some("orphaner"), _) => orphaner(),
+        (Some("caps-user"), _) => caps_user(),
+        (Some("confined"), _) => confined(),
+        (Some("confined-child"), _) => confined_child(),
+        (Some("thread-pointer"), _) => thread_pointer_child(),
+        (Some("read-counter"), _) => read_counter(),
+        (Some("mask-irqs"), _) => mask_irqs(),
         _ => fail(2, "unknown mode"),
     }
 }
@@ -133,6 +144,7 @@ fn asuser() -> ! {
     // exceeds the limit
     let (base, limit) = job_pages();
     let mut n = 0u64;
+    let mut map_refused = false;
     loop {
         if n == 600 {
             fail(65, "the memory bomb was never stopped");
@@ -144,8 +156,18 @@ fn asuser() -> ! {
         if h < 0 {
             fail(66, "the memory bomb failed with another error");
         }
-        if shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 {
-            fail(72, "cannot map the shared memory");
+        match shm_map(h as u64, SHM_BASE + n * 0x1_0000) {
+            0 => {}
+            // the page table for the mapping did not fit any more: with the object still held, the
+            // next object cannot fit either
+            ENOMEM => {
+                if shm_create(16) != ENOMEM || cap_close(h as u64) != 0 {
+                    fail(74, "the quota refused a mapping but not the next object");
+                }
+                map_refused = true;
+                break;
+            }
+            _ => fail(72, "cannot map the shared memory"),
         }
         if cap_close(h as u64) != 0 {
             fail(69, "cannot close a handle");
@@ -156,7 +178,9 @@ fn asuser() -> ! {
         }
     }
     let (full, _) = job_pages();
-    if limit - full >= 16 || n == 0 {
+    // (an object the quota refused to map has been closed again, which leaves exactly its pages free)
+    let short = limit - full < 16 || (map_refused && limit - full == 16);
+    if !short || n == 0 {
         fail(68, "the bomb stopped before the limit");
     }
     for i in 0..n {
@@ -216,6 +240,336 @@ fn nonet_child() -> ! {
         fail(94, "inherited network access");
     }
     exit(0)
+}
+
+/// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
+/// exit status names the failing check.
+fn kernel() -> ! {
+    dead_server();
+    map_exact();
+    kill_orphaned_job();
+    spawn_caps_as_user();
+    el0_state();
+    long_write();
+    uprintln!("sandbox-probe: kernel primitives OK");
+    exit(0)
+}
+
+/// shm_map_exact maps only an object of exactly the stated size, and writable only with R_WRITE.
+fn map_exact() {
+    let h = shm_create(2);
+    if h < 0 {
+        fail(130, "no shared memory");
+    }
+    let h = h as u64;
+    let va = SHM_BASE;
+    for pages in [0, 1, 3, u64::MAX] {
+        if shm_map_exact(h, va, pages, false) != EINVAL {
+            fail(131, "an object of another size was mapped");
+        }
+    }
+    if syscall5(SYS_SHM_MAP_EXACT, [h, va, 2, 2, 0]).0 != EINVAL {
+        fail(132, "a writable flag that is neither 0 nor 1 was accepted");
+    }
+    let ro = cap_derive(h, R_MAP);
+    let nomap = cap_derive(h, R_WRITE);
+    if ro < 0 || nomap < 0 {
+        fail(133, "cannot derive");
+    }
+    if shm_map_exact(ro as u64, va, 2, true) != EPERM {
+        fail(134, "a writable mapping without R_WRITE");
+    }
+    if shm_map_exact(nomap as u64, va, 2, false) != EPERM {
+        fail(135, "a mapping without R_MAP");
+    }
+    if shm_map_exact(63, va, 2, false) != EBADF {
+        fail(136, "a handle that does not exist was mapped");
+    }
+    // none of the refused calls mapped anything
+    if shm_unmap(va) != EINVAL {
+        fail(137, "a refused call left a mapping");
+    }
+    // whether the kernel may write into the mapping on our behalf tells how it was mapped
+    let writes = || syscall(SYS_PS, va, 2 * 4096, 0);
+    if shm_map_exact(h, va, 2, false) != 0 {
+        fail(138, "cannot map read-only");
+    }
+    if writes() != EFAULT {
+        fail(139, "a read-only mapping is writable");
+    }
+    if shm_unmap(va) != 0 || shm_map_exact(h, va, 2, true) != 0 {
+        fail(140, "cannot map writable");
+    }
+    if writes() < 0 {
+        fail(141, "a writable mapping is not writable");
+    }
+    if shm_unmap(va) != 0 {
+        fail(142, "cannot unmap");
+    }
+    for c in [h, ro as u64, nomap as u64] {
+        cap_close(c);
+    }
+}
+
+/// kill_job reaches a grandchild whose parent, the head of the job, has already exited.
+fn kill_orphaned_job() {
+    let Ok((r, w)) = pipe() else {
+        fail(150, "no pipe")
+    };
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(151, "a process could end a job it did not start");
+    }
+    let head = spawn_args("sandbox-probe", &["orphaner"], w, R_SEND | R_GRANT);
+    if head < 0 {
+        fail(152, "cannot start the head of the job");
+    }
+    cap_close(w);
+    if reap() != 0 {
+        fail(153, "the head of the job failed");
+    }
+    // the grandchild holds the only write end left, so end of file means it is gone
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 100) != ETIMEDOUT {
+        fail(154, "the grandchild is not running");
+    }
+    if kill_job(head) != 1 {
+        fail(155, "the orphaned grandchild was not reached");
+    }
+    if stream_read(r, &mut b, 5000) != 0 {
+        fail(156, "the orphaned grandchild did not die");
+    }
+    let t0 = uptime_ms();
+    while kill_job(head) != ESRCH {
+        if uptime_ms() > t0 + 3000 {
+            fail(157, "a job with no live process still exists");
+        }
+        sleep_ms(10);
+    }
+    cap_close(r);
+}
+
+/// Head of a job: starts a process that stays, hands it the pipe and exits.
+fn orphaner() -> ! {
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(160, "an unprivileged process could end its own job");
+    }
+    if spawn_args("sandbox-probe", &["nap"], 0, R_SEND) < 0 {
+        fail(161, "cannot start the grandchild");
+    }
+    exit(0)
+}
+
+/// spawn_caps_user: the child runs as the uid and holds the capabilities it was given.
+fn spawn_caps_as_user() {
+    let Ok((r, w)) = pipe() else {
+        fail(170, "no pipe")
+    };
+    let caps = [(w, R_SEND)];
+    if spawn_caps_user("sandbox-probe", &["caps-user"], &caps, u32::MAX) != EINVAL {
+        fail(171, "uid u32::MAX was accepted");
+    }
+    if spawn_caps_user("login", &[], &caps, USER_UID) != EPERM {
+        fail(172, "a system program was started as a user");
+    }
+    let name = "sandbox-probe";
+    for (a5, want) in [
+        (1u64 << 9 | (USER_UID as u64) << 32, EINVAL),
+        (9 | (USER_UID as u64) << 32, -7),
+    ] {
+        let got: u64;
+        // SAFETY: svc into the kernel, which validates all six arguments; only registers come back.
+        unsafe {
+            core::arch::asm!("svc #0", in("x8") SYS_SPAWN_CAPS_USER, inlateout("x0") name.as_ptr() as u64 => got,
+                 in("x1") name.len() as u64, in("x2") 0u64, in("x3") 0u64, in("x4") 0u64,
+                 in("x5") a5, options(nostack));
+        }
+        if got as i64 != want {
+            fail(173, "stray bits or too many capabilities were accepted");
+        }
+    }
+    if spawn_caps_user(name, &["caps-user"], &caps, USER_UID) < 0 {
+        fail(174, "cannot start a child as a user with capabilities");
+    }
+    cap_close(w);
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 5000) != 1 || b[0] != b'u' {
+        fail(175, "the child did not use the capability it was given");
+    }
+    if reap() != 0 {
+        fail(176, "the user child failed");
+    }
+    cap_close(r);
+}
+
+fn caps_user() -> ! {
+    if identity() != (Class::Session.as_u64(), USER_UID as u64, 1) {
+        fail(180, "child is not (session, uid 1000, depth 1)");
+    }
+    if spawn_caps_user("sandbox-probe", &["inherit"], &[], USER_UID) != EPERM {
+        fail(181, "an unprivileged process used spawn_caps_user");
+    }
+    if stream_write(0, b"u", 1000) != 1 {
+        fail(182, "cannot write to the given pipe");
+    }
+    exit(0)
+}
+
+/// Started by the kernel under a utility's name, so it is confined. It starts a program that is no
+/// utility and reports over the pipe in handle 0 whether that child is confined too (a confined
+/// process cannot print).
+fn confined() -> ! {
+    let verdict = if console_cap(true) != EPERM {
+        b'p' // not confined itself: the test is not testing anything
+    } else if spawn_args("sandbox-probe", &["confined-child"], NO_CAP, 0) < 0 {
+        b's'
+    } else {
+        match reap() {
+            0 => b'y',
+            _ => b'n',
+        }
+    };
+    stream_write(0, &[verdict], 1000);
+    exit(0)
+}
+
+fn confined_child() -> ! {
+    let mut b = [0u8; 1];
+    let free = write(1, b"") != EPERM
+        || console_cap(false) != EPERM
+        || console_cap(true) != EPERM
+        || console_read(&mut b, 0) != EPERM;
+    exit(u64::from(free))
+}
+
+fn thread_pointer() -> u64 {
+    let v: u64;
+    // SAFETY: TPIDR_EL0 is readable at EL0 and reading it has no side effects.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn set_thread_pointer(v: u64) {
+    // SAFETY: TPIDR_EL0 is writable at EL0 and nothing in these programs uses it.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// TPIDR_EL0 belongs to one process, and EL0 can neither read the counters nor mask interrupts.
+fn el0_state() {
+    const MINE: u64 = 0x5ec2_e75e_c2e7_0001;
+    set_thread_pointer(MINE);
+    if spawn_args("sandbox-probe", &["thread-pointer"], NO_CAP, 0) < 0 {
+        fail(190, "cannot start the thread-pointer probe");
+    }
+    if reap() != 0 {
+        fail(191, "a process saw another process's TPIDR_EL0");
+    }
+    if thread_pointer() != MINE {
+        fail(192, "TPIDR_EL0 was not preserved across a context switch");
+    }
+    set_thread_pointer(0);
+    for (mode, what) in [
+        ("read-counter", "EL0 read the virtual counter"),
+        ("mask-irqs", "EL0 masked interrupts"),
+    ] {
+        if spawn_args("sandbox-probe", &[mode], NO_CAP, 0) < 0 {
+            fail(193, "cannot start a trap probe");
+        }
+        if reap() != 139 {
+            fail(194, what);
+        }
+    }
+}
+
+fn thread_pointer_child() -> ! {
+    let seen = thread_pointer();
+    set_thread_pointer(0xbad);
+    sleep_ms(30);
+    exit(u64::from(seen != 0 || thread_pointer() != 0xbad))
+}
+
+fn read_counter() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); it only writes a register if not.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) _, options(nomem, nostack)) };
+    exit(0)
+}
+
+fn mask_irqs() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); if not, the mask is cleared again.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #2",
+            "msr daifclr, #2",
+            options(nomem, nostack)
+        )
+    };
+    exit(0)
+}
+
+/// One console write of several chunks: it comes back whole, and the kernel's test script checks
+/// that every line of it arrived intact.
+fn long_write() {
+    const LINE: &[u8] = b"sandbox-probe: long write line\n";
+    let mut text = [0u8; 64 * LINE.len()];
+    for l in text.chunks_exact_mut(LINE.len()) {
+        l.copy_from_slice(LINE);
+    }
+    if write(1, &text) != text.len() as i64 {
+        fail(200, "a long console write did not complete");
+    }
+}
+
+/// Receives one message, stays alive for a while without receiving again, then exits.
+fn serve_once() -> ! {
+    let mut buf = [0u8; 256];
+    if recv(0, &mut buf).0 < 0 {
+        fail(110, "the server could not receive");
+    }
+    sleep_ms(300);
+    exit(0)
+}
+
+/// A client of a server that died gets EPIPE; a server that has not started yet does not look dead.
+fn dead_server() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(111, "no endpoint");
+    }
+    let ep = ep as u64;
+    if send_timeout(ep, b"early", NO_CAP, 50) != ETIMEDOUT {
+        fail(112, "an endpoint nobody has received on yet looks dead");
+    }
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(113, "cannot start the server");
+    }
+    if send(ep, b"one", NO_CAP) != 0 {
+        fail(114, "the server did not take the first message");
+    }
+    // the server is alive but not receiving: this waits until it exits, with no timeout
+    if send(ep, b"two", NO_CAP) != EPIPE {
+        fail(115, "a sender was not told that the server died");
+    }
+    if reap() != 0 {
+        fail(116, "the server failed");
+    }
+    if send(ep, b"three", NO_CAP) != EPIPE {
+        fail(117, "a new sender was not told that the server is dead");
+    }
+    // a restarted server brings the endpoint back
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(118, "cannot restart the server");
+    }
+    let t0 = uptime_ms();
+    loop {
+        match send_timeout(ep, b"four", NO_CAP, 1000) {
+            0 => break,
+            EPIPE if uptime_ms() < t0 + 5000 => sleep_ms(10),
+            _ => fail(119, "the restarted server was not reached"),
+        }
+    }
+    if reap() != 0 {
+        fail(120, "the restarted server failed");
+    }
+    cap_close(ep);
 }
 
 /// The system process: starts the unprivileged probe, then shows system spawns still work.

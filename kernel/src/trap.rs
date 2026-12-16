@@ -128,12 +128,40 @@ unsafe extern "C" {
     static exception_vectors: u8;
 }
 
+/// Installs the vector table and the EL0 trap controls of the calling CPU (every CPU calls this).
 pub fn init() {
     // SAFETY: only takes the address of the vector table symbol and writes VBAR_EL1.
     unsafe {
         let addr = core::ptr::addr_of!(exception_vectors) as u64;
         asm!("msr vbar_el1, {}", "isb", in(reg) addr, options(nomem, nostack));
     }
+    // What EL0 may do is set here and not inherited from the reset state: no FP/SIMD (no such state
+    // is saved on a context switch; kernel and programs are soft-float), no access to the timers and
+    // counters, no masking of interrupts (SCTLR_EL1.UMA).
+    let (cpacr, cntkctl, sctlr): (u64, u64, u64);
+    // SAFETY: the kernel uses neither FP/SIMD nor EL0 timer access; SCTLR is read, modified in the
+    // one bit and written back. The values are read back for the check below.
+    unsafe {
+        asm!(
+            "msr cpacr_el1, xzr",
+            "msr cntkctl_el1, xzr",
+            "mrs {s}, sctlr_el1",
+            "bic {s}, {s}, #(1 << 9)",
+            "msr sctlr_el1, {s}",
+            "isb",
+            "mrs {p}, cpacr_el1",
+            "mrs {k}, cntkctl_el1",
+            "mrs {s}, sctlr_el1",
+            p = out(reg) cpacr,
+            k = out(reg) cntkctl,
+            s = out(reg) sctlr,
+            options(nostack)
+        )
+    };
+    assert!(
+        cpacr == 0 && cntkctl == 0 && sctlr & (1 << 9) == 0,
+        "EL0 trap controls did not take: CPACR {cpacr:#x}, CNTKCTL {cntkctl:#x}, SCTLR {sctlr:#x}"
+    );
 }
 
 #[unsafe(no_mangle)]
