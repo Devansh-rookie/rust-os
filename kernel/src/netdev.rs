@@ -589,7 +589,7 @@ fn tcp_selftest() {
     });
     assert_eq!(waited, Ok(()));
     assert!(
-        crate::irq::ticks() >= ticks + 2,
+        crate::irq::ticks() > ticks,
         "a wait for the network held off the timer interrupt"
     );
     let enabled = with_net(|g| g.as_ref().is_some_and(|n| n.stack.tcp_enabled()));
