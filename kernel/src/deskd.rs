@@ -150,12 +150,10 @@ enum Phase {
 impl Supervisor {
     pub fn start(disk: bool) -> Result<Supervisor, String> {
         let link = spawn(disk)?;
-        let mut restarts = Restarts::default();
-        restarts.started(crate::desktop::uptime_ms());
         Ok(Supervisor {
             disk,
             phase: Phase::Up(link),
-            restarts,
+            restarts: Restarts::default(),
             restartable: true,
         })
     }
@@ -199,10 +197,11 @@ impl Supervisor {
                 let status = link.poll(out);
                 for m in out.iter() {
                     match m {
-                        FromDeskd::Ready { persistent: false }
-                            if !cfg!(feature = "dev-accounts") =>
-                        {
-                            self.restartable = false;
+                        FromDeskd::Ready { persistent } => {
+                            self.restarts.ready(now);
+                            if !persistent && !cfg!(feature = "dev-accounts") {
+                                self.restartable = false;
+                            }
                         }
                         // it ends on purpose after this, and so would the next one
                         FromDeskd::NoDisk => {
@@ -225,10 +224,7 @@ impl Supervisor {
             Phase::Waiting(at) => {
                 if now >= *at {
                     match spawn(self.disk) {
-                        Ok(link) => {
-                            self.restarts.started(now);
-                            self.phase = Phase::Up(link);
-                        }
+                        Ok(link) => self.phase = Phase::Up(link),
                         Err(e) => {
                             crate::sys::klog(&e);
                             self.wait_or_give_up(now);

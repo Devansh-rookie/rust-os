@@ -18,7 +18,7 @@ class Machine:
             "qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "max", "-m", "512M",
             "-smp", os.environ.get("KTEST_SMP", "1"),
             "-display", "none", "-serial", "stdio", "-monitor", "none", "-semihosting",
-            "-device", "virtio-gpu-device", "-device", "virtio-keyboard-device",
+            "-device", "virtio-gpu-device,xres=1280,yres=800", "-device", "virtio-keyboard-device",
             "-device", "virtio-tablet-device", "-device", "virtio-rng-device",
             "-qmp", "unix:%s,server=on,wait=off" % sock,
             "-kernel", kernel,
@@ -180,7 +180,7 @@ def console_login(dev, release):
 
 
 class Screen:
-    """Keyboard and pointer of a machine whose screen is the 1280x800 the kernel picks without a host window."""
+    """Keyboard and pointer of a machine, whose screen is 1280x800 (see Machine)."""
 
     W, H = 1280, 800
     # the user menu: its button at the right end of the top bar, and its first two entries
