@@ -13,6 +13,10 @@ global_asm!(
     r#"
     .global enter_user
 enter_user:
+    // New threads start with IRQs unmasked. An interrupt taken between the writes to ELR/SPSR and
+    // the eret would overwrite both with its own return state, so mask them first; the eret
+    // unmasks them again (SPSR = 0).
+    msr     daifset, #2
     msr     elr_el1, x0
     msr     sp_el0, x1
     msr     spsr_el1, xzr
