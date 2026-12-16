@@ -144,6 +144,7 @@ fn asuser() -> ! {
     // exceeds the limit
     let (base, limit) = job_pages();
     let mut n = 0u64;
+    let mut map_refused = false;
     loop {
         if n == 600 {
             fail(65, "the memory bomb was never stopped");
@@ -163,6 +164,7 @@ fn asuser() -> ! {
                 if shm_create(16) != ENOMEM || cap_close(h as u64) != 0 {
                     fail(74, "the quota refused a mapping but not the next object");
                 }
+                map_refused = true;
                 break;
             }
             _ => fail(72, "cannot map the shared memory"),
@@ -176,8 +178,9 @@ fn asuser() -> ! {
         }
     }
     let (full, _) = job_pages();
-    // (an object the quota refused to map has been closed again: that leaves at most 16 more pages)
-    if limit - full > 16 || n == 0 {
+    // (an object the quota refused to map has been closed again, which leaves exactly its pages free)
+    let short = limit - full < 16 || (map_refused && limit - full == 16);
+    if !short || n == 0 {
         fail(68, "the bomb stopped before the limit");
     }
     for i in 0..n {
@@ -247,6 +250,7 @@ fn kernel() -> ! {
     kill_orphaned_job();
     spawn_caps_as_user();
     el0_state();
+    long_write();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
 }
@@ -499,6 +503,19 @@ fn mask_irqs() -> ! {
         )
     };
     exit(0)
+}
+
+/// One console write of several chunks: it comes back whole, and the kernel's test script checks
+/// that every line of it arrived intact.
+fn long_write() {
+    const LINE: &[u8] = b"sandbox-probe: long write line\n";
+    let mut text = [0u8; 64 * LINE.len()];
+    for l in text.chunks_exact_mut(LINE.len()) {
+        l.copy_from_slice(LINE);
+    }
+    if write(1, &text) != text.len() as i64 {
+        fail(200, "a long console write did not complete");
+    }
 }
 
 /// Receives one message, stays alive for a while without receiving again, then exits.

@@ -360,6 +360,7 @@ echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
 echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
+[ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"

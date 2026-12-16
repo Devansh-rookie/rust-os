@@ -357,7 +357,7 @@ pub fn net_resolve(name: &str, timeout_ms: u64) -> Result<[u8; 4], i64> {
 }
 
 /// Gives up network access for this process and everything it spawns later. Irreversible; sockets
-/// already held keep working.
+/// already held keep sending and receiving but can no longer connect, bind or listen.
 pub fn net_drop() -> i64 {
     syscall(SYS_NET_DROP, 0, 0, 0)
 }
