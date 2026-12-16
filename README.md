@@ -7,8 +7,8 @@ wrapped by thin programs. Every claim in this file is backed by a test named bel
 
 ## Quick start
 
-Requirements: a Rust toolchain (pinned by `rust-toolchain.toml`) and `qemu-system-aarch64`. On Apple Silicon QEMU uses the TCG emulator for the
-kernel tests; nothing else is needed.
+Requirements: a Rust toolchain (pinned by `rust-toolchain.toml`) and `qemu-system-aarch64`; the boot, product and power tests also need `python3`, and the
+HTTPS part of the boot test needs `openssl` with Ed25519 (it is skipped with a message otherwise). On Apple Silicon QEMU uses the TCG emulator for the kernel tests.
 
 | What | Command | What it proves |
 |---|---|---|
@@ -35,7 +35,8 @@ installed once); without one it is in memory and is gone at power off.
 
 An image built without `dev-accounts` has one login account, root, and no built-in password. The login screen, or the console login, asks for root's
 first password (at least 8 bytes) and stores it with a random salt, which needs `virtio-rng-device`. If a disk is attached but the file service cannot use
-it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory.
+it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory at the desktop; the
+console login does not start on such a disk in either image.
 
 **Development accounts (public, `dev-accounts` builds only; the salts are fixed):**
 
@@ -76,7 +77,7 @@ Working and tested:
 - **Storage:** a virtio-blk driver and `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write). `vfsd` keeps its tree on the disk as one snapshot file in an `ffs` volume, saved before a change is answered; the tree is limited to 1 MiB.
 - **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP (NewReno, window scaling, RFC 5961, randomised ISNs from virtio-rng) with capability-style sockets, loopback, and the `nc`, `wget` (http, and https with an explicit `--pin`, `--ca-ed25519` or `--insecure`) and `host` tools (host-tested, boot-tested against QEMU user networking). Without virtio-rng TCP and DNS are off. No UDP sockets, IPv6 or SACK; TLS 1.3 client only, Ed25519 certificates only.
 - **GUI:** the desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering) boots to a graphical login (Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
-  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out (logging out of a locked session takes the password). The Terminal runs the EL0 `sh` on pipes as the signed-in user, and Files, Text Editor, Calculator and Settings work on the same file service through the session daemon `deskd`; files survive a reboot when there is a disk. If `vfsd`, `authd` or `deskd` dies, the desktop starts them again, up to five times in a row (the services of the `ferrite.login=1` console login are not supervised). The Editor saves a file in one step and refuses to save if the file was replaced since it was opened.
+  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out (logging out of a locked session takes the password). The Terminal runs the EL0 `sh` on pipes as the signed-in user, and Files, Text Editor, Calculator and Settings work on the same file service through the session daemon `deskd`; files survive a reboot when there is a disk. If `vfsd`, `authd` or `deskd` dies, the desktop starts them again, up to five times in a row (not in an image without `dev-accounts` that has no disk, where the accounts die with them; the services of the `ferrite.login=1` console login are not supervised). The Editor saves a file in one step and refuses to save if the file was replaced since it was opened.
   Limits: the compositor (`libs/wm`) and the desktop are not connected (the desktop is drawn by the kernel); the apps have no rename, copy or selection, and their settings are not saved; no audio driver, no battery on QEMU, no password change; the PSCI calls behind the power buttons are boot-tested, clicking the buttons is not.
 
 Not done (see the roadmap for the plan): a root filesystem larger than the 1 MiB snapshot, a TLS server, per-CPU run queues and priority inheritance for the SMP scheduler, a graphical session on the new compositor, capability-only access to files and services for applications (docs/SANDBOXING.md), KASLR/PAC/BTI. Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes (docs/SMP.md); the classes are weak by design (short aging) and have no host-independent test of their effect.

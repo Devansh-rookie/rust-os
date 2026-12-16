@@ -9,15 +9,15 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Files saved at the desktop are kept on the virtio-blk disk and survive a reboot. The console login and the desktop check the same `/etc/shadow` through `authd`.
 - First boot without built-in passwords: an image built without the `dev-accounts` feature has only a root account and asks for its password at the login screen or the console login.
 - `run /path args` in the shell starts a program from a file on the file service (at most 1 MiB; the shell checks the execute bit). New system calls behind it and the items under Security: `SYS_SPAWN_IMAGE` (35), `SYS_FILTER` (33), `SYS_RECV_REPLY` (32), `SYS_SHM_MAP_EXACT` (29), `SYS_KILL_JOB` (30), `SYS_SPAWN_CAPS_USER` (31).
-- The desktop restarts `vfsd`, `authd` and its session daemon when one of them dies, with a growing pause, and gives up after five failures in a row.
+- The desktop restarts `vfsd`, `authd` and its session daemon when one of them dies, with a growing pause, and gives up after five failures in a row (an image without `dev-accounts` and without a disk is not restarted).
 - `scripts/desktop-test.sh`: a boot test of the product kernel (desktop sign-in, lock, unlock and log out over QMP; unusable disks; the console login).
 - `libs/virtq`: one host-tested split virtqueue shared by the virtio-blk, net, rng, gpu and input drivers.
 - CI: a Miri job over a subset of the host-tested crates, all twelve cargo-fuzz targets, supply-chain checks for the userland workspace, and a system-call fuzzer in the boot test.
 - Release tooling: `scripts/release.sh` builds the kernel image and a blank data disk reproducibly and writes `SHA256SUMS`
   (`--verify` rebuilds from scratch and compares; the build uses a fixed stage directory because cargo hashes absolute paths of out-of-workspace path dependencies into symbols). A tag `v*` runs the release workflow.
-- CI: stable toolchain job next to the pinned one, boot-test matrix (debug and release images; with and
+- CI: stable toolchain job next to the pinned one, boot-test matrix (test kernel in the debug and release profiles; with and
   without disk, NIC and entropy device), userland clippy, a reproducibility check, and an unsafe ratchet (`scripts/check-unsafe.sh`).
-- `KTEST_PROFILE=release` runs the boot test against the release image.
+- `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
