@@ -39,6 +39,7 @@ const MAX_CAPS: usize = 64;
 
 static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// Live kernel objects (endpoints, shared memory); both are 0 once every process is gone.
 pub fn live_objects() -> (usize, usize) {
     (

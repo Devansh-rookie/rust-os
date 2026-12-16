@@ -27,28 +27,36 @@ pub fn unix_time() -> u64 {
     v as u64
 }
 
+#[cfg(feature = "selftest")]
 static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 static BLK_WRITE_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+#[cfg(feature = "selftest")]
 /// `ferrite.blk-write-test=1` was given: the disk is scratch and the virtio-blk self-test may write to it.
 pub fn blk_write_test() -> bool {
     BLK_WRITE_TEST.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// `ferrite.persist-check=1` was given: this is the second boot of the persistence test.
 pub fn persist_check() -> bool {
     PERSIST_CHECK.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// `ferrite.login-test=1` was given: run the scripted login scenario (it needs console input).
 pub fn login_test() -> bool {
     LOGIN_TEST.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 static POWER_TEST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+#[cfg(feature = "selftest")]
 /// `ferrite.power-test=off|reset` was given: end the headless boot through the firmware.
 pub fn power_test() -> Option<fdt::PowerTest> {
     match POWER_TEST.load(core::sync::atomic::Ordering::Relaxed) {
@@ -95,18 +103,21 @@ pub fn probe_dtb(x0: usize) {
     let bootargs = f.string("chosen", "bootargs").unwrap_or("");
     let opts = fdt::BootOptions::parse(bootargs)
         .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
-    LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
-    POWER_TEST.store(
-        match opts.power_test {
-            None => 0,
-            Some(fdt::PowerTest::Off) => 1,
-            Some(fdt::PowerTest::Reset) => 2,
-        },
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
-    BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "selftest")]
+    {
+        LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);
+        POWER_TEST.store(
+            match opts.power_test {
+                None => 0,
+                Some(fdt::PowerTest::Off) => 1,
+                Some(fdt::PowerTest::Reset) => 2,
+            },
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
+        BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
+    }
     crate::power::set_conduit(f.string("psci", "method"));
     let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];
     let (cpus, total) = match f.cpu_ids(&mut cpu_ids) {

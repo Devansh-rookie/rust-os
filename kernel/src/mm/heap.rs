@@ -57,6 +57,7 @@ pub fn refuses(call: u64) -> bool {
 /// Boot self-test: the heap is filled with ballast until little more than the reserve is free, and
 /// heap-probe then uses up the rest from EL0. It checks what fails, what keeps working and that
 /// everything works again once it has let go; reaching the end means the kernel did not panic.
+#[cfg(feature = "selftest")]
 pub fn selftest() {
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering::Relaxed;
@@ -109,6 +110,7 @@ pub fn selftest() {
     );
 }
 
+#[cfg(feature = "selftest")]
 fn wait_exit(id: u32) {
     let t0 = crate::desktop::uptime_ms();
     while crate::sched::snapshot()

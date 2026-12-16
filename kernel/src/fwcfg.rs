@@ -94,6 +94,7 @@ pub fn ramfb_init(fb_pa: u64, w: u32, h: u32) -> bool {
     true
 }
 
+#[cfg(feature = "selftest")]
 /// Reads a fw_cfg file (for example one given with `-fw_cfg name=opt/...,string=...`) into `out`.
 /// Returns its length, or None when the file does not exist or does not fit.
 pub fn read_file(name: &str, out: &mut [u8]) -> Option<usize> {

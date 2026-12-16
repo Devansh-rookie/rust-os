@@ -13,12 +13,15 @@ bench = false
 # Builds the user programs with the public development accounts (root/ferrite, ...). Never for a
 # release image: without it nobody can sign in until a first password is chosen at the machine.
 dev-accounts = []
+# The test build: boot self-tests, scripted scenarios, the hooks they need and the programs they run.
+# Without it the kernel boots straight to the desktop (or the console login). Never for a release image.
+selftest = []
 # Deliberately writes to read-only memory to prove W^X protection (expects a data abort).
-fault-test = []
+fault-test = ["selftest"]
 # Negative boot tests (see src/negtest.rs); scripts/fault-tests.sh builds and checks each.
-stack-overflow-test = []
+stack-overflow-test = ["selftest"]
 stack-overflow-test-boot = ["stack-overflow-test"]
-heap-exhaust-test = []
+heap-exhaust-test = ["selftest"]
 
 [dependencies]
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }

@@ -3,6 +3,7 @@ use crate::ipc::{self, Cap, Obj};
 use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use alloc::sync::Arc;
+#[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
 
@@ -180,14 +181,20 @@ pub const EFAULT: u64 = (-14i64) as u64;
 pub const EINVAL: u64 = (-22i64) as u64;
 
 /// Counters used by the boot self-test.
+#[cfg(feature = "selftest")]
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 /// A self-test that must know how one particular program ended puts its id here; [WATCHED_OK] is set
 /// if that process itself exits with status 0 (what its children do does not count).
 pub static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "selftest")]
 pub static WATCHED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 /// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
 pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+#[cfg(feature = "selftest")]
 /// Process images and shared-memory objects the job quota refused.
 pub static QUOTA_DENIALS: AtomicU32 = AtomicU32::new(0);
 
@@ -275,6 +282,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     match e {
         crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
+            #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
             crate::println!(
                 "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
@@ -290,6 +298,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             }
         }
         crate::proc::SpawnError::Quota(r) => {
+            #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
             crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
@@ -621,9 +630,11 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_EXIT => {
             // the self-test counts its demo programs; the utilities the shell starts are not among them
+            #[cfg(feature = "selftest")]
             if a0 == 0 && !confined() {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
             }
+            #[cfg(feature = "selftest")]
             if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
                 WATCHED_OK.store(true, Ordering::Relaxed);
             }
@@ -741,6 +752,7 @@ fn dispatch(f: &mut Frame) {
                     badge: 0,
                 }),
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
+                    #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
                     crate::println!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
@@ -1487,6 +1499,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         f.elr,
         far
     );
+    #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_current(sched::EXIT_FAULT)
 }

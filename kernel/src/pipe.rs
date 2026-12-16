@@ -20,6 +20,7 @@ pub const CAPACITY: usize = 4096;
 
 static LIVE_PIPES: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// Pipes that exist (both ends not yet closed everywhere); 0 once every process is gone.
 pub fn live() -> usize {
     LIVE_PIPES.load(Ordering::Relaxed)
