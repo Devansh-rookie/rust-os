@@ -137,6 +137,7 @@ dependencies = [
  "spawnargs",
  "spin",
  "utilspec",
+ "virtq",
 ]
 
 [[package]]
@@ -276,6 +277,10 @@ version = "0.1.0"
 dependencies = [
  "perm",
 ]
+
+[[package]]
+name = "virtq"
+version = "0.1.0"
 
 [[package]]
 name = "widget"
