@@ -1,16 +1,51 @@
 //! Text editor: a buffer of lines with a cursor, plus loading and saving through file requests.
 use crate::xfer::{Loader, MAX_FILE, Saver, Step, XferError};
 use alloc::{format, string::String, vec, vec::Vec};
-use deskproto::{FsRep, FsReq};
+use deskproto::{FsRep, FsReq, MAX_PATH};
+use fsproto::wire::ENOENT;
 
 /// Longest line in characters (the window scrolls sideways).
 pub const MAX_LINE: usize = 400;
 
+/// How many names a new document tries before it gives up: `untitled.txt`, `untitled-2.txt`, ...
+const MAX_NAMES: u32 = 100;
+
 #[derive(Debug)]
 enum Io {
     Idle,
-    Loading(Loader),
-    Saving(Saver),
+    /// Reading `path`. The document and its path change only once the whole file has been read
+    /// and accepted: a load that fails leaves both as they were.
+    Loading {
+        path: String,
+        loader: Loader,
+    },
+    /// Asking whether `path`, candidate number `n` for a new document, is free. `data` is the
+    /// snapshot to save and `edits` the edit count it was taken at.
+    Naming {
+        path: String,
+        n: u32,
+        data: Vec<u8>,
+        edits: u64,
+    },
+    /// Writing a snapshot, taken at edit count `edits`, to `path`.
+    Saving {
+        path: String,
+        saver: Saver,
+        edits: u64,
+    },
+}
+
+/// The `n`-th name to try for a new document suggested as `path`: the path itself, then
+/// `name-2.ext`, `name-3.ext`, ...
+fn numbered(path: &str, n: u32) -> String {
+    if n <= 1 {
+        return path.into();
+    }
+    let name = path.rfind('/').map_or(0, |i| i + 1);
+    match path[name..].rfind('.').filter(|i| *i > 0) {
+        Some(i) => format!("{}-{n}{}", &path[..name + i], &path[name + i..]),
+        None => format!("{path}-{n}"),
+    }
 }
 
 #[derive(Debug)]
@@ -25,6 +60,11 @@ pub struct Editor {
     pub path: String,
     pub dirty: bool,
     pub status: String,
+    /// Counts changes to the text, so a finished save knows whether it wrote the latest text.
+    edits: u64,
+    /// `path` is only a suggested name: no file has been read from or written to it yet, so the
+    /// first save must not replace whatever is there.
+    untitled: bool,
     io: Io,
 }
 
@@ -63,7 +103,18 @@ impl Editor {
             path: path.into(),
             dirty: false,
             status: format!("New file {path}"),
+            edits: 0,
+            untitled: false,
             io: Io::Idle,
+        }
+    }
+
+    /// An empty document nobody named: it is saved as `path` if that is free, otherwise under
+    /// the first free numbered name next to it.
+    pub fn untitled(path: &str) -> Editor {
+        Editor {
+            untitled: true,
+            ..Editor::new(path)
         }
     }
 
@@ -78,6 +129,27 @@ impl Editor {
 
     pub fn busy(&self) -> bool {
         !matches!(self.io, Io::Idle)
+    }
+
+    /// A file is being read into the buffer. Editing waits for it; a save works from a snapshot,
+    /// so editing goes on during one.
+    fn loading(&self) -> bool {
+        matches!(self.io, Io::Loading { .. })
+    }
+
+    /// Whether ending the session now would lose text: it has unsaved changes, or a save has not
+    /// finished (which leaves the file cut short even when the text was not changed).
+    pub fn unsaved(&self) -> bool {
+        self.dirty || matches!(self.io, Io::Naming { .. } | Io::Saving { .. })
+    }
+
+    /// The transfer in flight will never be answered (the session ended). The text stays.
+    pub fn interrupted(&mut self) {
+        self.dirty = self.unsaved();
+        self.io = Io::Idle;
+        if self.dirty {
+            self.status = "Not saved: the session ended".into();
+        }
     }
 
     /// Replaces the document with `bytes`, which must be plain UTF-8 text.
@@ -98,9 +170,11 @@ impl Editor {
 
     /// Starts loading `path`; the first request is returned. Unsaved changes are the caller's to ask about.
     pub fn open(&mut self, path: &str) -> FsReq {
-        self.path = path.into();
-        let (l, r) = Loader::start(path);
-        self.io = Io::Loading(l);
+        let (loader, r) = Loader::start(path);
+        self.io = Io::Loading {
+            path: path.into(),
+            loader,
+        };
         self.status = format!("Loading {path}...");
         r
     }
@@ -111,46 +185,121 @@ impl Editor {
             self.status = "Busy".into();
             return Err(XferError::Protocol);
         }
-        let (s, r) = Saver::start(&self.path, self.text().into_bytes()).inspect_err(|e| {
+        let data = self.text().into_bytes();
+        let edits = self.edits;
+        let path = self.path.clone();
+        if !self.untitled {
+            return self.start_saver(path, data, edits);
+        }
+        if data.len() > MAX_FILE {
+            self.status = XferError::TooLarge.message();
+            return Err(XferError::TooLarge);
+        }
+        self.status = format!("Saving {path}...");
+        let r = FsReq::Stat { path: path.clone() };
+        self.io = Io::Naming {
+            path,
+            n: 1,
+            data,
+            edits,
+        };
+        Ok(r)
+    }
+
+    fn start_saver(&mut self, path: String, data: Vec<u8>, edits: u64) -> Result<FsReq, XferError> {
+        let (saver, r) = Saver::start(&path, data).inspect_err(|e| {
             self.status = e.message();
         })?;
-        self.io = Io::Saving(s);
-        self.status = format!("Saving {}...", self.path);
+        self.status = format!("Saving {path}...");
+        self.io = Io::Saving { path, saver, edits };
         Ok(r)
+    }
+
+    /// The answer to "is candidate `n` taken?" for a new document.
+    fn named(
+        &mut self,
+        rep: FsRep,
+        path: String,
+        n: u32,
+        data: Vec<u8>,
+        edits: u64,
+    ) -> Option<FsReq> {
+        let why = match rep {
+            FsRep::Err(ENOENT) => return self.start_saver(path, data, edits).ok(),
+            FsRep::Stat { .. } if n < MAX_NAMES => {
+                let next = numbered(&self.path, n + 1);
+                if next.len() <= MAX_PATH {
+                    let r = FsReq::Stat { path: next.clone() };
+                    self.io = Io::Naming {
+                        path: next,
+                        n: n + 1,
+                        data,
+                        edits,
+                    };
+                    return Some(r);
+                }
+                XferError::Fs(fsproto::wire::ENAMETOOLONG).message()
+            }
+            FsRep::Stat { .. } => XferError::Fs(fsproto::wire::EEXIST).message(),
+            FsRep::Err(e) => XferError::Fs(e).message(),
+            _ => XferError::Protocol.message(),
+        };
+        self.status = format!("Not saved: {why}");
+        None
     }
 
     /// Handles the file service's reply; returns the next request of the transfer, if any.
     pub fn reply(&mut self, rep: FsRep) -> Option<FsReq> {
         match core::mem::replace(&mut self.io, Io::Idle) {
             Io::Idle => None,
-            Io::Loading(mut l) => match l.reply(rep) {
+            Io::Loading { path, mut loader } => match loader.reply(rep) {
                 Step::Request(r) => {
-                    self.io = Io::Loading(l);
+                    self.io = Io::Loading { path, loader };
                     Some(r)
                 }
                 Step::Done(bytes) => {
-                    self.status = match self.set_text(&bytes) {
-                        Ok(()) => format!("Loaded {} ({} bytes)", self.path, bytes.len()),
-                        Err(e) => {
-                            self.lines = vec![String::new()];
-                            format!("{}: {}", self.path, e.message())
+                    match self.set_text(&bytes) {
+                        Ok(()) => {
+                            self.status = format!("Loaded {path} ({} bytes)", bytes.len());
+                            self.path = path;
+                            self.untitled = false;
                         }
-                    };
+                        Err(e) => self.status = format!("{path}: {}", e.message()),
+                    }
                     None
                 }
                 Step::Failed(e) => {
-                    self.status = format!("{}: {}", self.path, e.message());
+                    self.status = format!("{path}: {}", e.message());
                     None
                 }
             },
-            Io::Saving(mut s) => match s.reply(rep) {
+            Io::Naming {
+                path,
+                n,
+                data,
+                edits,
+            } => self.named(rep, path, n, data, edits),
+            Io::Saving {
+                path,
+                mut saver,
+                edits,
+            } => match saver.reply(rep) {
                 Step::Request(r) => {
-                    self.io = Io::Saving(s);
+                    // the first chunk is in: the file is this document's now
+                    self.path = path.clone();
+                    self.untitled = false;
+                    self.io = Io::Saving { path, saver, edits };
                     Some(r)
                 }
                 Step::Done(()) => {
-                    self.dirty = false;
-                    self.status = format!("Saved {}", self.path);
+                    self.dirty = self.edits != edits;
+                    self.status = if self.dirty {
+                        format!("Saved {path}, without the changes made since")
+                    } else {
+                        format!("Saved {path}")
+                    };
+                    self.path = path;
+                    self.untitled = false;
                     None
                 }
                 Step::Failed(e) => {
@@ -167,12 +316,13 @@ impl Editor {
 
     fn edited(&mut self) {
         self.dirty = true;
+        self.edits += 1;
     }
 
     /// Types a character; control characters and a full buffer or line are refused.
     pub fn type_char(&mut self, c: char) -> bool {
         if c.is_control()
-            || self.busy()
+            || self.loading()
             || self.total_bytes() + c.len_utf8() > MAX_FILE
             || self.lines[self.row].chars().count() >= MAX_LINE
         {
@@ -193,7 +343,7 @@ impl Editor {
     }
 
     pub fn newline(&mut self) {
-        if self.busy() || self.total_bytes() + 1 > MAX_FILE {
+        if self.loading() || self.total_bytes() + 1 > MAX_FILE {
             return;
         }
         let at = byte_at(&self.lines[self.row], self.col);
@@ -205,7 +355,7 @@ impl Editor {
     }
 
     pub fn backspace(&mut self) {
-        if self.busy() {
+        if self.loading() {
             return;
         }
         if self.col > 0 {
@@ -230,7 +380,7 @@ impl Editor {
     }
 
     pub fn delete(&mut self) {
-        if self.busy() {
+        if self.loading() {
             return;
         }
         let len = self.lines[self.row].chars().count();

@@ -96,6 +96,16 @@ pub struct MenuLayout {
     pub items: Vec<(UserItem, R)>,
 }
 
+/// The question asked before unsaved text is thrown away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmLayout {
+    pub panel: R,
+    pub title: R,
+    pub lines: [R; 2],
+    pub cancel: R,
+    pub proceed: R,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginLayout {
     pub card: R,
@@ -207,6 +217,22 @@ impl Desk {
             panel: (x, y, w, iy + 8 - y),
             header,
             items,
+        }
+    }
+
+    pub fn confirm_layout(&self) -> ConfirmLayout {
+        let w = 420.min(self.w - 16);
+        let h = 160;
+        let (x, y) = ((self.w - w) / 2, ((self.h - h) / 2).max(0));
+        let (ix, iw) = (x + PAD, w - 2 * PAD);
+        let bw = (iw - 12) / 2;
+        let by = y + h - PAD - FIELD_H;
+        ConfirmLayout {
+            panel: (x, y, w, h),
+            title: (ix, y + PAD, iw, 28),
+            lines: [(ix, y + PAD + 36, iw, 20), (ix, y + PAD + 58, iw, 20)],
+            cancel: (ix, by, bw, FIELD_H),
+            proceed: (ix + bw + 12, by, bw, FIELD_H),
         }
     }
 
