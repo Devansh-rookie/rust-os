@@ -25,6 +25,8 @@ pub enum MapError {
     OutOfMemory,
     BadAddress,
     Overlap,
+    /// The page tables the mapping needs would exceed the job's page quota (or the frame reserve).
+    Quota(Refused),
 }
 
 /// Physical frames shared between processes; freed when the last capability and mapping is gone.
@@ -92,6 +94,40 @@ pub struct AddrSpace {
     pins: Vec<(usize, Arc<Shm>)>,
     /// Frames holding page tables and mapped pages; freed on drop.
     owned: Vec<usize>,
+    /// Level-3 tables created for shared-memory mappings; freed when the last mapping in them goes,
+    /// or on drop.
+    shm_tables: Vec<ShmTable>,
+}
+
+struct ShmTable {
+    /// Index of the table in the level-2 table.
+    l2i: usize,
+    frame: usize,
+    /// The table is charged to the job that asked for the mapping for as long as it exists.
+    _charge: Charge<Arc<Meter>>,
+}
+
+/// Makes page-table writes visible to the hardware walkers before the mappings are used.
+fn publish_tables() {
+    // SAFETY: barriers only: the store barrier completes the descriptor writes for every CPU's table
+    // walker and the isb keeps later instructions from running ahead of it.
+    unsafe { core::arch::asm!("dsb ishst", "isb", options(nostack)) };
+}
+
+/// Drops the cached translations (leaf and table walks) of every CPU after descriptors were cleared.
+fn invalidate_tlbs() {
+    // SAFETY: invalidates the cached translations of every CPU (inner-shareable broadcast) for the
+    // address space that was just changed; barriers order the table writes before the
+    // invalidation and the invalidation before any later access.
+    unsafe {
+        core::arch::asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack)
+        )
+    };
 }
 
 fn zero_frame() -> Option<usize> {
@@ -110,6 +146,7 @@ impl AddrSpace {
             l1,
             pins: Vec::new(),
             owned: alloc::vec![l1],
+            shm_tables: Vec::new(),
         })
     }
 
@@ -194,6 +231,7 @@ impl AddrSpace {
             }
             self.map_page(va + lo, f, perm)?;
         }
+        publish_tables();
         Ok(())
     }
 
@@ -203,7 +241,30 @@ impl AddrSpace {
     }
 
     /// Maps a shared-memory object at va (inside the SHM window). Fails if any page is already mapped.
-    pub fn map_shm(&mut self, va: usize, shm: &Arc<Shm>, writable: bool) -> Result<(), MapError> {
+    /// The page tables the mapping needs are charged to `meter` (with the frame reserve if
+    /// `reserve`). All or nothing: on any error no page of the object is mapped.
+    pub fn map_shm(
+        &mut self,
+        va: usize,
+        shm: &Arc<Shm>,
+        writable: bool,
+        meter: &Arc<Meter>,
+        reserve: bool,
+    ) -> Result<(), MapError> {
+        self.map_shm_failing(va, shm, writable, meter, reserve, None)
+    }
+
+    /// [AddrSpace::map_shm] with fault injection for the boot self-test: the allocation of the
+    /// `fail_at`-th new page table (counting from 0) finds no frame.
+    fn map_shm_failing(
+        &mut self,
+        va: usize,
+        shm: &Arc<Shm>,
+        writable: bool,
+        meter: &Arc<Meter>,
+        reserve: bool,
+        fail_at: Option<usize>,
+    ) -> Result<(), MapError> {
         let len = shm.frames.len() * PAGE;
         if va < SHM_BASE
             || va.checked_add(len).is_none_or(|e| e > SHM_END)
@@ -219,10 +280,52 @@ impl AddrSpace {
         } else {
             Perm::ReadOnly
         };
+        // Everything that can fail happens before the first page becomes reachable: all missing
+        // level-3 tables are charged and allocated first, and linked only once all of them exist.
+        let l2 = self
+            .next_table(self.l1, (va >> 30) & 0x1ff, true)
+            .ok_or(MapError::OutOfMemory)?;
+        let mut fresh: Vec<ShmTable> = Vec::new();
+        for l2i in (va >> 21) & 0x1ff..=((va + len - 1) >> 21) & 0x1ff {
+            if self.next_table(l2, l2i, false).is_some() {
+                continue;
+            }
+            let table = Charge::new(meter.clone(), 1, frame::free_count(), reserve)
+                .map_err(MapError::Quota)
+                .and_then(|charge| {
+                    let f = if fail_at == Some(fresh.len()) {
+                        None
+                    } else {
+                        zero_frame()
+                    };
+                    Ok(ShmTable {
+                        l2i,
+                        frame: f.ok_or(MapError::OutOfMemory)?,
+                        _charge: charge,
+                    })
+                });
+            match table {
+                Ok(t) => fresh.push(t),
+                Err(e) => {
+                    for t in &fresh {
+                        frame::free(t.frame);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for t in &fresh {
+            let slot = (phys_to_virt(l2) as *mut u64).wrapping_add(t.l2i);
+            // SAFETY: slot lies inside our own level-2 table frame and its entry was empty.
+            unsafe { slot.write(t.frame as u64 | mmu::DESC_TABLE) };
+        }
+        self.shm_tables.append(&mut fresh);
+        // pinned before the first leaf is written: no mapped page is ever without its pin
+        self.pins.push((va, shm.clone()));
         for (i, &f) in shm.frames.iter().enumerate() {
             self.map_page(va + i * PAGE, f, perm)?;
         }
-        self.pins.push((va, shm.clone()));
+        publish_tables();
         Ok(())
     }
 
@@ -237,18 +340,29 @@ impl AddrSpace {
         for p in 0..shm.frames.len() {
             self.clear_page(va + p * PAGE);
         }
-        // SAFETY: invalidates the cached translations of every CPU (inner-shareable broadcast) for the
-        // address space that was just changed; barriers order the table writes before the
-        // invalidation and the invalidation before any later access.
-        unsafe {
-            core::arch::asm!(
-                "dsb ishst",
-                "tlbi vmalle1is",
-                "dsb ish",
-                "isb",
-                options(nostack)
-            )
-        };
+        // tables that no longer map anything are unlinked now and freed after the invalidation
+        let mut empty: Vec<ShmTable> = Vec::new();
+        let mut i = 0;
+        while i < self.shm_tables.len() {
+            let (l2i, table) = (self.shm_tables[i].l2i, self.shm_tables[i].frame);
+            // SAFETY: the frame is a level-3 table owned by this space: 512 descriptors.
+            let entries =
+                unsafe { core::slice::from_raw_parts(phys_to_virt(table) as *const u64, 512) };
+            if entries.iter().any(|&e| e != 0) {
+                i += 1;
+                continue;
+            }
+            if let Some(l2) = self.next_table(self.l1, (va >> 30) & 0x1ff, false) {
+                let slot = (phys_to_virt(l2) as *mut u64).wrapping_add(l2i);
+                // SAFETY: slot lies inside our own level-2 table frame.
+                unsafe { slot.write(0) };
+            }
+            empty.push(self.shm_tables.swap_remove(i));
+        }
+        invalidate_tlbs();
+        for t in empty {
+            frame::free(t.frame);
+        }
         true
     }
 
@@ -346,5 +460,61 @@ impl Drop for AddrSpace {
         for &f in &self.owned {
             frame::free(f);
         }
+        for t in &self.shm_tables {
+            frame::free(t.frame);
+        }
     }
+}
+
+/// Boot self-test of shared-memory mapping failures: whichever page-table allocation fails, and
+/// when the job's quota refuses the tables, nothing of the object is mapped or pinned and nothing
+/// stays allocated or charged.
+pub fn selftest() {
+    let frames = frame::free_count();
+    let meter = Arc::new(Meter::new(64));
+    let shm = Arc::new(Shm::new(16, &meter, false).expect("shm"));
+    let held = meter.used();
+    let mut space = AddrSpace::new().expect("address space");
+    // eight pages on each side of a 2 MiB boundary: the mapping needs two level-3 tables
+    let va = SHM_BASE + (2 << 20) - 8 * PAGE;
+    let unmapped = |s: &AddrSpace| (0..16).all(|p| s.translate(va + p * PAGE).is_none());
+    for fail_at in 0..2 {
+        let r = space.map_shm_failing(va, &shm, true, &meter, false, Some(fail_at));
+        assert!(
+            matches!(r, Err(MapError::OutOfMemory)),
+            "failing table {fail_at}: {r:?}"
+        );
+        assert!(
+            unmapped(&space),
+            "failing table {fail_at} left pages mapped"
+        );
+        assert_eq!(Arc::strong_count(&shm), 1, "failing table {fail_at} pinned");
+        assert!(space.shm_tables.is_empty() && meter.used() == held);
+    }
+    let small = Arc::new(Meter::new(1));
+    let r = space.map_shm(va, &shm, true, &small, false);
+    assert!(
+        matches!(r, Err(MapError::Quota(Refused::JobLimit))),
+        "two tables against a one-page quota: {r:?}"
+    );
+    assert!(unmapped(&space) && Arc::strong_count(&shm) == 1 && small.used() == 0);
+    space
+        .map_shm(va, &shm, true, &meter, false)
+        .expect("map after the failures");
+    assert!((0..16).all(|p| space.translate(va + p * PAGE) == Some((shm.frames[p], true))));
+    assert_eq!(meter.used(), held + 2, "page tables are not charged");
+    assert!(space.unmap_shm(va));
+    assert!(unmapped(&space));
+    assert_eq!(meter.used(), held, "empty page tables are still charged");
+    drop(space);
+    drop(shm);
+    assert_eq!(meter.used(), 0);
+    assert_eq!(
+        frame::free_count(),
+        frames,
+        "mapping self-test leaked frames"
+    );
+    crate::println!(
+        "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
+    );
 }

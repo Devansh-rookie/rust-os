@@ -207,6 +207,7 @@ else
 fi
 echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
 echo "$out" | grep -q "selftest: kernel stack guard pages OK"
+echo "$out" | grep -q "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
 echo "$out" | grep -q "data segment ok"

@@ -144,8 +144,17 @@ fn asuser() -> ! {
         if h < 0 {
             fail(66, "the memory bomb failed with another error");
         }
-        if shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 {
-            fail(72, "cannot map the shared memory");
+        match shm_map(h as u64, SHM_BASE + n * 0x1_0000) {
+            0 => {}
+            // the page table for the mapping did not fit any more: with the object still held, the
+            // next object cannot fit either
+            ENOMEM => {
+                if shm_create(16) != ENOMEM || cap_close(h as u64) != 0 {
+                    fail(74, "the quota refused a mapping but not the next object");
+                }
+                break;
+            }
+            _ => fail(72, "cannot map the shared memory"),
         }
         if cap_close(h as u64) != 0 {
             fail(69, "cannot close a handle");
@@ -156,7 +165,8 @@ fn asuser() -> ! {
         }
     }
     let (full, _) = job_pages();
-    if limit - full >= 16 || n == 0 {
+    // (an object the quota refused to map has been closed again: that leaves at most 16 more pages)
+    if limit - full > 16 || n == 0 {
         fail(68, "the bomb stopped before the limit");
     }
     for i in 0..n {

@@ -1,6 +1,6 @@
 //! System calls (svc #0 from EL0): number in x8, arguments in x0..x5, result in x0.
 use crate::ipc::{self, Cap, Obj};
-use crate::mm::uspace::Shm;
+use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -232,20 +232,46 @@ fn cap_of(h: u64) -> Option<Cap> {
     sched::with_current(|t| t.caps.get(h).cloned())
 }
 
+/// The calling process's address space. Only the process itself locks it, so work on it (copies of
+/// up to 64 KiB and their allocations) runs outside the scheduler lock.
+fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
+    sched::with_current(|t| t.space.clone())
+}
+
 fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
-    sched::with_current(|t| {
-        t.space
-            .as_ref()
-            .and_then(|s| s.read(ptr as usize, len as usize))
-    })
+    current_space()?.lock().read(ptr as usize, len as usize)
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
-    sched::with_current(|t| {
-        t.space
-            .as_ref()
-            .is_some_and(|s| s.write(ptr as usize, data))
-    })
+    current_space().is_some_and(|s| s.lock().write(ptr as usize, data))
+}
+
+/// Maps a shared-memory object into the calling process; the page tables it needs are charged to
+/// the process's job. Returns 0 or the negative error.
+fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
+    let (space, meter, reserve) = sched::with_current(|t| {
+        (
+            t.space.clone(),
+            t.meter.clone(),
+            t.ident.class != sandbox::Class::System,
+        )
+    });
+    let Some(space) = space else { return EINVAL };
+    let r = space
+        .lock()
+        .map_shm(va as usize, shm, writable, &meter, reserve);
+    match r {
+        Ok(()) => 0,
+        Err(MapError::Quota(r)) => {
+            let id = current_id();
+            crate::println!(
+                "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
+            );
+            ENOMEM
+        }
+        Err(MapError::OutOfMemory) => ENOMEM,
+        Err(_) => EINVAL,
+    }
 }
 
 /// May the calling process create sockets, resolve names and query the interface?
@@ -483,13 +509,7 @@ fn dispatch(f: &mut Frame) {
             if rights & ipc::R_MAP == 0 {
                 return f.x[0] = EPERM;
             }
-            let ok = sched::with_current(|t| match t.space.as_mut() {
-                Some(s) => s
-                    .map_shm(a1 as usize, &shm, rights & ipc::R_WRITE != 0)
-                    .is_ok(),
-                None => false,
-            });
-            if ok { 0 } else { EINVAL }
+            map_shm_for_caller(a1, &shm, rights & ipc::R_WRITE != 0)
         }
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
@@ -790,8 +810,7 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_SHM_UNMAP => {
             // a0 = the address a shared-memory object was mapped at in this process
-            let ok =
-                sched::with_current(|t| t.space.as_mut().is_some_and(|s| s.unmap_shm(a0 as usize)));
+            let ok = current_space().is_some_and(|s| s.lock().unmap_shm(a0 as usize));
             if ok { 0 } else { EINVAL }
         }
         SYS_WAIT => {

@@ -88,6 +88,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     mm::init();
     selftest();
     mm::mmu::selftest();
+    mm::uspace::selftest();
     irq::init();
     sched::init();
     console::init_rx();

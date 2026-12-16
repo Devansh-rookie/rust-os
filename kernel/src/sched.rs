@@ -87,8 +87,9 @@ pub struct Thread {
     pub ticks: u64,
     sp: usize,
     _stack: Option<KStack>,
-    /// Address space of a user process (None for kernel threads).
-    pub space: Option<Box<AddrSpace>>,
+    /// Address space of a user process (None for kernel threads). It has a lock of its own, taken
+    /// only by the process itself, so copies to and from user memory do not hold `SCHED`.
+    pub space: Option<Arc<Mutex<AddrSpace>>>,
     ttbr: usize,
     sp_el0: u64,
     pub user_entry: usize,
@@ -433,6 +434,8 @@ fn spawn_inner(
         return Err(SpawnFail::NoMemory);
     };
     let top = stack.top();
+    let root = space.as_ref().map(|s| s.root());
+    let space = space.map(|s| Arc::new(Mutex::new(*s)));
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
     // matches what switch_to pops (x19=entry, x20=arg, x29=0, x30=trampoline).
@@ -514,10 +517,7 @@ fn spawn_inner(
         t.ready_since = crate::irq::ticks();
         t.sp = sp;
         t._stack = Some(stack);
-        t.ttbr = space
-            .as_ref()
-            .map(|s| s.root())
-            .unwrap_or_else(mmu::empty_root);
+        t.ttbr = root.unwrap_or_else(mmu::empty_root);
         t.space = space;
         t.user_entry = user_entry;
         t.user_sp = user_sp;
