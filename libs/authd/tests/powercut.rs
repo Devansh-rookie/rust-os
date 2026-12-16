@@ -212,3 +212,155 @@ fn a_power_cut_while_the_first_password_is_stored_leaves_a_shadow_that_parses() 
         }
     }
 }
+
+fn files() -> authd::defaults::Files {
+    let (passwd, group, shadow) = development_files();
+    authd::defaults::Files {
+        passwd,
+        group,
+        shadow,
+    }
+}
+
+const HOMES: [sysfs::Home; 2] = [("/home/alice", 1000, 100), ("/home/bob", 1001, 100)];
+
+fn install(m: &mut Machine) -> Result<bool, sysfs::InstallError> {
+    sysfs::install(m, || (files(), HOMES.to_vec()))
+}
+
+/// What an install leaves behind, whichever way it got there.
+fn check_installed(m: &mut Machine, when: &str) {
+    let f = files();
+    let want = [
+        ("/etc", 0o755, 0, 0, None),
+        ("/home", 0o755, 0, 0, None),
+        ("/root", 0o700, 0, 0, None),
+        ("/home/alice", 0o700, 1000, 100, None),
+        ("/home/bob", 0o700, 1001, 100, None),
+        ("/etc/passwd", 0o644, 0, 0, Some(f.passwd)),
+        ("/etc/group", 0o644, 0, 0, Some(f.group)),
+        ("/etc/shadow", 0o600, 50, 50, Some(f.shadow)),
+        ("/etc/installed", 0o644, 0, 0, Some("installed\n".into())),
+    ];
+    for (path, mode, uid, gid, text) in want {
+        let st = m
+            .server
+            .vfs()
+            .stat("/", path, false)
+            .unwrap_or_else(|e| panic!("{when}: {path}: {e:?}"));
+        assert_eq!(
+            (st.mode, st.uid, st.gid),
+            (mode, uid, gid),
+            "{when}: {path}"
+        );
+        if let Some(text) = text {
+            assert_eq!(m.read(path), Some(text), "{when}: {path}");
+        }
+    }
+    let etc = m.server.vfs().resolve("/", "/etc", true).unwrap();
+    let names: Vec<String> = m
+        .server
+        .vfs()
+        .readdir(etc)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| n != "." && n != "..")
+        .collect();
+    assert_eq!(names, ["group", "installed", "passwd", "shadow"], "{when}");
+}
+
+#[test]
+fn a_power_cut_at_any_step_of_the_install_is_finished_by_the_next_boot() {
+    for cut in 0.. {
+        let disk = Disk::blank();
+        let mut m = Machine::boot(&disk);
+        m.budget = cut;
+        let finished = install(&mut m).is_ok();
+        drop(m);
+        let mut m = Machine::boot(&disk);
+        install(&mut m)
+            .unwrap_or_else(|e| panic!("the boot after a cut behind request {cut}: {e:?}"));
+        drop(m);
+        check_installed(
+            &mut Machine::boot(&disk),
+            &format!("cut behind request {cut}"),
+        );
+        if finished {
+            assert!(cut > 20, "the install took {cut} requests");
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_while_an_interrupted_install_is_being_finished() {
+    for first in [3, 9, 15, 21, 27] {
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            m.budget = first;
+            let _ = install(&mut m);
+            drop(m);
+            let mut m = Machine::boot(&disk);
+            m.budget = cut;
+            let finished = install(&mut m).is_ok();
+            drop(m);
+            let mut m = Machine::boot(&disk);
+            let when = format!("cuts behind requests {first} and {cut}");
+            install(&mut m).unwrap_or_else(|e| panic!("{when}: {e:?}"));
+            drop(m);
+            check_installed(&mut Machine::boot(&disk), &when);
+            if finished {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn finishing_an_install_never_resets_a_password_that_is_set() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
+    let hash = PasswordHash::create(TINY, b"chosen by a person", &[9; 16], &mut mem).unwrap();
+    let chosen = format!("root:{}\nalice:!\nbob:!\nauthd:!\n", hash.encode());
+    sysfs::store_shadow(&mut m, &chosen).unwrap();
+    // whatever took the marker away
+    m.unlink(sysfs::MARKER).unwrap();
+    drop(m);
+    let mut m = Machine::boot(&disk);
+    let asked = sysfs::install(&mut m, || panic!("the accounts are not to be made again"));
+    assert_eq!(asked, Ok(true));
+    assert_eq!(m.read(sysfs::SHADOW), Some(chosen));
+    assert!(m.size(sysfs::MARKER).unwrap().is_some());
+}
+
+#[test]
+fn an_installed_system_is_left_alone() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    assert_eq!(install(&mut m), Ok(true));
+    let asked = sysfs::install(&mut m, || panic!("nothing is needed"));
+    assert_eq!(asked, Ok(false));
+}
+
+#[test]
+fn accounts_an_older_installer_left_half_made_are_completed() {
+    // it created each file empty, wrote it and set mode and owner afterwards
+    for empty_shadow in [false, true] {
+        let disk = Disk::blank();
+        let mut m = Machine::boot(&disk);
+        m.mkdir("/etc").unwrap();
+        m.write_new("/etc/passwd", files().passwd.as_bytes())
+            .unwrap();
+        m.write_new("/etc/group", b"").unwrap();
+        if empty_shadow {
+            m.write_new(sysfs::SHADOW, b"").unwrap();
+        }
+        install(&mut m).unwrap();
+        drop(m);
+        check_installed(&mut Machine::boot(&disk), "half-made accounts");
+    }
+}
