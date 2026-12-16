@@ -190,6 +190,14 @@ impl CapTable {
         self.slots.push(Some(cap));
         Ok(self.slots.len() - 1)
     }
+    /// Removes `rights` from every socket capability in the table.
+    pub fn strip_socket_rights(&mut self, rights: u8) {
+        for c in self.slots.iter_mut().flatten() {
+            if matches!(c.obj, Obj::Socket(_)) {
+                c.rights &= !rights;
+            }
+        }
+    }
     /// Free slots left.
     pub fn free_slots(&self) -> usize {
         MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()

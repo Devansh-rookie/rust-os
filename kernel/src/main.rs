@@ -502,7 +502,7 @@ fn primitives_selftest() {
         "the primitives probe leaked frames"
     );
     println!(
-        "selftest: kernel primitives OK (dead server detection, exact shared mapping, job kill, spawn with capabilities as a user, no leaks)"
+        "selftest: kernel primitives OK (dead server detection, exact shared mapping, job kill, spawn with capabilities as a user, EL0 state, no leaks)"
     );
 }
 

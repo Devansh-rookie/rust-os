@@ -52,6 +52,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("caps-user"), _) => caps_user(),
         (Some("confined"), _) => confined(),
         (Some("confined-child"), _) => confined_child(),
+        (Some("thread-pointer"), _) => thread_pointer_child(),
+        (Some("read-counter"), _) => read_counter(),
+        (Some("mask-irqs"), _) => mask_irqs(),
         _ => fail(2, "unknown mode"),
     }
 }
@@ -243,6 +246,7 @@ fn kernel() -> ! {
     map_exact();
     kill_orphaned_job();
     spawn_caps_as_user();
+    el0_state();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
 }
@@ -431,6 +435,70 @@ fn confined_child() -> ! {
         || console_cap(true) != EPERM
         || console_read(&mut b, 0) != EPERM;
     exit(u64::from(free))
+}
+
+fn thread_pointer() -> u64 {
+    let v: u64;
+    // SAFETY: TPIDR_EL0 is readable at EL0 and reading it has no side effects.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn set_thread_pointer(v: u64) {
+    // SAFETY: TPIDR_EL0 is writable at EL0 and nothing in these programs uses it.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// TPIDR_EL0 belongs to one process, and EL0 can neither read the counters nor mask interrupts.
+fn el0_state() {
+    const MINE: u64 = 0x5ec2_e75e_c2e7_0001;
+    set_thread_pointer(MINE);
+    if spawn_args("sandbox-probe", &["thread-pointer"], NO_CAP, 0) < 0 {
+        fail(190, "cannot start the thread-pointer probe");
+    }
+    if reap() != 0 {
+        fail(191, "a process saw another process's TPIDR_EL0");
+    }
+    if thread_pointer() != MINE {
+        fail(192, "TPIDR_EL0 was not preserved across a context switch");
+    }
+    set_thread_pointer(0);
+    for (mode, what) in [
+        ("read-counter", "EL0 read the virtual counter"),
+        ("mask-irqs", "EL0 masked interrupts"),
+    ] {
+        if spawn_args("sandbox-probe", &[mode], NO_CAP, 0) < 0 {
+            fail(193, "cannot start a trap probe");
+        }
+        if reap() != 139 {
+            fail(194, what);
+        }
+    }
+}
+
+fn thread_pointer_child() -> ! {
+    let seen = thread_pointer();
+    set_thread_pointer(0xbad);
+    sleep_ms(30);
+    exit(u64::from(seen != 0 || thread_pointer() != 0xbad))
+}
+
+fn read_counter() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); it only writes a register if not.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) _, options(nomem, nostack)) };
+    exit(0)
+}
+
+fn mask_irqs() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); if not, the mask is cleared again.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #2",
+            "msr daifclr, #2",
+            options(nomem, nostack)
+        )
+    };
+    exit(0)
 }
 
 /// Receives one message, stays alive for a while without receiving again, then exits.

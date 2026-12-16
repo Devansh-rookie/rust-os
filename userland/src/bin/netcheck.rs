@@ -32,6 +32,12 @@ fn pat(i: usize) -> u8 {
 }
 
 fn pair(port: u16) -> (u64, u64, u64) {
+    pair_accepting(port, u64::MAX)
+}
+
+/// Like pair, but the connection is accepted through a copy of the listener capability that has
+/// only the rights in `mask`.
+fn pair_accepting(port: u16, mask: u64) -> (u64, u64, u64) {
     let ln = net_socket();
     check(ln >= 0, "socket");
     expect("bind", sock_bind(ln as u64, [0; 4], port), 0);
@@ -39,8 +45,11 @@ fn pair(port: u16) -> (u64, u64, u64) {
     let c = net_socket();
     check(c >= 0, "socket");
     expect("connect", sock_connect(c as u64, LO, port, 5000), 0);
-    let (s, ip, _) = sock_accept(ln as u64, 2000);
+    let via = cap_derive(ln as u64, mask & 0xff);
+    check(via >= 0, "derive");
+    let (s, ip, _) = sock_accept(via as u64, 2000);
     check(s >= 0, "accept");
+    cap_close(via as u64);
     check(ip == LO, "peer address of an accepted connection");
     (ln as u64, c as u64, s as u64)
 }
@@ -122,8 +131,24 @@ fn errors() {
         ECONNREFUSED,
     );
     cap_close(x as u64);
-    let (ln, c, s) = pair(7004);
+    let (ln, c, s) = pair_accepting(7004, R_RECV);
     let mut b = [0u8; 16];
+    // an accepted socket gets no right the listener capability does not have
+    expect(
+        "send on a socket accepted through a receive-only listener",
+        sock_send(s, b"x", 10),
+        EPERM,
+    );
+    expect(
+        "connect on a socket accepted through a receive-only listener",
+        sock_connect(s, LO, 7004, 10),
+        EPERM,
+    );
+    expect(
+        "recv on a socket accepted through a receive-only listener",
+        sock_recv(s, &mut b, 10),
+        ETIMEDOUT,
+    );
     expect("recv timeout", sock_recv(c, &mut b, 30), ETIMEDOUT);
     // not a socket, not a handle
     expect("send on an unknown handle", sock_send(60, b"x", 10), EBADF);
@@ -220,8 +245,20 @@ fn ratchet() {
     check(pid == p, "wait returned another child");
     expect("child without network access", code, 0);
     let (c, s, _) = SAVED.0.get();
+    let unused = net_socket();
+    check(unused >= 0, "socket");
+    let unused = unused as u64;
     expect("drop", net_drop(), 0);
     expect("socket after drop", net_socket(), EPERM);
+    // a socket made before the drop cannot reach out after it
+    expect(
+        "connect after drop",
+        sock_connect(unused, LO, 7004, 100),
+        EPERM,
+    );
+    expect("bind after drop", sock_bind(unused, LO, 7006), EPERM);
+    expect("listen after drop", sock_listen(unused, 1), EPERM);
+    cap_close(unused);
     // sockets already held keep working: access is by capability
     expect("send after drop", sock_send(c, b"x", 1000), 1);
     let mut b = [0u8; 4];

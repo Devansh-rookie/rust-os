@@ -12,6 +12,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bitmap;
+
 /// 4 KiB translation granule.
 pub const PAGE: u64 = 4096;
 /// Bytes mapped by one level-2 entry.

@@ -92,6 +92,8 @@ pub struct Thread {
     pub space: Option<Arc<Mutex<AddrSpace>>>,
     ttbr: usize,
     sp_el0: u64,
+    /// The thread's TPIDR_EL0, which EL0 can read and write: it must not carry over to another process.
+    tpidr_el0: u64,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -135,6 +137,8 @@ pub struct Thread {
     full_slices: u32,
     /// The CPU this thread is the idle thread of (runs only there, only when nothing else is ready).
     idle_of: Option<usize>,
+    /// The thread is inside [preempt_point]: interrupts may preempt it in the kernel.
+    preemptible: bool,
     /// The job's page meter: shared by every process of an unprivileged job, one per system process.
     pub meter: Arc<Meter>,
     /// This process's image and stack, charged to the meter until the thread is reaped.
@@ -154,6 +158,7 @@ impl Thread {
             space: None,
             ttbr: mmu::empty_root(),
             sp_el0: 0,
+            tpidr_el0: 0,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -178,6 +183,7 @@ impl Thread {
             base_class: Class::of_privilege(ident.class),
             full_slices: 0,
             idle_of: None,
+            preemptible: false,
         }
     }
 
@@ -667,16 +673,26 @@ fn schedule() {
         s.threads[next].cpu = cpu;
         s.threads[next].on_cpu.store(true, Ordering::Release);
         s.cur[cpu] = next;
-        let sp_el0: u64;
-        // SAFETY: reads the EL0 stack pointer register of the thread being switched out.
-        unsafe { asm!("mrs {}, sp_el0", out(reg) sp_el0, options(nomem, nostack)) };
+        let (sp_el0, tpidr_el0): (u64, u64);
+        // SAFETY: reads the EL0 stack pointer and thread-pointer registers of the thread being
+        // switched out.
+        unsafe {
+            asm!("mrs {}, sp_el0", "mrs {}, tpidr_el0", out(reg) sp_el0, out(reg) tpidr_el0, options(nomem, nostack))
+        };
         s.threads[cur].sp_el0 = sp_el0;
-        let (nt, ns) = (s.threads[next].ttbr, s.threads[next].sp_el0);
+        s.threads[cur].tpidr_el0 = tpidr_el0;
+        let (nt, ns, ntp) = (
+            s.threads[next].ttbr,
+            s.threads[next].sp_el0,
+            s.threads[next].tpidr_el0,
+        );
         if nt != s.threads[cur].ttbr {
             mmu::switch_root(nt);
         }
-        // SAFETY: restores the incoming thread's EL0 stack pointer.
-        unsafe { asm!("msr sp_el0, {}", in(reg) ns, options(nomem, nostack)) };
+        // SAFETY: restores the incoming thread's EL0 stack pointer and thread pointer.
+        unsafe {
+            asm!("msr sp_el0, {}", "msr tpidr_el0, {}", in(reg) ns, in(reg) ntp, options(nomem, nostack))
+        };
         let slot = &mut s.threads[cur].sp as *mut usize;
         let flag = &s.threads[cur].on_cpu as *const AtomicBool;
         (slot, s.threads[next].sp, flag)
@@ -712,11 +728,30 @@ pub fn ipi() {
 
 fn reschedule() {
     schedule();
-    // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked), so this
-    // IRQ frame holds no locks or Arcs and the thread can be torn down here.
-    if killed_user() {
+    // A killed user thread is only ever preempted at EL0 (syscalls run with IRQs masked) or in a
+    // [preempt_point]. In the first case this IRQ frame holds no locks or Arcs and the thread can
+    // be torn down here; in the second the syscall below it unwinds first.
+    if killed_user() && !with_current(|t| t.preemptible) {
         exit_current(EXIT_KILLED);
     }
+}
+
+/// Lets pending interrupts in (the timer tick, and with it preemption) in the middle of a long
+/// system call. The caller must hold no locks. A kill that arrives here does not end the thread on
+/// the spot: the caller checks [killed_user] and unwinds.
+pub fn preempt_point() {
+    with_current(|t| t.preemptible = true);
+    // SAFETY: opens a window in which pending IRQs are taken and masks them again; the vector table
+    // is installed, the caller holds no locks, and the syscall's own ELR/SPSR are saved in its frame.
+    unsafe {
+        asm!(
+            "msr daifclr, #2",
+            "isb",
+            "msr daifset, #2",
+            options(nostack)
+        )
+    };
+    with_current(|t| t.preemptible = false);
 }
 
 /// True if the current thread is a user process that has been killed.

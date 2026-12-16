@@ -321,10 +321,11 @@ fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHand
     }
 }
 
-fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>) -> Cap {
+/// A capability for a new socket, with every socket right that is also in `limit`.
+fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap {
     Cap {
         obj: Obj::Socket(s),
-        rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT,
+        rights: (ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT) & limit,
         badge: 0,
     }
 }
@@ -1014,8 +1015,12 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_NET_DROP => {
             // gives up the right to create sockets, resolve names and query the interface, for this
-            // process and everything it spawns from now on; sockets it already holds keep working
-            sched::with_current(|t| t.net_ok = false);
+            // process and everything it spawns from now on; sockets it already holds keep moving
+            // data but can no longer connect, bind or listen
+            sched::with_current(|t| {
+                t.net_ok = false;
+                t.caps.strip_socket_rights(ipc::R_CONNECT);
+            });
             0
         }
         SYS_SOCKET => {
@@ -1027,7 +1032,7 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = ENOMEM;
             }
             match crate::netdev::sock_open() {
-                Ok(s) => add_cap(socket_cap(s)),
+                Ok(s) => add_cap(socket_cap(s, u8::MAX)),
                 Err(e) => e as u64,
             }
         }
@@ -1037,6 +1042,10 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            // also for a capability received or inherited: reaching out needs network access
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
             let (Ok(ip), Ok(port)) = (u32::try_from(a1), u16::try_from(a2)) else {
                 return f.x[0] = EINVAL;
             };
@@ -1060,6 +1069,9 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
             match crate::netdev::sock_listen(&s, a1 as usize) {
                 Ok(()) => 0,
                 Err(e) => e as u64,
@@ -1072,6 +1084,8 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            // the connection's socket gets no right the listener capability does not have
+            let rights = cap_of(a0).map_or(0, |c| c.rights);
             if !sched::with_current(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
@@ -1083,7 +1097,7 @@ fn dispatch(f: &mut Frame) {
                 Ok((c, (ip, port))) => {
                     f.x[1] = u64::from(u32::from_be_bytes(ip));
                     f.x[2] = u64::from(port);
-                    add_cap(socket_cap(c))
+                    add_cap(socket_cap(c, rights))
                 }
                 Err(e) => e as u64,
             }
