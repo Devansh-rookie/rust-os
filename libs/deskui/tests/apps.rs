@@ -93,6 +93,17 @@ impl Fs {
                 f.extend_from_slice(&data);
                 FsRep::Wrote(data.len() as u32)
             }
+            FsReq::Stage { path, data, .. } => match self.0.get_mut(&path) {
+                Some(f) => {
+                    f.extend_from_slice(&data);
+                    FsRep::Wrote(data.len() as u32)
+                }
+                None => FsRep::Err(-2),
+            },
+            FsReq::Abort { path } => {
+                self.0.remove(&path);
+                FsRep::Done
+            }
             FsReq::Mkdir { path } => {
                 self.0.insert(path, Vec::new());
                 FsRep::Done

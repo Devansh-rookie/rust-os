@@ -110,7 +110,7 @@ impl Loader {
     }
 }
 
-/// Writes a whole file (creating or emptying it first).
+/// Writes a whole document into the temporary file that was created as `path`.
 #[derive(Debug)]
 pub struct Saver {
     path: String,
@@ -137,10 +137,9 @@ impl Saver {
     fn next(&mut self) -> FsReq {
         let end = (self.sent + MAX_DATA).min(self.data.len());
         self.chunk = end - self.sent;
-        FsReq::Write {
+        FsReq::Stage {
             path: self.path.clone(),
             offset: self.sent as u64,
-            truncate: self.sent == 0,
             data: self.data[self.sent..end].to_vec(),
         }
     }

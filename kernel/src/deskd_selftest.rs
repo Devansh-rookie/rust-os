@@ -321,10 +321,9 @@ fn editor_saves(link: &mut deskd::Link) {
         fs(link, id, req)
     };
     let create = || FsReq::Create { path: p(temp) };
-    let write = |data: &[u8]| FsReq::Write {
+    let write = |data: &[u8]| FsReq::Stage {
         path: p(temp),
         offset: 0,
-        truncate: true,
         data: data.to_vec(),
     };
     let commit = |to: &str, over| FsReq::Commit {

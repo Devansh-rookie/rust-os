@@ -254,7 +254,7 @@ impl Editor {
             Phase::Creating { tried, data } => match rep {
                 FsRep::Done => match Saver::start(&temp, data) {
                     Ok((saver, r)) => (Phase::Writing(saver), r),
-                    Err(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+                    Err(e) => (Phase::Cleaning(e), FsReq::Abort { path: temp.clone() }),
                 },
                 FsRep::Err(EEXIST) => {
                     let Some(next) = temp_name(&path, tried + 1) else {
@@ -278,7 +278,7 @@ impl Editor {
                         over: self.file,
                     },
                 ),
-                Step::Failed(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+                Step::Failed(e) => (Phase::Cleaning(e), FsReq::Abort { path: temp.clone() }),
             },
             Phase::Committing => {
                 let why = match rep {
@@ -312,7 +312,7 @@ impl Editor {
                     };
                     (Phase::Committing, r)
                 } else {
-                    (Phase::Cleaning(why), FsReq::Remove { path: temp.clone() })
+                    (Phase::Cleaning(why), FsReq::Abort { path: temp.clone() })
                 }
             }
             // whether or not the temporary file could be removed, the first failure is the news

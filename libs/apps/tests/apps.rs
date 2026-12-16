@@ -93,12 +93,22 @@ impl Fake {
                 let file = self.ident(&path);
                 FsRep::Loaded { file, data }
             }
-            FsReq::Write {
-                path,
-                offset,
-                truncate,
-                data,
-            } => {
+            req @ (FsReq::Write { .. } | FsReq::Stage { .. }) => {
+                let (path, offset, truncate, data) = match req {
+                    FsReq::Write {
+                        path,
+                        offset,
+                        truncate,
+                        data,
+                    } => (path, offset, truncate, data),
+                    FsReq::Stage { path, offset, data } => {
+                        if !self.files.contains_key(&path) {
+                            return FsRep::Err(ENOENT);
+                        }
+                        (path, offset, false, data)
+                    }
+                    _ => unreachable!(),
+                };
                 if path.ends_with("/secret") {
                     return FsRep::Err(EACCES);
                 }
@@ -132,6 +142,10 @@ impl Fake {
                 } else {
                     FsRep::Err(ENOENT)
                 }
+            }
+            FsReq::Abort { path } => {
+                self.files.remove(&path);
+                FsRep::Done
             }
             FsReq::Create { path } => {
                 if self.files.contains_key(&path) || self.dirs.contains(&path) {
@@ -472,7 +486,7 @@ fn a_save_of_several_chunks_writes_one_snapshot() {
     let text: String = (0..30).map(|_| format!("{}\n", "y".repeat(100))).collect();
     e.set_text(text.as_bytes()).unwrap();
     let mut second = e.save().unwrap();
-    while !matches!(second, FsReq::Write { offset: 1.., .. }) {
+    while !matches!(second, FsReq::Stage { offset: 1.., .. }) {
         let rep = fs.serve(second);
         second = e.reply(rep).expect("a second chunk");
     }
