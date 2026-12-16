@@ -8,5 +8,8 @@ license.workspace = true
 ffs = { path = "../ffs", version = "0.1.0" }
 vfs = { path = "../vfs", version = "0.1.0" }
 
+[dev-dependencies]
+perm = { path = "../perm" }
+
 [lints]
 workspace = true
