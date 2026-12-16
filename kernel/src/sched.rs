@@ -481,6 +481,33 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
     without_irq(|| admit(&SCHED.lock(), name, origin).map(|_| ()))
 }
 
+/// Creates the thread record, and so is where everything a child gets from its parent is decided or
+/// applied. The inheritance rules, all of them (kernel-started processes and threads have no parent:
+/// they are system processes, in a job of their own and unfiltered):
+///
+/// - **uid**: the parent's. Only a system process can give a child another one
+///   ([Origin::ProcessAs]), and never to a system program ([sandbox::spawn_check_as]).
+/// - **class**: a system program started by a system process is `System`; nothing else starts one.
+///   Any other child has the parent's class, capped at `Session` ([sandbox::spawn_check]).
+/// - **confinement**: a child is confined if it is a utility ([UserInit::confined]) or its parent is
+///   confined. Acting for the parent (`acts_for_parent`, see [kill_child]) is not inherited: only a
+///   utility whose parent is unconfined does.
+/// - **network access**: what the spawn site passes as [UserInit::net_ok]. For a process's child
+///   that is decided by `syscall::child_net_ok`: only if the parent has it, is not confined, did not
+///   withhold it, and the program is not a utility.
+/// - **syscall filter**: the parent's `child_filter` (never more than the parent's own filter),
+///   intersected with [sandbox::filter::for_utility] for a utility. It is both the child's filter and
+///   what the child leaves to its own children.
+/// - **job**: a system process's child heads a new job, which that system process owns and may end
+///   ([kill_job]). Any other child is in its parent's job, with the same owner. The job's page meter
+///   goes with it, except that a system program always gets a meter of its own.
+/// - **capabilities**: none implicitly. The child's table holds exactly `caps`, in order: for a
+///   process's child, the ones the parent named in the call, each of which needed the grant right
+///   and was narrowed to the mask given.
+/// - **console input**: not a property of a process but a capability, so the previous rule covers
+///   it. The kernel creates it only for a few programs it starts itself (`proc::kernel_caps`).
+///
+/// What a process may do with what it got is checked per system call: [sandbox::authority].
 fn spawn_inner(
     name: &str,
     entry: extern "C" fn(usize),
@@ -1084,19 +1111,24 @@ pub fn exit_current(code: u64) -> ! {
 
 /// Kills a process on behalf of `caller`: a process may kill the processes it spawned, except a
 /// utility, which acts for the shell that started it: it may kill that shell's other children, but
-/// never the shell and never itself. A program that is confined only because what started it is
-/// confined acts for nobody but itself.
+/// never the shell and never itself, and only processes of its own user
+/// ([sandbox::may_end_sibling]). A program that is confined only because what started it is confined
+/// acts for nobody but itself.
 pub fn kill_child(caller: u32, child: u32) -> bool {
     let allowed = without_irq(|| {
         let s = SCHED.lock();
-        let scope = match s.threads.iter().find(|t| t.id == caller) {
-            Some(t) if t.acts_for_parent => t.parent,
-            Some(_) => Some(caller),
-            None => None,
+        let find = |id: u32| s.threads.iter().find(|t| t.id == id);
+        let (Some(c), Some(t)) = (find(caller), find(child)) else {
+            return false;
         };
         child != caller
-            && scope.is_some()
-            && s.threads.iter().any(|t| t.id == child && t.parent == scope)
+            && if c.acts_for_parent {
+                c.parent.is_some()
+                    && t.parent == c.parent
+                    && sandbox::may_end_sibling(&c.ident, &t.ident)
+            } else {
+                t.parent == Some(caller)
+            }
     });
     allowed && kill(child)
 }

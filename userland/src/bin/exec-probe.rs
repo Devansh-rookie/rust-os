@@ -219,6 +219,19 @@ fn as_user() {
         EAGAIN,
         "a program in a full job",
     );
+    // that is said before the image is copied, so what is in it does not matter
+    refused(
+        b"#!/bin/sh\n",
+        &["/t/prog"],
+        NO_CAP,
+        0,
+        EAGAIN,
+        "a script in a full job",
+    );
+    check(
+        spawn_image_raw(0, 4096, b"/t/prog\0", NO_CAP, 0) == EFAULT,
+        "an unmapped image in a full job",
+    );
     for &pid in &children[..n] {
         check(kill(pid) == 0, "cannot kill a child");
     }

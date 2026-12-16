@@ -187,6 +187,15 @@ pub fn may_see(viewer: &Identity, target: &Identity) -> bool {
     viewer.class == Class::System || viewer.uid == target.uid
 }
 
+/// May a process running as `utility` end `target`, another child of the process that started it?
+/// A utility acts for that process (the shell) only among its own user's processes. A system
+/// process has children of other users and system services, and a utility it starts must not get
+/// those into its reach.
+pub fn may_end_sibling(utility: &Identity, target: &Identity) -> bool {
+    target.class != Class::System && target.uid == utility.uid
+}
+
+pub mod authority;
 pub mod exits;
 pub mod filter;
 pub mod quota;

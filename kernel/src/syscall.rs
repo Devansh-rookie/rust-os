@@ -4,6 +4,7 @@ use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use sandbox::authority;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -108,6 +109,67 @@ const _: () = {
     assert!(SYS_BLK_FLUSH < f::LIMIT);
 };
 
+// every call is declared in the authority table, under its name: an undeclared number is never
+// dispatched
+const _: () = {
+    macro_rules! declared {
+        ($($call:ident),* $(,)?) => {
+            $(assert!(sandbox::authority::declares($call, stringify!($call)));)*
+        };
+    }
+    declared!(
+        SYS_WRITE,
+        SYS_EXIT,
+        SYS_YIELD,
+        SYS_GETPID,
+        SYS_UPTIME,
+        SYS_EP_CREATE,
+        SYS_SEND,
+        SYS_RECV,
+        SYS_SHM_CREATE,
+        SYS_SHM_MAP,
+        SYS_CAP_CLOSE,
+        SYS_CAP_DERIVE,
+        SYS_SPAWN,
+        SYS_WAIT,
+        SYS_SLEEP,
+        SYS_KILL,
+        SYS_PS,
+        SYS_CONSOLE_READ,
+        SYS_NET_INFO,
+        SYS_NET_PING,
+        SYS_SANDBOX_INFO,
+        SYS_PIPE,
+        SYS_STREAM_READ,
+        SYS_STREAM_WRITE,
+        SYS_CONSOLE_CAP,
+        SYS_SPAWN_CAPS,
+        SYS_SHM_UNMAP,
+        SYS_SPAWN_USER,
+        SYS_SHM_MAP_EXACT,
+        SYS_KILL_JOB,
+        SYS_SPAWN_CAPS_USER,
+        SYS_RECV_REPLY,
+        SYS_FILTER,
+        SYS_SPAWN_IMAGE,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_BIND,
+        SYS_LISTEN,
+        SYS_ACCEPT,
+        SYS_SOCK_SEND,
+        SYS_SOCK_RECV,
+        SYS_SHUTDOWN,
+        SYS_RESOLVE,
+        SYS_NET_DROP,
+        SYS_GETRANDOM,
+        SYS_BLK_OPEN,
+        SYS_BLK_READ,
+        SYS_BLK_WRITE,
+        SYS_BLK_FLUSH,
+    );
+};
+
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Most bytes one socket send or receive call moves.
@@ -203,7 +265,15 @@ fn start_program(
             }
             500 + id as u64
         }
-        Err(crate::proc::SpawnError::Denied(d)) => {
+        Err(e) => spawn_error(name, e),
+    }
+}
+
+/// The error number for a program that was not started. A refusal by the policy or the quota is
+/// also counted and reported on the console.
+fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
+    match e {
+        crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
             crate::println!(
@@ -219,20 +289,21 @@ fn start_program(
                 _ => EAGAIN,
             }
         }
-        Err(crate::proc::SpawnError::Quota(r)) => {
+        crate::proc::SpawnError::Quota(r) => {
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
             crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
             ENOMEM
         }
-        Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
-        Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
-        Err(crate::proc::SpawnError::Killed) => EINTR,
-        Err(_) => EINVAL,
+        crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
+        crate::proc::SpawnError::TooManyProcesses => EAGAIN,
+        crate::proc::SpawnError::Killed => EINTR,
+        _ => EINVAL,
     }
 }
 
-/// SYS_SPAWN_IMAGE (see the constant). The image is copied before anything looks at it: the caller's
+/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
+/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
 /// memory can be shared with a process that changes it on another CPU.
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
@@ -264,6 +335,23 @@ fn spawn_image(f: &Frame) -> u64 {
             None => return EBADF,
         }
     };
+    // the image is up to a megabyte: do not copy it for a spawn that would be refused anyway (an
+    // image that cannot be read is still EFAULT). The scheduler decides again when it creates the child.
+    if let Err(why) = sched::spawn_precheck(name, sched::Origin::Process) {
+        if !user_readable(ptr, len) {
+            return EFAULT;
+        }
+        return spawn_error(
+            name,
+            match why {
+                sched::SpawnFail::Full => crate::proc::SpawnError::TooManyProcesses,
+                sched::SpawnFail::NoMemory => crate::proc::SpawnError::NoMemory,
+                sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
+                sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
+                sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+            },
+        );
+    }
     let Some(image) = user_read(ptr, len) else {
         return EFAULT;
     };
@@ -335,6 +423,19 @@ fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
 
 fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
     current_space()?.lock().read(ptr as usize, len as usize)
+}
+
+/// Whether every page of the range is mapped for the process, which is what [user_read] needs.
+fn user_readable(ptr: u64, len: u64) -> bool {
+    let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
+        return false;
+    };
+    let space = space.lock();
+    let first = ptr & !0xfff;
+    len == 0
+        || (first..end)
+            .step_by(4096)
+            .all(|page| space.translate(page as usize).is_some())
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
@@ -449,14 +550,36 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 const STREAM_MAX: u64 = 64 * 1024;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
+///
+/// What a call requires of its caller is declared in [sandbox::authority::TABLE]. The part that
+/// depends on the caller alone is enforced here; the arms check the rest (and keep their own checks
+/// of the first part).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    let call = f.x[8];
+    let (unfiltered, admitted) = sched::with_current(|t| {
+        let caller = authority::Caller {
+            confined: t.confined,
+            network: t.net_ok,
+            program: &t.name,
+        };
+        (
+            sandbox::filter::allows(t.filter, call),
+            authority::admit(call, &caller),
+        )
+    });
     // the one place the caller's syscall filter is enforced, before any call looks at anything
-    if !sandbox::filter::allows(sched::with_current(|t| t.filter), f.x[8]) {
+    if !unfiltered {
         return f.x[0] = EPERM;
     }
-    if crate::mm::heap::refuses(f.x[8]) {
+    if crate::mm::heap::refuses(call) {
         return f.x[0] = ENOMEM;
+    }
+    // after the two above, whose errors come first also for a number that is no call
+    match admitted {
+        Ok(()) => {}
+        Err(authority::Refusal::Undeclared) => return f.x[0] = ENOSYS,
+        Err(authority::Refusal::NotPermitted) => return f.x[0] = EPERM,
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {
