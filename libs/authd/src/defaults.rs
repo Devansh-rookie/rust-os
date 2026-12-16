@@ -71,7 +71,7 @@ mod accounts {
         pub shell: &'static str,
         /// None: no password login.
         pub password: Option<&'static str>,
-        /// Fixed development salt (no entropy source yet).
+        /// Fixed development salt, so that the development images are the same on every build.
         pub salt: [u8; NEW_SALT_LEN],
     }
 

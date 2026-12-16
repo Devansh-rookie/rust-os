@@ -4,7 +4,7 @@
 # Add "--features fault-test" style checks separately. Exit status is the kernel's semihosting status.
 set -eu
 cd "$(dirname "$0")/.."
-# KTEST_PROFILE=release boots the release image (overflow checks on, optimised); the default is debug.
+# KTEST_PROFILE=release boots the selftest kernel built in the release profile (overflow checks on, optimised); the default is debug.
 profile=${KTEST_PROFILE:-debug}
 case "$profile" in
   debug) cargo kbuild-selftest ;;

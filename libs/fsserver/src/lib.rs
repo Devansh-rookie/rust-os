@@ -206,7 +206,7 @@ impl Server {
     }
 
     /// Makes a free slot unusable for new sessions. The server program calls this for a slot whose
-    /// shared-memory window cannot be mapped again (there is no unmap yet), so the next client is
+    /// shared-memory window cannot be mapped again, so the next client is
     /// never given a slot it cannot attach to. A slot with a live session cannot be retired.
     pub fn retire_slot(&mut self, slot: usize) -> Result<(), i32> {
         match self.sessions.get(slot) {

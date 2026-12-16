@@ -3,8 +3,8 @@
 
 use userland::*;
 
-/// ping: sends ICMP echo requests to the default gateway (the shell's `run` passes no arguments, so
-/// the target comes from the interface configuration) and reports each round trip. Exits 0 only if
+/// ping: sends ICMP echo requests to the default gateway (taken from the interface configuration)
+/// and reports each round trip. Exits 0 only if
 /// every request was answered.
 const COUNT: u32 = 3;
 const TIMEOUT_MS: u64 = 2000;
