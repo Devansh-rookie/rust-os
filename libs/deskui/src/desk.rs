@@ -4,6 +4,7 @@ use crate::clock::Wall;
 use crate::gx::Gx;
 use crate::layout::{R, UserItem, contains, grow, union};
 use crate::login::{Field, Login, Notice, Pending};
+use crate::paint::{monitor_bars, monitor_rows, monitor_strips};
 use crate::term::TermBuf;
 use crate::theme::*;
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
@@ -219,6 +220,18 @@ fn inflate(r: (i32, i32, i32, i32), m: i32) -> Rect {
 }
 
 type WSnap = (Kind, (i32, i32, i32, i32), bool);
+
+/// What the login or lock screen's form shows; compared before and after an event to damage only
+/// the parts that changed.
+#[derive(PartialEq)]
+struct FormLook {
+    mode: Mode,
+    name: String,
+    dots: usize,
+    focus: Field,
+    notice: Option<Notice>,
+    busy: bool,
+}
 
 #[derive(PartialEq)]
 struct Snap {
@@ -1040,6 +1053,45 @@ impl Desk {
         }
     }
 
+    fn form_look(&self) -> FormLook {
+        FormLook {
+            mode: self.mode,
+            name: self.login.name.clone(),
+            dots: self.login.dots(),
+            focus: self.login.focus,
+            notice: self.login.notice,
+            busy: self.login.pending.is_some(),
+        }
+    }
+
+    /// Damages what the form shows differently now than it did at `before`.
+    fn damage_form(&mut self, before: &FormLook) {
+        let after = self.form_look();
+        if after == *before {
+            return;
+        }
+        if after.mode != before.mode {
+            self.damage_all();
+            return;
+        }
+        let l = self.login_layout();
+        // the name picks the highlighted account and the avatar's initial, a running attempt
+        // changes the button and the focus rings: both are the whole card
+        if after.name != before.name || after.busy != before.busy {
+            self.damage.add(rr(l.card));
+        }
+        if after.focus != before.focus {
+            self.damage.add(rr(l.name));
+            self.damage.add(rr(l.pass));
+        }
+        if after.dots != before.dots {
+            self.damage.add(rr(l.pass));
+        }
+        if after.notice != before.notice {
+            self.damage.add(rr(grow(l.notice, 4)));
+        }
+    }
+
     fn click_login(&mut self) {
         if let Popup::Confirm(item) = self.popup {
             self.click_confirm(item);
@@ -1050,6 +1102,7 @@ impl Desk {
         if self.login.pending.is_some() {
             return; // an attempt is being checked
         }
+        let before = self.form_look();
         let locked = self.mode == Mode::Locked;
         if locked {
             if contains(l.pass, mx, my) {
@@ -1079,7 +1132,7 @@ impl Desk {
         } else if contains(l.restart, mx, my) {
             self.leave(UserItem::Restart);
         }
-        self.damage_all();
+        self.damage_form(&before);
     }
 
     fn toggle_max(&mut self, i: usize) {
@@ -1262,6 +1315,7 @@ impl Desk {
             self.key_confirm(key);
             return;
         }
+        let before = self.form_look();
         let locked = self.mode == Mode::Locked;
         match key {
             Key::Char(c) if !m.ctrl && !m.alt => self.login.type_char(c),
@@ -1286,7 +1340,7 @@ impl Desk {
                 }
             }
         }
-        self.damage_all();
+        self.damage_form(&before);
     }
 
     /// Starts an attempt with the name and password typed so far. The hash is computed on a later
@@ -1311,7 +1365,6 @@ impl Desk {
             password,
             painted: false,
         });
-        self.damage_all();
     }
 
     /// Runs the pending attempt once its busy state is on screen.
@@ -1320,6 +1373,7 @@ impl Desk {
         if !ready {
             return;
         }
+        let before = self.form_look();
         let Some(mut p) = self.login.pending.take() else {
             return;
         };
@@ -1362,7 +1416,7 @@ impl Desk {
                 self.events.push(Event::LoggedIn { name: p.name, cred });
             }
         }
-        self.damage_all();
+        self.damage_form(&before);
     }
 
     /// Re-flows the desktop after the screen size changed.
@@ -1419,39 +1473,63 @@ impl Desk {
         if s != self.clock_s || self.frames == 0 {
             self.clock_s = s;
             let mut st = gather();
-            st.redraws = self.frames;
             st.scale = self.scale as u32;
             st.screen_w = (self.w * self.scale) as u32;
             st.screen_h = (self.h * self.scale) as u32;
-            let monitor_changed = Stats {
-                net: self.stats.net,
-                unix_time: self.stats.unix_time,
-                ..st.clone()
-            } != self.stats;
+            // "Frames drawn" is refreshed only together with another number: repainting it is
+            // itself a frame, so on its own it would keep the Monitor repainting forever
+            let shown = |s: &Stats| (monitor_rows(s), monitor_bars(s));
+            let old = shown(&self.stats);
+            st.redraws = self.stats.redraws;
+            if shown(&st) != old {
+                st.redraws = self.frames;
+            }
+            let new = shown(&st);
+            let net_changed = st.net != self.stats.net;
             self.stats = st;
             let wall = Wall::pick(self.stats.unix_time, self.stats.uptime_s);
             let power = self.supply.status();
+            let power_changed = power != self.power;
+            let bar_changed =
+                net_changed || power_changed || wall.bar_text() != self.wall.bar_text();
+            let big_clock_changed = wall.big_text() != self.wall.big_text();
+            let source_changed = wall.source_label() != self.wall.source_label();
             // the bar's right side (clock, tray) is laid out from the wall clock and the power
             // state: damage both the old and the new layout, then update
             let old_bar = self.bar_layout().right;
             self.wall = wall;
             self.power = power;
-            let new_bar = self.bar_layout().right;
-            self.damage.add(rr(union(old_bar, new_bar)));
-            if self.mode != Mode::Desktop {
+            if self.mode == Mode::Desktop {
+                if bar_changed {
+                    let new_bar = self.bar_layout().right;
+                    self.damage.add(rr(union(old_bar, new_bar)));
+                }
+                if self.popup == Popup::Quick && (net_changed || power_changed || source_changed) {
+                    self.damage_popup_area();
+                }
+                let monitor = self
+                    .wins
+                    .iter()
+                    .find(|w| w.kind == Kind::Monitor && !w.minimized);
+                if let Some(strips) = monitor.map(monitor_strips) {
+                    let rows = old.0.iter().zip(&new.0).map(|(a, b)| a != b);
+                    let bars = old.1.iter().zip(&new.1).map(|(a, b)| a != b);
+                    for (strip, changed) in strips.into_iter().zip(rows.chain(bars)) {
+                        if changed {
+                            self.damage.add(rr(strip));
+                        }
+                    }
+                }
+            } else {
                 let l = self.login_layout();
-                if let Some((cx, ty, dy)) = l.clock {
+                if let Some((cx, ty, dy)) = l.clock
+                    && big_clock_changed
+                {
                     self.damage.add(rc(cx - 160, ty - 4, 320, dy - ty + 40));
                 }
                 if self.login.notice.is_some_and(|n| n.is_lock()) {
                     self.damage.add(rr(l.notice));
                 }
-            }
-            if self.popup != Popup::None {
-                self.damage_popup_area();
-            }
-            if monitor_changed {
-                self.damage_kind(Kind::Monitor);
             }
         }
     }

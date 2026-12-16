@@ -721,7 +721,11 @@ impl Desk {
         } else if text.is_empty() {
             c.draw_text(f, r.0 + 14, ty, hint, TEXT_FAINT, 255);
         } else {
+            // a long name stays inside its field, which is all a keystroke repaints
+            let old = c.push_clip(r.0 + 2, r.1, r.2 - 4, r.3);
             end = c.draw_text(f, r.0 + 14, ty, text, TEXT, 255);
+            c.restore_clip(old);
+            end = end.min(r.0 + r.2 - 14);
         }
         if focused && self.caret_on {
             c.rect_a(end + 1, r.1 + 8, 1, r.3 - 16, TEXT, 200);

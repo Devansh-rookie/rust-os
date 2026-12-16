@@ -951,3 +951,191 @@ fn logging_out_from_the_lock_screen_with_unsaved_text_asks_first_and_stays_locke
     assert_eq!(d.mode(), Mode::Login);
     assert_eq!(d.take_events(), vec![Event::LoggedOut]);
 }
+
+// ---------------------------------------------------------------- how much is repainted
+
+fn repainted(d: &mut Desk, c: &mut Canvas<Vec<u32>>) -> u64 {
+    let rects = d.render(c);
+    rects.iter().map(|r| r.w as u64 * r.h as u64).sum()
+}
+
+#[test]
+fn typing_a_password_repaints_only_the_password_field() {
+    let (mut d, mut c) = login_desk();
+    let pass = d.login_layout().pass;
+    let field = (pass.2 * pass.3) as u64;
+    for ch in "secret".chars() {
+        d.key(Key::Char(ch), NOMODS);
+        let area = repainted(&mut d, &mut c);
+        assert!(area > 0 && area <= field, "{ch:?} repainted {area} px");
+    }
+    d.key(Key::Backspace, NOMODS);
+    let area = repainted(&mut d, &mut c);
+    assert!(area > 0 && area <= field, "backspace repainted {area} px");
+    // a key that changes nothing repaints nothing
+    d.key(Key::Left, NOMODS);
+    assert!(!d.has_damage());
+}
+
+#[test]
+fn every_change_of_the_login_form_leaves_no_stale_pixels() {
+    for (w, h, scale) in [(1152, 720, 1), (640, 400, 1), (640, 400, 2)] {
+        let mut d = Desk::new(w, h, scale, "test");
+        d.set_authenticator(tiny_auth());
+        d.begin_login().unwrap();
+        d.tick(T0, stats);
+        let mut c = canvas(&d);
+        d.render(&mut c);
+        let mut now = T0;
+        let card = d.login_layout().card;
+        let press = |d: &mut Desk, c: &mut Canvas<Vec<u32>>, k: Key| {
+            d.key(k, NOMODS);
+            check(d, c, &format!("{w}x{h}@{scale} {k:?}"));
+        };
+        press(&mut d, &mut c, Key::Char('x'));
+        press(&mut d, &mut c, Key::Escape);
+        press(&mut d, &mut c, Key::Down);
+        press(&mut d, &mut c, Key::Up);
+        press(&mut d, &mut c, Key::Tab);
+        for _ in 0..8 {
+            press(&mut d, &mut c, Key::Backspace);
+        }
+        press(&mut d, &mut c, Key::Enter); // empty name: a message
+        // the longest name there is, in the widest letters
+        for _ in 0..32 {
+            press(&mut d, &mut c, Key::Char('W'));
+        }
+        press(&mut d, &mut c, Key::Backspace);
+        press(&mut d, &mut c, Key::Enter); // on to the password
+        for _ in 0..40 {
+            press(&mut d, &mut c, Key::Char('p'));
+        }
+        press(&mut d, &mut c, Key::Enter); // busy
+        now += 100;
+        d.tick(now, stats);
+        check(&mut d, &mut c, "denied");
+        assert_eq!(d.login_notice(), Some(Notice::Denied));
+        press(&mut d, &mut c, Key::Char('q'));
+        click(&mut d, card.0 + 4, card.1 + 4);
+        check(&mut d, &mut c, "click on nothing");
+        let l = d.login_layout();
+        let (x, y) = centre(l.name);
+        click(&mut d, x, y);
+        check(&mut d, &mut c, "click on the name field");
+        let (x, y) = centre(l.chips[0].1);
+        click(&mut d, x, y);
+        check(&mut d, &mut c, "click on an account");
+        // the lock screen
+        d.adopt_session_unchecked("alice", perm::Cred::new(1000, 100, &[10]).unwrap());
+        d.lock();
+        check(&mut d, &mut c, "locked");
+        let l = d.login_layout();
+        let (x, y) = centre(l.logout);
+        click(&mut d, x, y);
+        check(&mut d, &mut c, "log out without a password");
+        press(&mut d, &mut c, Key::Char('n'));
+        let (x, y) = centre(l.button);
+        click(&mut d, x, y);
+        check(&mut d, &mut c, "unlock pressed");
+        now += 100;
+        d.tick(now, stats);
+        check(&mut d, &mut c, "unlock denied");
+    }
+}
+
+#[test]
+fn a_second_in_which_nothing_shown_changed_repaints_nothing() {
+    let (mut d, mut c) = desktop("alice");
+    for i in 1..=5 {
+        d.tick(T0 + 1_000 * i, stats);
+        assert_eq!(repainted(&mut d, &mut c), 0, "second {i}");
+    }
+    d.toggle_quick();
+    d.render(&mut c);
+    d.tick(T0 + 6_000, stats);
+    assert_eq!(repainted(&mut d, &mut c), 0, "with quick settings open");
+    let (mut d, mut c) = login_desk();
+    d.tick(T0 + 1_000, stats);
+    assert_eq!(repainted(&mut d, &mut c), 0, "login screen");
+}
+
+#[test]
+fn a_new_uptime_repaints_the_monitors_changed_rows_only() {
+    let (mut d, mut c) = desktop("alice");
+    d.open(Kind::Monitor);
+    d.render(&mut c);
+    let m = win(&d, Kind::Monitor);
+    for i in 1..=5u64 {
+        d.tick(T0 + 1_000 * i, || Stats {
+            uptime_s: 10 + i,
+            unix_time: 1_796_565_789 + i,
+            ..stats()
+        });
+        let rects = d.render(&mut c);
+        assert!(!rects.is_empty());
+        for r in &rects {
+            assert!(
+                r.x >= m.x && r.x + r.w as i32 <= m.x + m.w && r.y > m.y,
+                "second {i}: {r:?} is outside the monitor"
+            );
+        }
+        let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+        assert!(area < (m.w * m.h) as u64 / 3, "second {i}: {area} px");
+        let mut full = canvas(&d);
+        let frames = d.frames;
+        d.render_full(&mut full);
+        d.frames = frames;
+        assert_eq!(c.px, full.px, "second {i}");
+    }
+}
+
+#[test]
+fn every_kind_of_timer_change_leaves_no_stale_pixels() {
+    let (mut d, mut c) = desktop("alice");
+    d.open(Kind::Monitor);
+    let base = stats();
+    let steps = [
+        Stats {
+            heap_used_kib: 60,
+            ..base.clone()
+        },
+        Stats {
+            frames_used: 70,
+            ..base.clone()
+        },
+        Stats {
+            tasks: 9,
+            ..base.clone()
+        },
+        Stats {
+            unix_time: base.unix_time + 120,
+            ..base.clone()
+        },
+        Stats {
+            net: Net::NoLease,
+            ..base.clone()
+        },
+        Stats {
+            unix_time: 0,
+            uptime_s: 99,
+            ..base.clone()
+        },
+    ];
+    for (i, s) in steps.into_iter().enumerate() {
+        d.tick(T0 + 1_000 * (i as u64 + 1), || s);
+        check(&mut d, &mut c, &format!("desktop, change {i}"));
+    }
+    d.toggle_quick();
+    d.tick(T0 + 20_000, || Stats {
+        net: Net::Up { ip: [10, 9, 8, 7] },
+        ..base.clone()
+    });
+    check(&mut d, &mut c, "quick settings");
+    let (mut d, mut c) = login_desk();
+    d.tick(T0 + 1_000, || Stats {
+        unix_time: base.unix_time + 180,
+        ..base.clone()
+    });
+    assert!(d.has_damage(), "a new minute repaints the big clock");
+    check(&mut d, &mut c, "login clock");
+}
