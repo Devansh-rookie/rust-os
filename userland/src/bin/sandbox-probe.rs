@@ -893,6 +893,7 @@ fn unpriv() -> ! {
     if n != MAX_JOB_PROCS - 1 {
         fail(22, "the bomb stopped at the wrong count");
     }
+    refused_before_it_is_built();
     for &pid in &kids[..n] {
         if kill(pid) != 0 {
             fail(23, "cannot kill a bomb child");
@@ -919,6 +920,50 @@ fn unpriv() -> ! {
     }
     uprintln!("sandbox-probe: unprivileged process confined");
     exit(0)
+}
+
+/// In a full job, a program from memory that asks for more pages than the job has left is refused
+/// for the job being full: the policy answers first, before anything is allocated for the image.
+fn refused_before_it_is_built() {
+    const PAGES: u64 = 2000;
+    let mut image = [0u8; 120];
+    let mut put = |at: usize, v: &[u8]| image[at..at + v.len()].copy_from_slice(v);
+    let base = 0x1_0000_0000u64;
+    put(0, &[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    put(16, &2u16.to_le_bytes()); // ET_EXEC
+    put(18, &183u16.to_le_bytes()); // EM_AARCH64
+    put(24, &base.to_le_bytes()); // entry
+    put(32, &64u64.to_le_bytes()); // program headers at 64
+    put(54, &56u16.to_le_bytes());
+    put(56, &1u16.to_le_bytes());
+    put(64, &1u32.to_le_bytes()); // PT_LOAD
+    put(68, &5u32.to_le_bytes()); // read and execute
+    put(80, &base.to_le_bytes());
+    put(96, &120u64.to_le_bytes()); // file size
+    put(104, &(PAGES * 4096).to_le_bytes()); // memory size
+    // mapped, with the handles closed again: the capability table is far too small for them
+    let mut n = 0u64;
+    loop {
+        let (used, limit) = job_pages();
+        if limit - used < PAGES {
+            break;
+        }
+        let h = shm_create(16);
+        if h < 0 || shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 || cap_close(h as u64) != 0 {
+            fail(26, "cannot fill the job's memory quota");
+        }
+        n += 1;
+    }
+    let pid = spawn_image(&image, &["/t/big"], NO_CAP, 0);
+    if pid != EAGAIN {
+        uprintln!("sandbox-probe: the spawn returned {pid}");
+        fail(27, "an image was charged for before the policy refused it");
+    }
+    for i in 0..n {
+        if shm_unmap(SHM_BASE + i * 0x1_0000) != 0 {
+            fail(28, "cannot unmap");
+        }
+    }
 }
 
 /// Starts the next link of the chain until the kernel refuses; the last link exits with 100 + its depth.

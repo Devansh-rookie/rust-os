@@ -445,6 +445,42 @@ pub struct UserInit {
     pub image_pages: usize,
 }
 
+/// Whether the calling process may have a child `name` as things are: the thread table has room,
+/// the process has not been killed and the sandbox policy agrees. Returns the child's identity.
+fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, SpawnFail> {
+    if s.threads.len() >= MAX_THREADS {
+        return Err(SpawnFail::Full);
+    }
+    let p = &s.threads[s.current()];
+    if p.killed {
+        return Err(SpawnFail::Killed);
+    }
+    let load = sandbox::Load {
+        total: s.threads.len(),
+        max_total: MAX_THREADS,
+        job_live: s
+            .threads
+            .iter()
+            .filter(|t| t.job == p.job && t.state != State::Dead)
+            .count(),
+    };
+    match origin {
+        Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
+        _ => sandbox::spawn_check(&p.ident, name, &load),
+    }
+    .map_err(SpawnFail::Denied)
+}
+
+/// Refuses a spawn that the policy would refuse as things are now, for callers that have expensive
+/// work to do before they can create the child. Nothing is reserved: [spawn_user] decides again,
+/// under the lock the child is created under.
+pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
+    if origin == Origin::Kernel {
+        return Ok(());
+    }
+    without_irq(|| admit(&SCHED.lock(), name, origin).map(|_| ()))
+}
+
 fn spawn_inner(
     name: &str,
     entry: extern "C" fn(usize),
@@ -502,28 +538,12 @@ fn spawn_inner(
                 sandbox::filter::ALL,
             ),
             Origin::Process | Origin::ProcessAs(_) => {
-                let p = &s.threads[s.current()];
                 // checked under the lock kill() and kill_job() take: nothing is started behind them
-                if p.killed {
-                    return Err((SpawnFail::Killed, caps));
-                }
-                let load = sandbox::Load {
-                    total: s.threads.len(),
-                    max_total: MAX_THREADS,
-                    job_live: s
-                        .threads
-                        .iter()
-                        .filter(|t| t.job == p.job && t.state != State::Dead)
-                        .count(),
-                };
-                let checked = match origin {
-                    Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
-                    _ => sandbox::spawn_check(&p.ident, name, &load),
-                };
-                let ident = match checked {
+                let ident = match admit(&s, name, origin) {
                     Ok(i) => i,
-                    Err(d) => return Err((SpawnFail::Denied(d), caps)),
+                    Err(why) => return Err((why, caps)),
                 };
+                let p = &s.threads[s.current()];
                 // a system program has a meter of its own; a system process starts a fresh unprivileged
                 // job (a new meter) for each unprivileged child; the rest of the job shares one meter
                 let meter = if ident.class == sandbox::Class::System
