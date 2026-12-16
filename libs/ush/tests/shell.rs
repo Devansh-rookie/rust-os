@@ -1358,3 +1358,23 @@ fn cp_over_a_file_whose_path_is_as_long_as_a_path_can_be() {
         assert_eq!(t.out(&format!("ls {dir}")), format!("{name}\n"));
     }
 }
+
+#[test]
+fn cp_over_ones_own_file_keeps_mode_owner_and_group() {
+    for (mode, gid) in [(0o600, 100), (0o640, 10)] {
+        let mut t = T::new();
+        t.out("mkdir /d");
+        t.chown("/d", 1000, 100);
+        t.put("/d/dst", b"old");
+        t.chown("/d/dst", 1000, gid);
+        t.chmod("/d/dst", mode);
+        let cred = perm::Cred::new(1000, 100, &[10]).unwrap();
+        t.sys.slot = t.sys.server.open_session(2, cred).unwrap();
+        t.put("/d/src", b"new");
+        t.out("cp /d/src /d/dst");
+        assert_eq!(t.file("/d/dst"), b"new");
+        assert_eq!(t.sys.stat("/d/dst").unwrap().mode, mode);
+        assert_eq!(t.owner("/d/dst"), (1000, u64::from(gid)));
+        assert_eq!(t.out("ls /d"), "dst\nsrc\n");
+    }
+}

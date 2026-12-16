@@ -15,7 +15,10 @@
 //! - while every slot is locked, failures of names without a slot are counted together in one
 //!   backoff that all such names share.
 //!
-//! Both of those wear off by one failure for every `max_delay_ms` that passes.
+//! Both of those wear off by one failure for every `max_delay_ms` that passes without the table
+//! having to forget a name or turn one away. A success drops the name's own count but not the
+//! shared counter (other names may depend on it), so a name that was once forgotten starts from
+//! that counter again after a success.
 
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
@@ -352,6 +355,22 @@ mod tests {
         fill(&mut t);
         t.record_failure("a", 100 * P.max_delay_ms, &P).unwrap();
         assert_eq!(t.state("a").failures(), 1);
+    }
+
+    #[test]
+    fn a_success_does_not_clear_what_a_forgotten_name_left_behind() {
+        let mut t = Table::new();
+        for n in ["root", "a", "b", "c"] {
+            for _ in 0..3 {
+                t.record_failure(n, 0, &P).unwrap();
+            }
+        }
+        t.record_failure("d", 0, &P).unwrap();
+        t.record_failure("root", 0, &P).unwrap();
+        t.record_success("root");
+        assert!(t.check("root", 0).is_ok());
+        t.record_failure("root", 0, &P).unwrap();
+        assert_eq!(t.state("root").failures(), 4);
     }
 
     #[test]
