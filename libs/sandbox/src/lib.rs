@@ -181,5 +181,49 @@ fn spawn_check_inner(
     })
 }
 
+/// May `viewer` see `target` in the process list? A system process sees every process; any other
+/// process sees only the processes that run as its own uid.
+pub fn may_see(viewer: &Identity, target: &Identity) -> bool {
+    viewer.class == Class::System || viewer.uid == target.uid
+}
+
 pub mod exits;
+pub mod filter;
 pub mod quota;
+
+#[cfg(test)]
+mod visibility {
+    use super::*;
+
+    fn id(class: Class, uid: u32) -> Identity {
+        Identity {
+            class,
+            uid,
+            depth: 1,
+        }
+    }
+
+    #[test]
+    fn a_system_process_sees_every_process() {
+        for target in [
+            Identity::KERNEL,
+            id(Class::Session, 1000),
+            id(Class::App, 10000),
+        ] {
+            assert!(may_see(&Identity::KERNEL, &target));
+        }
+    }
+
+    #[test]
+    fn any_other_process_sees_only_its_own_uid() {
+        for class in [Class::Session, Class::App, Class::Helper] {
+            let me = id(class, 1000);
+            assert!(may_see(&me, &id(Class::Session, 1000)));
+            assert!(may_see(&me, &id(Class::App, 1000)));
+            assert!(!may_see(&me, &id(Class::Session, 1001)));
+            assert!(!may_see(&me, &Identity::KERNEL));
+        }
+        // uid 0 without the system class is a uid like any other
+        assert!(!may_see(&id(Class::Session, 0), &id(Class::Session, 1000)));
+    }
+}

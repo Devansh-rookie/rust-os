@@ -181,6 +181,11 @@ feeder() {
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a program the session's shell starts is not given the console the shell reads
+  await '$ ' && feed 'run sandbox-probe no-console\n'
+  await '$ ' && feed 'echo console-probe=$?\n'
+  # ps shows her her own processes and nobody else's
+  await '$ ' && feed 'ps\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -287,7 +292,7 @@ for l in \
   "cat: write error: broken pipe" "broken-pipe-status=0" \
   "sh: ls: cannot start: too many open files" "emfile-status=1" "after-emfile" \
   "bgjob" "wait-status=0" "none" \
-  "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
+  "home" "test.sh" "sh: every utility ran" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
 sh_line 'sh: $HOME: variable is not set'
@@ -336,6 +341,10 @@ sh_line "run: /bin/garbage: not a program this system can run"
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
+login_text "sandbox-probe: console input refused, also to what this program starts"
+sh_line "console-probe=42"
+sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
+! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
 login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
@@ -374,6 +383,8 @@ echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memo
 echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+# syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
+echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"
 echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
 echo "$out" | grep -q "exec-probe: programs from memory OK"

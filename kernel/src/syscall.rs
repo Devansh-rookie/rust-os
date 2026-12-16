@@ -64,6 +64,11 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 /// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
 /// endpoint, because then no answer can come.
 pub const SYS_RECV_REPLY: u64 = 32;
+/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask (bit n allows
+/// call n), a1 = 0 for the caller and what it starts from now on, 1 for only what it starts. The
+/// mask is intersected with the one in force; returns 0, and the mask now in force for that scope
+/// in x1. Allowed whatever the filter says, like SYS_EXIT.
+pub const SYS_FILTER: u64 = 33;
 /// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
 /// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
 /// absolute path of the program (it becomes the process name) and whose remaining strings are the
@@ -86,6 +91,22 @@ pub const SYS_NET_DROP: u64 = 49;
 /// -EINVAL for a bad length, -EFAULT for a bad buffer. Open to every process (it grants no authority).
 pub const SYS_GETRANDOM: u64 = 50;
 
+// the numbers the filter rules are written in, and the range a filter mask can cover
+const _: () = {
+    use sandbox::filter as f;
+    assert!(f::EXIT == SYS_EXIT && f::YIELD == SYS_YIELD && f::GETPID == SYS_GETPID);
+    assert!(f::UPTIME == SYS_UPTIME && f::EP_CREATE == SYS_EP_CREATE);
+    assert!(f::SEND == SYS_SEND && f::RECV == SYS_RECV && f::RECV_REPLY == SYS_RECV_REPLY);
+    assert!(f::SHM_CREATE == SYS_SHM_CREATE && f::SHM_MAP == SYS_SHM_MAP);
+    assert!(f::SHM_UNMAP == SYS_SHM_UNMAP);
+    assert!(f::CAP_CLOSE == SYS_CAP_CLOSE && f::CAP_DERIVE == SYS_CAP_DERIVE);
+    assert!(f::SLEEP == SYS_SLEEP && f::KILL == SYS_KILL && f::PS == SYS_PS);
+    assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
+    assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
+    // the highest call number there is; a number past the mask would not be filtered
+    assert!(SYS_BLK_FLUSH < f::LIMIT);
+};
+
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Most bytes one socket send or receive call moves.
@@ -97,6 +118,10 @@ pub const EINVAL: u64 = (-22i64) as u64;
 
 /// Counters used by the boot self-test.
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
+/// A self-test that must know how one particular program ended puts its id here; [WATCHED_OK] is set
+/// if that process itself exits with status 0 (what its children do does not count).
+pub static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
+pub static WATCHED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
 /// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
 pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
@@ -424,10 +449,35 @@ const STREAM_MAX: u64 = 64 * 1024;
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    // the one place the caller's syscall filter is enforced, before any call looks at anything
+    if !sandbox::filter::allows(sched::with_current(|t| t.filter), f.x[8]) {
+        return f.x[0] = EPERM;
+    }
     if crate::mm::heap::refuses(f.x[8]) {
         return f.x[0] = ENOMEM;
     }
     f.x[0] = match f.x[8] {
+        SYS_FILTER => {
+            let mask = sched::with_current(|t| match a1 {
+                0 => {
+                    t.filter &= a0;
+                    t.child_filter &= t.filter;
+                    Some(t.filter)
+                }
+                1 => {
+                    t.child_filter &= a0;
+                    Some(t.child_filter)
+                }
+                _ => None,
+            });
+            match mask {
+                Some(m) => {
+                    f.x[1] = m;
+                    0
+                }
+                None => EINVAL,
+            }
+        }
         SYS_WRITE => {
             let (fd, ptr, len) = (a0, a1, a2);
             if fd != 1 && fd != 2 || len > 64 * 1024 {
@@ -448,6 +498,9 @@ fn dispatch(f: &mut Frame) {
             // the self-test counts its demo programs; the utilities the shell starts are not among them
             if a0 == 0 && !confined() {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
+                WATCHED_OK.store(true, Ordering::Relaxed);
             }
             sched::exit_current(a0)
         }
@@ -613,7 +666,9 @@ fn dispatch(f: &mut Frame) {
             if a1 == 0 || a1 > CONSOLE_READ_MAX {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
+            // console input is never ambient: the caller must hold a capability for it (the login
+            // and its session's shell do). A utility reads it only as a stream it was given.
+            if confined() || sched::with_current(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
                 return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
@@ -801,21 +856,30 @@ fn dispatch(f: &mut Frame) {
             rh
         }
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Only a process that has the console itself can hand it
-            // on; a confined utility cannot mint it.
+            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
+            // confined utility. Input cannot be minted: the result is a copy of a capability for it
+            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let (kind, rights) = match a0 {
-                0 => (ipc::Console::In, ipc::R_RECV | ipc::R_GRANT),
-                1 => (ipc::Console::Out, ipc::R_SEND | ipc::R_GRANT),
+            let cap = match a0 {
+                0 => {
+                    let held = sched::with_current(|t| {
+                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
+                    });
+                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
+                        Some(Ok(c)) => c,
+                        _ => return f.x[0] = EPERM,
+                    }
+                }
+                1 => Cap {
+                    obj: Obj::Console(ipc::Console::Out),
+                    rights: ipc::R_SEND | ipc::R_GRANT,
+                    badge: 0,
+                },
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(Cap {
-                obj: Obj::Console(kind),
-                rights,
-                badge: 0,
-            })
+            add_cap_emfile(cap)
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
@@ -973,7 +1037,8 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_PS => {
-            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process and
+            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process the
+            // caller may see (all of them for a system process, those of its own uid otherwise) and
             // returns how many; a buffer that cannot hold them all is an error (nothing is written).
             let procs = sched::user_snapshot();
             let need = procs.len() * psinfo::RECORD_SIZE;
@@ -1037,6 +1102,20 @@ fn dispatch(f: &mut Frame) {
                 let (used, limit) = sched::with_current(|t| (t.meter.used(), t.meter.limit()));
                 f.x[1] = limit as u64;
                 used as u64
+            }
+            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in x1
+            2 => {
+                let mask = a1
+                    .checked_sub(500)
+                    .and_then(|i| u32::try_from(i).ok())
+                    .and_then(|id| sched::filter_of_child(current_id(), id));
+                match mask {
+                    Some(m) => {
+                        f.x[1] = m;
+                        0
+                    }
+                    None => ESRCH,
+                }
             }
             _ => EINVAL,
         },

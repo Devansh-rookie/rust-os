@@ -279,6 +279,13 @@ impl CapTable {
         self.slots.push(Some(cap));
         Ok(self.slots.len() - 1)
     }
+    /// A capability in the table for console input that carries all of the rights `need`.
+    pub fn console_input(&self, need: u8) -> Option<&Cap> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|c| matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need)
+    }
     /// Removes `rights` from every socket capability in the table.
     pub fn strip_socket_rights(&mut self, rights: u8) {
         for c in self.slots.iter_mut().flatten() {

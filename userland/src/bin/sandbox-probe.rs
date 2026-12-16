@@ -9,6 +9,9 @@
 use sandbox::{Class, MAX_JOB_PROCS, MAX_SPAWN_DEPTH, SYSTEM_PROGRAMS};
 use userland::*;
 
+#[path = "probe/authority.rs"]
+mod authority;
+
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
 const EFAULT: i64 = -14;
@@ -47,6 +50,15 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
         (Some("kernel"), _) => kernel(),
+        (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
+        (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("console-holder"), _) => authority::console_holder(),
+        (Some("ps-own"), _) => authority::ps_own(),
+        (Some("filter-self"), _) => authority::filter_self(),
+        (Some("filter-children"), _) => authority::filter_children(),
+        (Some("filter-child"), _) => authority::filter_child(),
+        (Some("filter-grandchild"), _) => authority::filter_grandchild(),
+        (Some("fuzz"), _) => authority::fuzz(),
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("reply-server"), _) => reply_server(),
@@ -260,6 +272,7 @@ fn kernel() -> ! {
     spawn_caps_as_user();
     el0_state();
     long_write();
+    authority::run();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
 }

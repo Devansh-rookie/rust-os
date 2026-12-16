@@ -25,6 +25,10 @@ static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
 /// disk, or formats a blank one, which takes many seconds on a slow disk.
 const VFSD_START_MS: u64 = 60_000;
 
+/// The capability for console input the kernel starts this program with. It goes to login and to
+/// nothing else.
+const CONSOLE_IN: u64 = 0;
+
 const INSTALLER_BADGE: u64 = 1;
 const CHECKER_BADGE: u64 = 2;
 /// The badge of the sandboxed application started after the login scenario, and its uid and root.
@@ -274,8 +278,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     } else {
         &["--sessions", "1"]
     };
-    let login = spawn_args("login", login_args, login_cap as u64, R_SEND);
+    let login = spawn_caps(
+        "login",
+        login_args,
+        &[(login_cap as u64, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)],
+    );
     cap_close(login_cap as u64);
+    cap_close(CONSOLE_IN);
     check(login >= 0, "cannot start login");
     if interactive {
         loop {
