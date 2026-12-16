@@ -98,7 +98,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     smp_selftest();
     mm::kstack::selftest();
     // before the user-mode tests: the login scenario's file service keeps its files on this disk
-    if let Some(dev) = virtio_blk::selftest() {
+    if let Some(dev) = virtio_blk::selftest(sys::blk_write_test()) {
         virtio_blk::install(dev);
     }
     if sys::persist_check() {

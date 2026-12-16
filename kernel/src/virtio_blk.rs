@@ -210,10 +210,12 @@ fn pattern(sector: u64, buf: &mut [u8]) {
     }
 }
 
-/// Boot self-test. Non-destructive: every sector it touches is restored, so it is safe on a disk
-/// that holds data. Prints SKIPPED (not OK) when no device is attached; ktest decides whether that
-/// is acceptable (scripts/ktest.sh with KTEST_NO_DISK=1).
-pub fn selftest() -> Option<BlockDev> {
+/// Boot self-test. Without `write_test` it only reads, so it is safe on a disk that holds data. With
+/// it (`ferrite.blk-write-test=1`, for a scratch disk) it writes patterns over live sectors, the
+/// superblock included, and restores them afterwards: a machine that stops in between loses them.
+/// Prints SKIPPED (not OK) when no device is attached; ktest decides whether that is acceptable
+/// (scripts/ktest.sh with KTEST_NO_DISK=1).
+pub fn selftest(write_test: bool) -> Option<BlockDev> {
     let mut dev = match BlockDev::init() {
         Ok(d) => d,
         Err(InitError::NoDevice) => {
@@ -255,6 +257,25 @@ pub fn selftest() -> Option<BlockDev> {
     // single sectors: first, second, middle, last
     let mut sectors = [0, 1, cap / 2, cap - 1];
     sectors.sort_unstable();
+    // a transfer larger than the bounce buffer exercises the chunking (70 sectors = 35 KiB)
+    const N: usize = 70;
+
+    if !write_test {
+        for &s in &sectors {
+            dev.read(s, &mut sec).expect("read sector");
+        }
+        let mut big = vec![0u8; N * SECTOR_SIZE];
+        dev.read(2, &mut big).expect("read multi");
+        for (i, part) in big.chunks(SECTOR_SIZE).enumerate() {
+            dev.read(2 + i as u64, &mut sec).expect("read single");
+            assert!(sec == *part, "virtio-blk: multi-chunk read corrupted");
+        }
+        crate::println!(
+            "selftest: virtio-blk OK ({cap} sectors, read-only checks: first/last/middle read, 35 KiB multi-chunk read, {REJECTED} bad requests rejected; the write test needs ferrite.blk-write-test=1)"
+        );
+        return Some(dev);
+    }
+
     let mut saved: Vec<[u8; SECTOR_SIZE]> = Vec::new();
     for &s in &sectors {
         dev.read(s, &mut sec).expect("save sector");
@@ -273,8 +294,6 @@ pub fn selftest() -> Option<BlockDev> {
         assert!(sec == want, "virtio-blk: sector {s} read back wrong data");
     }
 
-    // a transfer larger than the bounce buffer exercises the chunking (70 sectors = 35 KiB)
-    const N: usize = 70;
     let mut orig = vec![0u8; N * SECTOR_SIZE];
     dev.read(2, &mut orig).expect("save multi");
     let mut big = vec![0u8; N * SECTOR_SIZE];
