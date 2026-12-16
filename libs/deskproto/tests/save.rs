@@ -681,3 +681,32 @@ fn no_text_is_staged_in_a_home_that_others_can_rearrange() {
     assert_eq!(d.ask(FsReq::Create { path }), FsRep::Err(EACCES));
     assert!(d.names("/home/alice").is_empty());
 }
+
+#[test]
+fn no_text_is_staged_in_a_home_that_others_can_swap_from_above() {
+    let mut d = Desk::new();
+    d.fs.badge = ROOT;
+    d.fs.chmod("/home", 0o777).unwrap();
+    d.fs.badge = ALICE;
+    let path = String::from("/home/alice/.save~00");
+    assert_eq!(d.ask(FsReq::Create { path }), FsRep::Err(EACCES));
+    assert!(d.names("/home/alice").is_empty());
+}
+
+#[test]
+fn a_file_gone_from_a_directory_that_others_can_swap_is_not_made_anew() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o755);
+    d.fs.badge = ROOT;
+    d.fs.mkdir("/srv/bob/mine").unwrap();
+    d.fs.chown("/srv/bob/mine", 1000, 100).unwrap();
+    d.fs.badge = ALICE;
+    d.file("/srv/bob/mine/notes", "text", (1000, 100), 0o600);
+    d.load("/srv/bob/mine/notes");
+    d.remove("/srv/bob/mine/notes");
+    assert_eq!(
+        d.save("/srv/bob/mine/notes", "private", true),
+        FsRep::Err(ESTALE)
+    );
+    assert!(d.names("/srv/bob/mine").is_empty());
+}
