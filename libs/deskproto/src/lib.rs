@@ -17,6 +17,7 @@
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
+pub mod files;
 pub mod session;
 
 /// Longest payload of one frame.
@@ -76,8 +77,8 @@ pub enum FsReq {
     Create {
         path: String,
     },
-    /// Renames the finished file `from` to `to` in one step. With `replace` a file at `to` is
-    /// replaced, its mode and owner staying as they were (and nothing happens if it may not be
+    /// Makes the finished file `from` what `to` names, in one step. With `replace` a file at `to`
+    /// takes its contents and keeps its owner, group and mode (nothing happens if it may not be
     /// written); without it anything at `to` is EEXIST.
     Commit {
         from: String,

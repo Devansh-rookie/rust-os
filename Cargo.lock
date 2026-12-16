@@ -46,6 +46,11 @@ version = "0.1.0"
 [[package]]
 name = "deskproto"
 version = "0.1.0"
+dependencies = [
+ "fsproto",
+ "fsserver",
+ "perm",
+]
 
 [[package]]
 name = "deskui"

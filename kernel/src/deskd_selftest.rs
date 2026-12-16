@@ -155,6 +155,67 @@ fn leave_a_program_running(link: &mut deskd::Link) {
 }
 
 #[cfg(feature = "dev-accounts")]
+/// The requests of an Editor save, through the daemon and the file service it runs: a temporary
+/// file, then a commit that either takes a free name or gives an existing file its contents. (Who
+/// may save what is tested on the host, in libs/deskproto/tests/save.rs.)
+fn editor_saves(link: &mut deskd::Link) {
+    use fsproto::wire::{EACCES, EEXIST, ENOENT};
+    let p = |s: &str| String::from(s);
+    let temp = "/home/alice/.save~00";
+    let dst = "/home/alice/desk-saved.txt";
+    let mut id = 40;
+    let mut ask = |link: &mut deskd::Link, req: FsReq| {
+        id += 1;
+        fs(link, id, req)
+    };
+    let create = || FsReq::Create { path: p(temp) };
+    let write = |data: &[u8]| FsReq::Write {
+        path: p(temp),
+        offset: 0,
+        truncate: true,
+        data: data.to_vec(),
+    };
+    let commit = |to: &str, replace| FsReq::Commit {
+        from: p(temp),
+        to: p(to),
+        replace,
+    };
+    let stat = |path: &str| FsReq::Stat { path: p(path) };
+    assert_eq!(ask(link, create()), FsRep::Done);
+    assert_eq!(ask(link, create()), FsRep::Err(EEXIST));
+    assert!(matches!(
+        ask(link, stat(temp)),
+        FsRep::Stat { mode: 0o600, .. }
+    ));
+    let taken = commit("/home/alice/desk-note.txt", false);
+    assert_eq!(ask(link, taken), FsRep::Err(EEXIST));
+    assert_eq!(ask(link, commit(dst, false)), FsRep::Done);
+    assert!(matches!(
+        ask(link, stat(dst)),
+        FsRep::Stat {
+            size: 0,
+            mode: 0o644,
+            ..
+        }
+    ));
+    assert_eq!(ask(link, create()), FsRep::Done);
+    assert_eq!(ask(link, write(b"12345")), FsRep::Wrote(5));
+    assert_eq!(ask(link, commit("/etc/passwd", true)), FsRep::Err(EACCES));
+    assert_eq!(ask(link, commit(dst, true)), FsRep::Done);
+    assert_eq!(ask(link, stat(temp)), FsRep::Err(ENOENT));
+    let read = FsReq::Read {
+        path: p(dst),
+        offset: 0,
+        len: 100,
+    };
+    assert_eq!(ask(link, read), FsRep::Data(b"12345".to_vec()));
+    assert!(matches!(
+        ask(link, stat(dst)),
+        FsRep::Stat { mode: 0o644, .. }
+    ));
+}
+
+#[cfg(feature = "dev-accounts")]
 /// Failures of the lifecycle checks, reported together at the end.
 struct Checks(Vec<&'static str>);
 
@@ -534,6 +595,8 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         ),
         FsRep::Err(fsproto::wire::EACCES)
     );
+
+    editor_saves(link);
 
     printing_does_not_block_commands(link, &mut checks);
 

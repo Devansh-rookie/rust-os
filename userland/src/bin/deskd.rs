@@ -25,9 +25,10 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use authd::userdb::UserDb;
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
+use deskproto::files::{Files, UserFs};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
 use deskproto::{
-    AuthReply, Framer, FromDeskd, FsRep, FsReq, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
+    AuthReply, Framer, FromDeskd, FsRep, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
 };
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
@@ -175,6 +176,8 @@ struct Session {
     fs: Fs,
     /// The capability `fs` was connected with.
     fs_cap: u64,
+    /// What the desktop's file requests are served with.
+    files: Files,
     /// Handle of the pipe the shell reads, and of the one it prints to.
     to_shell: u64,
     from_shell: u64,
@@ -290,103 +293,72 @@ fn read_accounts(ep: u64, control: &Control) -> UserDb {
     db
 }
 
-fn is_dir(kind: u8) -> bool {
-    kind == b'd'
+/// The user's file-service session as the desktop's file requests use it (see [deskproto::files]).
+struct UserSession<'a>(&'a Fs);
+
+fn no(e: FsError) -> i32 {
+    e.0
 }
 
-/// Gives the finished file `from` the name `to` in one rename: until that succeeds, what `to` names
-/// is untouched.
-fn commit(fs: &Fs, from: &str, to: &str, replace: bool) -> Result<(), FsError> {
-    let mut mode = 0o644;
-    if replace {
-        match fs.stat(to) {
-            Ok(st) => {
-                if is_dir(st.kind) {
-                    return Err(FsError(EISDIR));
-                }
-                // a rename asks only about the directory: whether the file may be written is asked here
-                fs.open(to, O_WRITE)?.close()?;
-                // and it takes the place of the old file, so it has to be the same people's
-                let owner = fs.owner(to)?;
-                if fs.owner(from)? != owner {
-                    fs.chown(from, Some(owner.0), Some(owner.1))?;
-                }
-                mode = st.mode & 0o777;
-            }
-            Err(FsError(ENOENT)) => {}
-            Err(e) => return Err(e),
-        }
+impl UserFs for UserSession<'_> {
+    fn stat(&mut self, path: &str) -> Result<(u64, bool, u16), i32> {
+        let st = self.0.stat(path).map_err(no)?;
+        Ok((st.size, st.kind == b'd', st.mode))
     }
-    fs.chmod(from, mode)?;
-    if replace {
-        fs.rename(from, to)
-    } else {
-        fs.rename_new(from, to)
+    fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32> {
+        let name = self.0.read_dir(path, index).map_err(no)?;
+        Ok(name.map(|n| String::from(n.as_str())))
     }
-}
-
-fn serve(fs: &Fs, req: FsReq) -> FsRep {
-    let r: Result<FsRep, FsError> = (|| {
-        Ok(match req {
-            FsReq::Stat { path } => {
-                let st = fs.stat(&path)?;
-                FsRep::Stat {
-                    size: st.size,
-                    dir: is_dir(st.kind),
-                    mode: st.mode,
-                }
-            }
-            FsReq::Entry { path, index } => {
-                FsRep::Entry(fs.read_dir(&path, index)?.map(|n| String::from(n.as_str())))
-            }
-            FsReq::Read { path, offset, len } => {
-                let f = fs.open(&path, O_READ)?;
-                let mut buf = vec![0u8; len as usize];
-                let n = f.read(offset, &mut buf)?;
-                buf.truncate(n);
-                f.close()?;
-                FsRep::Data(buf)
-            }
-            FsReq::Write {
-                path,
-                offset,
-                truncate,
-                data,
-            } => {
-                let flags = if truncate {
-                    O_WRITE | O_CREATE | O_TRUNC
-                } else {
-                    O_WRITE
-                };
-                let f = fs.open(&path, flags)?;
-                let n = f.write(offset, &data)?;
-                f.close()?;
-                FsRep::Wrote(n as u32)
-            }
-            FsReq::Mkdir { path } => {
-                fs.mkdir(&path)?;
-                FsRep::Done
-            }
-            FsReq::Remove { path } => {
-                if is_dir(fs.stat(&path)?.kind) {
-                    fs.rmdir(&path)?;
-                } else {
-                    fs.unlink(&path)?;
-                }
-                FsRep::Done
-            }
-            FsReq::Create { path } => {
-                fs.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)?
-                    .close()?;
-                FsRep::Done
-            }
-            FsReq::Commit { from, to, replace } => {
-                commit(fs, &from, &to, replace)?;
-                FsRep::Done
-            }
-        })
-    })();
-    r.unwrap_or_else(|e| FsRep::Err(e.0))
+    fn read(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let f = self.0.open(path, O_READ).map_err(no)?;
+        let mut buf = vec![0u8; len];
+        let n = f.read(offset, &mut buf).map_err(no)?;
+        buf.truncate(n);
+        f.close().map_err(no)?;
+        Ok(buf)
+    }
+    fn write(
+        &mut self,
+        path: &str,
+        offset: u64,
+        truncate: bool,
+        data: &[u8],
+    ) -> Result<usize, i32> {
+        let flags = if truncate {
+            O_WRITE | O_CREATE | O_TRUNC
+        } else {
+            O_WRITE
+        };
+        let f = self.0.open(path, flags).map_err(no)?;
+        let n = f.write(offset, data).map_err(no)?;
+        f.close().map_err(no)?;
+        Ok(n)
+    }
+    fn create(&mut self, path: &str) -> Result<(), i32> {
+        let flags = O_WRITE | O_CREATE | O_EXCL | O_PRIVATE;
+        self.0.open(path, flags).map_err(no)?.close().map_err(no)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), i32> {
+        self.0.mkdir(path).map_err(no)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), i32> {
+        self.0.unlink(path).map_err(no)
+    }
+    fn rmdir(&mut self, path: &str) -> Result<(), i32> {
+        self.0.rmdir(path).map_err(no)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.rename(from, to).map_err(no)
+    }
+    fn rename_new(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.rename_new(from, to).map_err(no)
+    }
+    fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
+        self.0.chmod(path, mode).map_err(no)
+    }
+    fn replace_from(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        self.0.replace_from(from, to).map_err(no)
+    }
 }
 
 impl Daemon {
@@ -617,6 +589,7 @@ impl Daemon {
             login,
             fs,
             fs_cap: mine,
+            files: Files::new(&home),
             to_shell: in_w,
             from_shell: out_r,
             pending: Vec::new(),
@@ -682,8 +655,8 @@ impl Daemon {
                 self.drop_grant();
             }
             ToDeskd::Fs { id, req } => {
-                let rep = match &self.session {
-                    Some(s) => serve(&s.fs, req),
+                let rep = match &mut self.session {
+                    Some(s) => s.files.serve(&mut UserSession(&s.fs), req),
                     None => FsRep::Err(EACCES),
                 };
                 send(&FromDeskd::Fs { id, rep });
