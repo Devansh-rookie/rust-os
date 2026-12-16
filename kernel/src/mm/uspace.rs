@@ -27,6 +27,8 @@ pub enum MapError {
     Overlap,
     /// The page tables the mapping needs would exceed the job's page quota (or the frame reserve).
     Quota(Refused),
+    /// The caller's check between pages said to stop.
+    Interrupted,
 }
 
 /// Physical frames shared between processes; freed when the last capability and mapping is gone.
@@ -134,6 +136,9 @@ fn invalidate_tlbs() {
     };
 }
 
+/// How many pages a long loop over an address space handles between two calls of its caller's check.
+pub const PAGES_PER_CHECK: usize = 64;
+
 fn zero_frame() -> Option<usize> {
     let f = frame::alloc()?;
     // SAFETY: f is a freshly allocated frame inside RAM, mapped RW in the kernel's linear map.
@@ -229,8 +234,26 @@ impl AddrSpace {
         at: usize,
         data: &[u8],
     ) -> Result<(), MapError> {
+        self.map_new_checked(va, len, perm, at, data, &mut || true)
+    }
+
+    /// Like [AddrSpace::map_new_at], calling `go_on` every [PAGES_PER_CHECK] pages, for a range
+    /// whose length a caller chose. False stops the mapping ([MapError::Interrupted]); what was
+    /// allocated by then belongs to the space and is freed with it.
+    pub fn map_new_checked(
+        &mut self,
+        va: usize,
+        len: usize,
+        perm: Perm,
+        at: usize,
+        data: &[u8],
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<(), MapError> {
         let pages = len.div_ceil(PAGE);
         for p in 0..pages {
+            if p != 0 && p.is_multiple_of(PAGES_PER_CHECK) && !go_on() {
+                return Err(MapError::Interrupted);
+            }
             let f = zero_frame().ok_or(MapError::OutOfMemory)?;
             self.owned.push(f);
             let lo = p * PAGE;

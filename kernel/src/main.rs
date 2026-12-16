@@ -688,14 +688,15 @@ fn sandbox_selftest() {
     settle();
     let d = |i: usize| denied(i) - before[i];
     // 5 system programs, each twice (plain and with arguments), plus one asked for as a user; one
-    // refusal ends the bomb; the dive chain ends with one depth refusal
+    // refusal ends the bomb and one meets the large image the probe tries in the full job; the dive
+    // chain ends with one depth refusal
     assert_eq!(
         d(0),
         2 * sandbox::SYSTEM_PROGRAMS.len() as u32 + 1,
         "system program refusals"
     );
     assert_eq!(d(1), 1, "depth refusals");
-    assert_eq!(d(2), 1, "job limit refusals");
+    assert_eq!(d(2), 2, "job limit refusals");
     assert_eq!(d(3), 0, "reserve refusals");
     assert_eq!(
         d(4),

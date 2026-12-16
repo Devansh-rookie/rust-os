@@ -48,9 +48,10 @@ pub fn lock_development_hashes(db: &mut UserDb) {
     }
 }
 
-/// True while nobody can sign in, which is when a first password may be set.
+/// True while nobody can sign in and there is an account to give the first password to, which is
+/// when one may be set. A database without that account (an empty one, say) asks for nothing.
 pub fn password_needed(db: &UserDb) -> bool {
-    db.users().iter().all(|u| u.hash.is_none())
+    db.user(ACCOUNT).is_some() && db.users().iter().all(|u| u.hash.is_none())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +66,11 @@ pub enum Refused {
 
 /// Checks that `password` may become the system's first password, before any work is done for it.
 pub fn check(db: &UserDb, password: &[u8]) -> Result<(), Refused> {
-    if !password_needed(db) {
-        return Err(Refused::AlreadySet);
-    }
     if db.user(ACCOUNT).is_none() {
         return Err(Refused::NoAccount);
+    }
+    if !password_needed(db) {
+        return Err(Refused::AlreadySet);
     }
     if password.len() < MIN_PASSWORD {
         return Err(Refused::TooShort);
@@ -168,6 +169,14 @@ mod tests {
     fn a_database_without_root_gets_no_password() {
         let db = UserDb::parse("u:x:1:1::/h:/s\n", "u:x:1:\n", "u:!\n").unwrap();
         assert_eq!(check(&db, b"long enough"), Err(Refused::NoAccount));
+    }
+
+    #[test]
+    fn a_database_without_root_asks_for_no_first_password() {
+        let empty = UserDb::parse("", "", "").unwrap();
+        assert!(!password_needed(&empty));
+        let other = UserDb::parse("u:x:1:1::/h:/s\n", "u:x:1:\n", "u:!\n").unwrap();
+        assert!(!password_needed(&other));
     }
 
     #[test]

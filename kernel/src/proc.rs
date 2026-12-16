@@ -1,5 +1,5 @@
 //! User processes: building an address space, entering EL0 and the user-mode demo programs.
-use crate::mm::uspace::{AddrSpace, Perm, USER_BASE};
+use crate::mm::uspace::{AddrSpace, MapError, PAGES_PER_CHECK, Perm, USER_BASE};
 use crate::sched;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -221,6 +221,17 @@ pub fn spawn_elf(
 ) -> Result<u32, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
+    // the size of the image is the file's to say: a spawn the policy refuses must not build it first
+    sched::spawn_precheck(name, origin).map_err(spawn_fail)?;
+    // Building the image of a process's child is a long system call: interrupts get in on the way,
+    // and a caller that is killed meanwhile stops, which frees what was built.
+    let mut go_on = || {
+        if origin == sched::Origin::Kernel {
+            return true;
+        }
+        sched::preempt_point();
+        !sched::killed_user()
+    };
     let hold = hold_image(origin, elf.pages() as usize + STACK_PAGES)?;
     let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     for seg in elf.segments() {
@@ -233,11 +244,22 @@ pub fn spawn_elf(
         } else {
             Perm::ReadOnly
         };
+        let len = off + seg.mem_size as usize;
         space
-            .map_new_at(va, off + seg.mem_size as usize, perm, off, seg.file)
-            .map_err(SpawnError::Map)?;
+            .map_new_checked(va, len, perm, off, seg.file, &mut go_on)
+            .map_err(|e| match e {
+                MapError::Interrupted => SpawnError::Killed,
+                e => SpawnError::Map(e),
+            })?;
         if seg.executable() {
-            sync_icache(&space, va, off + seg.mem_size as usize);
+            // in pieces that are each complete, so the thread may change CPUs between them
+            let piece = PAGES_PER_CHECK * 4096;
+            for at in (0..len).step_by(piece) {
+                if at != 0 && !go_on() {
+                    return Err(SpawnError::Killed);
+                }
+                sync_icache(&space, va + at, piece.min(len - at));
+            }
         }
     }
     space

@@ -33,11 +33,14 @@ pub const EIO: i32 = -5;
 
 /// Text for a file-service error number.
 pub fn errno_message(e: i32) -> String {
-    use fsproto::wire::{EACCES, EEXIST, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
+    use fsproto::wire::{
+        EACCES, EEXIST, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ESTALE,
+    };
     match e {
         EIO => "the session is not available".into(),
         ENOENT => "no such file or directory".into(),
         EACCES => "permission denied".into(),
+        ESTALE => "somebody replaced the file since it was opened".into(),
         EEXIST => "already exists".into(),
         ENOTDIR => "not a directory".into(),
         EISDIR => "is a directory".into(),

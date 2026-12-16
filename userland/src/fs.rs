@@ -68,6 +68,26 @@ impl Fs {
         Ok(fs)
     }
 
+    /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
+    /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
+    /// The session, its identity and its buffer stay. The service takes requests in order, so once
+    /// this has succeeded it is done with the earlier call.
+    pub fn reattach(&mut self) -> Res<()> {
+        let reply = ep_create();
+        if reply < 0 {
+            return Err(FsError(reply as i32));
+        }
+        cap_close(self.reply);
+        self.reply = reply as u64;
+        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
+        if tx < 0 {
+            return Err(FsError(tx as i32));
+        }
+        let r = self.call_with(Request::AttachReply, tx as u64);
+        cap_close(tx as u64);
+        r.map(|_| ())
+    }
+
     /// Ends the client side of the session: the transfer buffer is unmapped (so another session
     /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
     /// at the service (unbind or revoke) and closes the capability it connected with.
@@ -127,6 +147,17 @@ impl Fs {
     /// step. `to` keeps its owner, group and mode.
     pub fn replace_from(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::ReplaceFrom { from, to }).map(|_| ())
+    }
+    /// [Fs::replace_from], only while `to` is still the file [Fs::ident] gave as `(ino, uid)`
+    /// (ESTALE otherwise).
+    pub fn replace_from_if(&self, from: &str, to: &str, (ino, uid): (u64, u32)) -> Res<()> {
+        let r = Request::ReplaceFromIf { from, to, ino, uid };
+        self.call(r).map(|_| ())
+    }
+    /// (inode number, owning uid) of the file a path names.
+    pub fn ident(&self, path: &str) -> Res<(u64, u32)> {
+        let r = self.call(Request::Ident { path })?;
+        Ok((r.a, r.b as u32))
     }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())

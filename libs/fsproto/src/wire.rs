@@ -44,6 +44,8 @@ pub const ELOOP: i32 = -40;
 /// Malformed request or a request sent before the session was fully attached.
 pub const EPROTO: i32 = -71;
 pub const EBUSY: i32 = -16;
+/// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
+pub const ESTALE: i32 = -116;
 
 /// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
 pub const MAX_GROUPS: usize = 16;
@@ -134,6 +136,19 @@ pub enum Request<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// [Request::ReplaceFrom] that only happens while `to` is still the file an earlier
+    /// [Request::Ident] described, with the same owner; otherwise ESTALE and nothing changes.
+    ReplaceFromIf {
+        from: &'a str,
+        to: &'a str,
+        ino: u64,
+        uid: u32,
+    },
+    /// Which file a path names. Reply: a = its inode number, b = the uid owning it. Numbers are
+    /// used again after a file is gone, so only the two together say "the same file".
+    Ident {
+        path: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -214,6 +229,7 @@ impl Request<'_> {
             | Request::RenameNew { .. }
             | Request::Replace { .. }
             | Request::ReplaceFrom { .. }
+            | Request::ReplaceFromIf { .. }
             | Request::Chmod { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
@@ -222,6 +238,7 @@ impl Request<'_> {
             | Request::Read { .. }
             | Request::Fstat { .. }
             | Request::Stat { .. }
+            | Request::Ident { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
             | Request::Owner { .. }
@@ -260,6 +277,10 @@ const OP_BIND_CONFINED: u8 = 23;
 const OP_RENAME_NEW: u8 = 24;
 const OP_REPLACE: u8 = 25;
 const OP_REPLACE_FROM: u8 = 26;
+const OP_REPLACE_FROM_IF: u8 = 27;
+const OP_IDENT: u8 = 28;
+// the largest request: two paths and the identity
+const _: () = assert!(1 + 8 + 4 + 2 * (1 + MAX_PATH) <= MAX_MSG);
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -460,6 +481,17 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::ReplaceFromIf { from, to, ino, uid } => {
+                o.put(&[OP_REPLACE_FROM_IF])?;
+                o.put(&ino.to_le_bytes())?;
+                o.put(&uid.to_le_bytes())?;
+                o.str(from)?;
+                o.str(to)?;
+            }
+            Request::Ident { path } => {
+                o.put(&[OP_IDENT])?;
+                o.str(path)?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -567,6 +599,16 @@ impl<'a> Request<'a> {
                 from: i.str()?,
                 to: i.str()?,
             },
+            OP_REPLACE_FROM_IF => {
+                let (ino, uid) = (i.u64()?, i.u32()?);
+                Request::ReplaceFromIf {
+                    ino,
+                    uid,
+                    from: i.str()?,
+                    to: i.str()?,
+                }
+            }
+            OP_IDENT => Request::Ident { path: i.str()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -719,6 +761,7 @@ pub fn status_msg(s: i32) -> &'static str {
         ENOENT => "no such file or directory",
         EBADF => "bad file handle",
         EBUSY => "resource busy",
+        ESTALE => "the file was replaced",
         EEXIST => "file exists",
         ENOTDIR => "not a directory",
         EISDIR => "is a directory",
@@ -740,8 +783,15 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 33] {
+    fn all() -> [Request<'static>; 35] {
         [
+            Request::ReplaceFromIf {
+                from: "/tmp/new",
+                to: "/a",
+                ino: u64::MAX,
+                uid: 1000,
+            },
+            Request::Ident { path: "/a" },
             Request::RenameNew {
                 from: "/a",
                 to: "/b",

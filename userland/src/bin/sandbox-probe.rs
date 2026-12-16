@@ -63,6 +63,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("poll-and-die"), _) => poll_and_die(),
+        (Some("poll-then-serve"), _) => poll_then_serve(),
         (Some("reply-server"), _) => reply_server(),
         (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
         (Some("linger"), _) => {
@@ -268,6 +269,7 @@ fn nonet_child() -> ! {
 fn kernel() -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
+    poller_that_dies_after_the_server_looked();
     dead_server();
     dead_reply_server();
     map_exact();
@@ -851,6 +853,67 @@ fn system() -> ! {
 }
 
 /// The attacker: a session process one spawn below the system probe.
+/// Like [poll_and_die], but it is the server: it comes back for the message after a while.
+fn poll_then_serve() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(143, "the server could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 {
+        fail(144, "the server was not asked whether it has looked");
+    }
+    // long enough for the other poller to have exited
+    sleep_ms(2000);
+    if recv_timeout(ep as u64, &mut buf, 5000).0 < 0 {
+        fail(145, "the server did not get the message that waited for it");
+    }
+    exit(0)
+}
+
+/// Another process's poll is over and done with once the real server has looked at the endpoint:
+/// its exit does not fail the clients that wait for that server.
+fn poller_that_dies_after_the_server_looked() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(146, "no endpoint");
+    }
+    let ep = ep as u64;
+    let mut syncs = [0u64; 2];
+    // one after the other: each has looked before the next one is started
+    for (sync, mode) in syncs.iter_mut().zip(["poll-and-die", "poll-then-serve"]) {
+        let s = ep_create();
+        if s < 0 {
+            fail(146, "no endpoint");
+        }
+        *sync = s as u64;
+        if spawn_args("sandbox-probe", &[mode], *sync, R_RECV) < 0 {
+            fail(147, "cannot start a poller");
+        }
+        let theirs = cap_derive(ep, R_RECV | R_GRANT);
+        if theirs < 0
+            || send(*sync, b"here", theirs as u64) != 0
+            || send(*sync, b"looked?", NO_CAP) != 0
+        {
+            fail(147, "a poller did not look");
+        }
+        cap_close(theirs as u64);
+    }
+    if send_timeout(ep, b"for the server", NO_CAP, 8000) != 0 {
+        fail(
+            148,
+            "an unrelated poller's exit failed a send to the server",
+        );
+    }
+    if reap() != 0 || reap() != 0 {
+        fail(149, "a poller or the server failed");
+    }
+    for c in syncs {
+        cap_close(c);
+    }
+    cap_close(ep);
+}
+
 fn unpriv() -> ! {
     if identity() != (Class::Session.as_u64(), 0, 1) {
         fail(
@@ -893,6 +956,7 @@ fn unpriv() -> ! {
     if n != MAX_JOB_PROCS - 1 {
         fail(22, "the bomb stopped at the wrong count");
     }
+    refused_before_it_is_built();
     for &pid in &kids[..n] {
         if kill(pid) != 0 {
             fail(23, "cannot kill a bomb child");
@@ -919,6 +983,50 @@ fn unpriv() -> ! {
     }
     uprintln!("sandbox-probe: unprivileged process confined");
     exit(0)
+}
+
+/// In a full job, a program from memory that asks for more pages than the job has left is refused
+/// for the job being full: the policy answers first, before anything is allocated for the image.
+fn refused_before_it_is_built() {
+    const PAGES: u64 = 2000;
+    let mut image = [0u8; 120];
+    let mut put = |at: usize, v: &[u8]| image[at..at + v.len()].copy_from_slice(v);
+    let base = 0x1_0000_0000u64;
+    put(0, &[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    put(16, &2u16.to_le_bytes()); // ET_EXEC
+    put(18, &183u16.to_le_bytes()); // EM_AARCH64
+    put(24, &base.to_le_bytes()); // entry
+    put(32, &64u64.to_le_bytes()); // program headers at 64
+    put(54, &56u16.to_le_bytes());
+    put(56, &1u16.to_le_bytes());
+    put(64, &1u32.to_le_bytes()); // PT_LOAD
+    put(68, &5u32.to_le_bytes()); // read and execute
+    put(80, &base.to_le_bytes());
+    put(96, &120u64.to_le_bytes()); // file size
+    put(104, &(PAGES * 4096).to_le_bytes()); // memory size
+    // mapped, with the handles closed again: the capability table is far too small for them
+    let mut n = 0u64;
+    loop {
+        let (used, limit) = job_pages();
+        if limit - used < PAGES {
+            break;
+        }
+        let h = shm_create(16);
+        if h < 0 || shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 || cap_close(h as u64) != 0 {
+            fail(26, "cannot fill the job's memory quota");
+        }
+        n += 1;
+    }
+    let pid = spawn_image(&image, &["/t/big"], NO_CAP, 0);
+    if pid != EAGAIN {
+        uprintln!("sandbox-probe: the spawn returned {pid}");
+        fail(27, "an image was charged for before the policy refused it");
+    }
+    for i in 0..n {
+        if shm_unmap(SHM_BASE + i * 0x1_0000) != 0 {
+            fail(28, "cannot unmap");
+        }
+    }
 }
 
 /// Starts the next link of the chain until the kernel refuses; the last link exits with 100 + its depth.

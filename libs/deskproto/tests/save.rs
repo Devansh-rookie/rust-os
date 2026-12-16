@@ -1,6 +1,6 @@
 //! The session daemon's side of an Editor save, against the real file service with real
 //! credentials: Create a temporary file, Write the text, Commit it.
-use deskproto::files::{Files, UserFs};
+use deskproto::files::{Files, Ident, UserFs};
 use deskproto::{FsRep, FsReq};
 use fsproto::wire::*;
 use fsserver::Server;
@@ -39,6 +39,13 @@ impl UserFs for Service {
     fn stat(&mut self, path: &str) -> Result<(u64, bool, u16), i32> {
         let st = StatInfo::from_reply(&self.call(Request::Stat { path })?);
         Ok((st.size, st.kind == b'd', st.mode))
+    }
+    fn ident(&mut self, path: &str) -> Result<Ident, i32> {
+        let r = self.call(Request::Ident { path })?;
+        Ok(Ident {
+            ino: r.a,
+            uid: r.b as u32,
+        })
     }
     fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32> {
         let r = self.call(Request::ReadDir { path, index })?;
@@ -102,8 +109,10 @@ impl UserFs for Service {
     fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
     }
-    fn replace_from(&mut self, from: &str, to: &str) -> Result<(), i32> {
-        self.call(Request::ReplaceFrom { from, to }).map(|_| ())
+    fn replace_from(&mut self, from: &str, to: &str, expect: Ident) -> Result<(), i32> {
+        let Ident { ino, uid } = expect;
+        self.call(Request::ReplaceFromIf { from, to, ino, uid })
+            .map(|_| ())
     }
 }
 
@@ -140,7 +149,7 @@ impl Desk {
         fs.badge = ALICE;
         Desk {
             fs,
-            files: Files::new("/home/alice"),
+            files: Files::new("/home/alice", 1000),
         }
     }
 
@@ -330,4 +339,122 @@ fn until_the_commit_the_target_is_untouched() {
         assert_eq!(d.ask(req), FsRep::Wrote(4));
         assert_eq!(d.look("/srv/board").0, "old");
     }
+}
+
+const BOB: (u32, u32) = (1001, 100);
+
+impl Desk {
+    /// What the Editor does to open a file.
+    fn load(&mut self, path: &str) -> FsRep {
+        self.ask(FsReq::Read {
+            path: path.into(),
+            offset: 0,
+            len: 4096,
+        })
+    }
+
+    /// A directory that belongs to somebody else, who can put what they like under its names.
+    fn bobs_dir(&mut self, path: &str, mode: u16) {
+        self.fs.badge = ROOT;
+        self.fs.mkdir(path).unwrap();
+        self.fs.chown(path, BOB.0, BOB.1).unwrap();
+        self.fs.chmod(path, mode).unwrap();
+        self.fs.badge = ALICE;
+    }
+
+    fn remove(&mut self, path: &str) {
+        self.fs.badge = ROOT;
+        self.fs.unlink(path).unwrap();
+        self.fs.badge = ALICE;
+    }
+}
+
+#[test]
+fn a_file_that_was_swapped_for_somebody_elses_since_it_was_opened() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o755);
+    d.file("/srv/bob/notes", "text", (1000, 100), 0o644);
+    assert_eq!(d.load("/srv/bob/notes"), FsRep::Data(b"text".to_vec()));
+    d.remove("/srv/bob/notes");
+    d.file("/srv/bob/notes", "text", BOB, 0o666);
+    assert_eq!(
+        d.save("/srv/bob/notes", "private", true),
+        FsRep::Err(ESTALE)
+    );
+    assert_eq!(d.look("/srv/bob/notes"), ("text".into(), BOB, 0o666));
+    assert_eq!(d.names("/srv/bob"), ["notes"]);
+    assert!(d.names("/home/alice").is_empty());
+}
+
+#[test]
+fn a_file_that_changed_hands_since_it_was_opened() {
+    let mut d = Desk::new();
+    d.file("/srv/notes", "text", (1000, 100), 0o644);
+    assert_eq!(d.load("/srv/notes"), FsRep::Data(b"text".to_vec()));
+    d.fs.badge = ROOT;
+    d.fs.chown("/srv/notes", BOB.0, BOB.1).unwrap();
+    d.fs.chmod("/srv/notes", 0o666).unwrap();
+    d.fs.badge = ALICE;
+    assert_eq!(d.save("/srv/notes", "private", true), FsRep::Err(ESTALE));
+    assert_eq!(d.look("/srv/notes"), ("text".into(), BOB, 0o666));
+}
+
+#[test]
+fn a_file_that_was_taken_away_is_not_made_anew_for_others_to_read() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o777);
+    d.file("/srv/bob/notes", "text", (1000, 100), 0o600);
+    assert_eq!(d.load("/srv/bob/notes"), FsRep::Data(b"text".to_vec()));
+    d.remove("/srv/bob/notes");
+    assert_eq!(
+        d.save("/srv/bob/notes", "private", true),
+        FsRep::Err(ESTALE)
+    );
+    assert!(d.names("/srv/bob").is_empty());
+}
+
+#[test]
+fn a_file_the_user_took_away_from_a_directory_of_their_own_can_be_saved_again() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", "text", (1000, 100), 0o644);
+    assert_eq!(d.load("/home/alice/notes"), FsRep::Data(b"text".to_vec()));
+    d.remove("/home/alice/notes");
+    assert_eq!(d.save("/home/alice/notes", "again", true), FsRep::Done);
+    assert_eq!(d.look("/home/alice/notes").0, "again");
+    assert_eq!(d.save("/home/alice/notes", "once more", true), FsRep::Done);
+}
+
+#[test]
+fn a_new_file_that_was_swapped_before_the_second_save() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o777);
+    assert_eq!(d.save("/srv/bob/fresh", "one", true), FsRep::Done);
+    d.remove("/srv/bob/fresh");
+    d.file("/srv/bob/fresh", "one", BOB, 0o666);
+    assert_eq!(d.save("/srv/bob/fresh", "two", true), FsRep::Err(ESTALE));
+    assert_eq!(d.look("/srv/bob/fresh").0, "one");
+}
+
+#[test]
+fn a_file_of_somebody_else_that_was_opened_and_not_touched_since() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o755);
+    d.file("/srv/bob/shared", "old", BOB, 0o666);
+    assert_eq!(d.load("/srv/bob/shared"), FsRep::Data(b"old".to_vec()));
+    assert_eq!(d.save("/srv/bob/shared", "new text", true), FsRep::Done);
+    assert_eq!(d.save("/srv/bob/shared", "newer", true), FsRep::Done);
+    assert_eq!(d.look("/srv/bob/shared"), ("newer".into(), BOB, 0o666));
+}
+
+#[test]
+fn the_text_is_not_written_where_somebody_else_could_put_another_file() {
+    let mut d = Desk::new();
+    d.bobs_dir("/srv/bob", 0o777);
+    d.file("/srv/bob/notes", "text", (1000, 100), 0o644);
+    let temp = || String::from("/srv/bob/.save~00");
+    assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
+    assert_eq!(d.names("/srv/bob"), ["notes"]);
+    assert_eq!(d.names("/home/alice"), [".save~00"]);
+    assert_eq!(d.ask(FsReq::Remove { path: temp() }), FsRep::Done);
+    assert!(d.names("/home/alice").is_empty());
 }

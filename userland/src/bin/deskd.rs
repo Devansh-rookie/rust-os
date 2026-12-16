@@ -25,7 +25,7 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use authd::userdb::UserDb;
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
-use deskproto::files::{Files, UserFs};
+use deskproto::files::{Files, Ident, UserFs};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
 use deskproto::{
     AuthReply, Framer, FromDeskd, FsRep, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
@@ -308,6 +308,10 @@ impl UserFs for UserSession<'_> {
         let st = self.0.stat(path).map_err(no)?;
         Ok((st.size, st.kind == b'd', st.mode))
     }
+    fn ident(&mut self, path: &str) -> Result<Ident, i32> {
+        let (ino, uid) = self.0.ident(path).map_err(no)?;
+        Ok(Ident { ino, uid })
+    }
     fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32> {
         let name = self.0.read_dir(path, index).map_err(no)?;
         Ok(name.map(|n| String::from(n.as_str())))
@@ -359,8 +363,10 @@ impl UserFs for UserSession<'_> {
     fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
         self.0.chmod(path, mode).map_err(no)
     }
-    fn replace_from(&mut self, from: &str, to: &str) -> Result<(), i32> {
-        self.0.replace_from(from, to).map_err(no)
+    fn replace_from(&mut self, from: &str, to: &str, expect: Ident) -> Result<(), i32> {
+        self.0
+            .replace_from_if(from, to, (expect.ino, expect.uid))
+            .map_err(no)
     }
 }
 
@@ -603,7 +609,7 @@ impl Daemon {
             login,
             fs,
             fs_cap: mine,
-            files: Files::new(&home),
+            files: Files::new(&home, uid),
             to_shell: in_w,
             from_shell: out_r,
             pending: Vec::new(),

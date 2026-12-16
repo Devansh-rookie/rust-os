@@ -13,11 +13,26 @@ pub struct Restarts {
     in_a_row: usize,
     /// When the running daemon said it was ready, if it has.
     ready_ms: Option<u64>,
+    /// A daemon has served with its files on the disk.
+    disk_worked: bool,
 }
 
 impl Restarts {
     pub fn ready(&mut self, now_ms: u64) {
         self.ready_ms = Some(now_ms);
+    }
+
+    /// The daemon that is ready has its files on the disk.
+    pub fn served_from_disk(&mut self) {
+        self.disk_worked = true;
+    }
+
+    /// Whether a daemon that says it cannot use the disk is the last one. It is when the disk has
+    /// never worked: the next daemon would find the same. A disk that has worked may only have
+    /// stalled, so there it is a failure like any other, retried as often as [Restarts::failed]
+    /// allows.
+    pub fn no_disk_is_final(&self) -> bool {
+        !self.disk_worked
     }
 
     /// The daemon ended, or could not be started: how long to wait before the next try, or None to
@@ -72,6 +87,30 @@ mod tests {
             assert_eq!(r.failed(now), Some(want));
         }
         assert_eq!(r.failed(now + 2 * STABLE_MS), None);
+    }
+
+    #[test]
+    fn a_disk_that_never_worked_is_not_tried_again() {
+        let mut r = Restarts::default();
+        assert!(r.no_disk_is_final());
+        // being ready is not enough: that daemon may have kept its files in memory
+        r.ready(0);
+        assert!(r.no_disk_is_final());
+    }
+
+    #[test]
+    fn a_disk_that_has_worked_is_tried_again_until_the_retries_are_used_up() {
+        let mut r = Restarts::default();
+        r.ready(0);
+        r.served_from_disk();
+        let mut now = 12_000;
+        // the daemon that served dies, and its successors report the disk as unusable
+        for want in DELAYS_MS {
+            assert_eq!(r.failed(now), Some(want));
+            assert!(!r.no_disk_is_final());
+            now += want + 1000;
+        }
+        assert_eq!(r.failed(now), None);
     }
 
     #[test]
