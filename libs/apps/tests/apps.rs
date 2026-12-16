@@ -425,8 +425,10 @@ fn a_save_of_several_chunks_writes_one_snapshot() {
 
 #[test]
 fn deleting_twice_does_not_delete_a_file_that_was_never_selected() {
-    let mut fs = Fake::default();
-    fs.dirs = vec!["/".into(), "/home".into(), "/home/alice".into()];
+    let mut fs = Fake {
+        dirs: vec!["/".into(), "/home".into(), "/home/alice".into()],
+        ..Fake::default()
+    };
     fs.files
         .insert("/home/alice/thesis.txt".into(), b"years".to_vec());
     fs.files.insert("/home/alice/z.txt".into(), b"z".to_vec());
