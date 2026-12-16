@@ -134,8 +134,9 @@ pub fn receiver_gone(ep: &Arc<Ep>, id: u32) {
     let d = sched::irq_save();
     let waiting: Vec<u32> = {
         let mut e = ep.lock();
-        // a receiver that only looked and gave up is not registered any more and changes nothing
-        if e.servers.contains(&id) {
+        // a receiver that only looked and gave up is not registered any more and changes nothing,
+        // unless senders have queued for it since: they would wait for ever
+        if e.servers.contains(&id) || !e.senders.is_empty() {
             e.served = true;
         }
         e.servers.retain(|&s| s != id);
