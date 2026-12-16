@@ -656,12 +656,9 @@ impl Server {
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
-                let ino = self
-                    .vfs
-                    .mkdir("/", self.path_arg(slot, path)?, 0o755)
-                    .map_err(fail)?;
+                let path = self.path_arg(slot, path)?;
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
+                    .mkdir_owned("/", path, 0o755, cred.uid(), cred.gid())
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
@@ -681,7 +678,7 @@ impl Server {
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Rename { from, to } => {
+            Request::Rename { from, to } | Request::RenameNew { from, to } => {
                 let cred = self.cred_of(slot)?;
                 let (from_parent, from_name) =
                     self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
@@ -696,6 +693,16 @@ impl Server {
                     if matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
                     }
+                }
+                // nothing else runs between this and the rename, so the name is still free then
+                if matches!(req, Request::RenameNew { .. })
+                    && self
+                        .vfs
+                        .entry_ino(to_parent, &to_name)
+                        .map_err(fail)?
+                        .is_some()
+                {
+                    return Err(Reply::err(EEXIST));
                 }
                 self.check_rename_depth((from_parent, &from_name), (to_parent, &to_name))?;
                 self.vfs
@@ -801,11 +808,10 @@ impl Server {
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;
-                let ino = self.vfs.create_file("/", path, 0o644).map_err(fail)?;
+                let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
-                    .map_err(fail)?;
-                ino
+                    .create_file_owned("/", path, mode, cred.uid(), cred.gid())
+                    .map_err(fail)?
             }
             Err(e) => return Err(fail(e)),
         };

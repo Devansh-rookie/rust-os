@@ -7,8 +7,6 @@ use crate::{CHUNK, E, ESRCH, Res, Sys, errmsg};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
-/// Most directory entries `ls` will list in one directory.
-const LS_MAX: usize = 4096;
 /// Longest line grep, head and tail will hold in memory.
 const LINE_MAX: usize = 64 * 1024;
 /// Most bytes tail keeps of the input.
@@ -365,20 +363,6 @@ fn perm(mode: u16) -> String {
     s
 }
 
-fn list_dir<S: Sys>(cx: &mut Cx<'_, S>, path: &str) -> Result<Vec<String>, E> {
-    let mut names = Vec::new();
-    let mut i = 0u32;
-    while let Some(n) = cx.sys.read_dir(path, i)? {
-        if names.len() >= LS_MAX {
-            return Err(ENOSPC);
-        }
-        names.push(n);
-        i += 1;
-    }
-    names.sort();
-    Ok(names)
-}
-
 fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (flags, rest) = parse_opts!(cx, "ls", args, "l");
     let long = flags.contains(&'l');
@@ -413,41 +397,34 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 }
                 cx.put_str(&format!("{t}:\n"));
             }
-            match list_dir(cx, &p) {
-                Err(e) => {
-                    let msg = if e == ENOSPC {
-                        format!("more than {LS_MAX} entries")
-                    } else {
-                        String::from(errmsg(e))
-                    };
-                    cx.err("ls", &format!("{t}: {msg}"));
-                    status = 1;
-                }
-                Ok(names) => {
-                    for n in names {
-                        let line = if long {
-                            let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
-                            match child {
-                                Ok(s) => format!(
-                                    "{}{} {:>8} {n}\n",
-                                    s.kind as char,
-                                    perm(s.mode),
-                                    s.size
-                                ),
-                                Err(e) => {
-                                    cx.err_path("ls", &n, e);
-                                    status = 1;
-                                    continue;
-                                }
-                            }
-                        } else {
-                            format!("{n}\n")
-                        };
-                        if !cx.put_str(&line) {
-                            ok = false;
-                            break;
+            // the file service lists names in order, so each is printed as it arrives: a whole
+            // directory's names do not fit in a utility's heap
+            for index in 0u32.. {
+                let n = match cx.sys.read_dir(&p, index) {
+                    Ok(Some(n)) => n,
+                    Ok(None) => break,
+                    Err(e) => {
+                        cx.err_path("ls", t, e);
+                        status = 1;
+                        break;
+                    }
+                };
+                let line = if long {
+                    let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
+                    match child {
+                        Ok(s) => format!("{}{} {:>8} {n}\n", s.kind as char, perm(s.mode), s.size),
+                        Err(e) => {
+                            cx.err_path("ls", &n, e);
+                            status = 1;
+                            continue;
                         }
                     }
+                } else {
+                    format!("{n}\n")
+                };
+                if !cx.put_str(&line) {
+                    ok = false;
+                    break;
                 }
             }
         }
@@ -538,7 +515,7 @@ fn create_temp<S: Sys>(cx: &mut Cx<'_, S>, to: &str) -> Res<(String, S::File)> {
         } else {
             format!("{dir}.cp~{i:x}")
         };
-        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL) {
+        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
             Ok(f) => return Ok((path, f)),
             Err(EEXIST) => {}
             Err(e) => return Err(e),
@@ -586,17 +563,25 @@ fn replace_file<S: Sys>(
     res
 }
 
-/// Copies one file. A target that existed is untouched if the copy fails, and one that did not
-/// exist does not exist afterwards.
-fn copy_file<S: Sys>(cx: &mut Cx<'_, S>, from: &str, to: &str) -> Result<(), CopyErr> {
+/// Copies one file, whose mode is `src_mode`. A target that existed is untouched if the copy
+/// fails, and one that did not exist does not exist afterwards.
+fn copy_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    from: &str,
+    to: &str,
+    src_mode: u16,
+) -> Result<(), CopyErr> {
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
         Ok(st) => replace_file(cx, &src, to, st.mode),
-        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL) {
-            Ok(dst) => copy_into(cx, &src, dst).inspect_err(|_| {
-                let _ = cx.sys.unlink(to);
-            }),
+        // private until it is complete, then readable by whoever could read the source
+        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
+            Ok(dst) => copy_into(cx, &src, dst)
+                .and_then(|()| cx.sys.chmod(to, src_mode & 0o755).map_err(CopyErr::Target))
+                .inspect_err(|_| {
+                    let _ = cx.sys.unlink(to);
+                }),
             Err(e) => Err(CopyErr::Target(e)),
         },
         Err(e) => Err(CopyErr::Target(e)),
@@ -654,7 +639,7 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 2;
     };
     for (arg, from, to) in jobs {
-        match cx.sys.stat(&from) {
+        let mode = match cx.sys.stat(&from) {
             Ok(s) if s.kind == b'd' => {
                 cx.err(
                     "cp",
@@ -663,19 +648,19 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 ok = false;
                 continue;
             }
-            Ok(_) => {}
+            Ok(s) => s.mode,
             Err(e) => {
                 cx.err_path("cp", &arg, e);
                 ok = false;
                 continue;
             }
-        }
+        };
         if from == to {
             cx.err("cp", &format!("{arg}: source and target are the same file"));
             ok = false;
             continue;
         }
-        if let Err(why) = copy_file(cx, &from, &to) {
+        if let Err(why) = copy_file(cx, &from, &to, mode) {
             match why {
                 CopyErr::Source(e) => cx.err_path("cp", &arg, e),
                 CopyErr::Target(e) => cx.err_path("cp", &to, e),

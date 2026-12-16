@@ -11,7 +11,6 @@ pub struct FsError(pub i32);
 
 pub type Res<T> = Result<T, FsError>;
 
-const CALL_TIMEOUT_MS: u64 = 2000;
 /// Errors that come from encoding a request locally.
 const E_ENCODE: i32 = EINVAL;
 
@@ -119,6 +118,10 @@ impl Fs {
     }
     pub fn rename(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
+    }
+    /// Like [Fs::rename], but EEXIST instead of replacing anything at `to`.
+    pub fn rename_new(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::RenameNew { from, to }).map(|_| ())
     }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())

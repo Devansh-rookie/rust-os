@@ -25,9 +25,67 @@ fn err<T>(r: Res<T>) -> i32 {
     }
 }
 
+/// One raw request on handle 0 with its answer from `reply`; the capability `xfer` goes with it.
+fn raw(reply: u64, req: Request, xfer: u64, code: u64) -> i32 {
+    let mut m = [0u8; MAX_MSG];
+    let n = req.encode(&mut m).unwrap_or_else(|_| exit(code));
+    check(send_timeout(0, &m[..n], xfer, 2000) == 0, code);
+    answer(reply, code)
+}
+
+fn answer(reply: u64, code: u64) -> i32 {
+    let mut b = [0u8; MAX_MSG];
+    let (n, _) = recv_timeout(reply, &mut b, 2000);
+    check(n >= 0, code);
+    Reply::decode(&b[..n as usize])
+        .unwrap_or_else(|_| exit(code))
+        .status
+}
+
+/// What the file service is told about a transfer buffer is only a claim of the client's: an
+/// object of another size, or a capability that does not allow writing, must be refused (mapped
+/// as declared, either would fault the service and end it for every client).
+fn hostile_attachments() {
+    let reply = ep_create();
+    check(reply >= 0, 50);
+    let reply = reply as u64;
+    let tx = cap_derive(reply, R_SEND | R_GRANT);
+    check(tx >= 0, 51);
+    check(raw(reply, Request::AttachReply, tx as u64, 52) == OK, 53);
+    cap_close(tx as u64);
+    let cases = [
+        (1, R_MAP | R_WRITE | R_GRANT, 54),
+        (BUF_PAGES as u64 + 1, R_MAP | R_WRITE | R_GRANT, 55),
+        (BUF_PAGES as u64, R_MAP | R_GRANT, 56),
+    ];
+    for (pages, rights, code) in cases {
+        let shm = shm_create(pages);
+        check(shm >= 0, code);
+        let tx = cap_derive(shm as u64, rights);
+        check(tx >= 0, code);
+        let claim = Request::AttachShm {
+            pages: BUF_PAGES as u32,
+        };
+        check(raw(reply, claim, tx as u64, code) == EINVAL, code);
+        cap_close(tx as u64);
+        cap_close(shm as u64);
+    }
+    // a client that is alive but gets to its receive late (preempted, a loaded machine) still gets
+    // its answer: it waits CALL_TIMEOUT_MS for one, so the service must not give up on it sooner
+    let mut m = [0u8; MAX_MSG];
+    let n = Request::Whoami.encode(&mut m).unwrap_or_else(|_| exit(57));
+    check(send_timeout(0, &m[..n], NO_CAP, 2000) == 0, 57);
+    sleep_ms(600);
+    check(answer(reply, 58) == EPROTO, 59); // not attached to a buffer yet
+    cap_close(reply);
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
+    hostile_attachments();
+    print("vfs-client: misdeclared transfer buffers refused\n");
+    // the same session, attached properly, still works
     let fs = match Fs::connect(0) {
         Ok(f) => f,
         Err(_) => exit(10),

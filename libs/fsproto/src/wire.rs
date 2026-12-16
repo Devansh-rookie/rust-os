@@ -2,6 +2,9 @@
 //! or non-UTF-8 strings and strings containing NUL are errors, never panics or silent repairs.
 
 pub const MAX_MSG: usize = 256;
+/// How long a client waits for the service to take its request, and then for the answer. The
+/// service must not take a client for dead before this has passed.
+pub const CALL_TIMEOUT_MS: u64 = 2000;
 /// Longest path or name. Two of them (rename) plus framing must fit in one message.
 pub const MAX_PATH: usize = 120;
 const _: () = assert!(2 * (1 + MAX_PATH) < MAX_MSG);
@@ -15,7 +18,10 @@ pub const O_CREATE: u32 = 4;
 pub const O_TRUNC: u32 = 8;
 pub const O_APPEND: u32 = 16;
 pub const O_EXCL: u32 = 32;
-const O_ALL: u32 = 63;
+/// A file this open creates gets mode 0600 instead of 0644: nobody else can open it before its
+/// creator has decided who may read it. No effect on a file that exists.
+pub const O_PRIVATE: u32 = 64;
+const O_ALL: u32 = 127;
 
 pub const OK: i32 = 0;
 /// ReadDir: no entry at that index.
@@ -110,6 +116,11 @@ pub enum Request<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// Rename that refuses (EEXIST) to replace anything: `to` must not exist.
+    RenameNew {
+        from: &'a str,
+        to: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -187,6 +198,7 @@ impl Request<'_> {
             | Request::Unlink { .. }
             | Request::Rmdir { .. }
             | Request::Rename { .. }
+            | Request::RenameNew { .. }
             | Request::Chmod { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
@@ -230,6 +242,7 @@ const OP_UNBIND: u8 = 20;
 const OP_DELEGATE: u8 = 21;
 const OP_REVOKE: u8 = 22;
 const OP_BIND_CONFINED: u8 = 23;
+const OP_RENAME_NEW: u8 = 24;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -415,6 +428,11 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::RenameNew { from, to } => {
+                o.put(&[OP_RENAME_NEW])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -507,6 +525,10 @@ impl<'a> Request<'a> {
             OP_UNLINK => Request::Unlink { path: i.str()? },
             OP_RMDIR => Request::Rmdir { path: i.str()? },
             OP_RENAME => Request::Rename {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_RENAME_NEW => Request::RenameNew {
                 from: i.str()?,
                 to: i.str()?,
             },
@@ -683,8 +705,12 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 30] {
+    fn all() -> [Request<'static>; 31] {
         [
+            Request::RenameNew {
+                from: "/a",
+                to: "/b",
+            },
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
             Request::Open {
@@ -851,7 +877,7 @@ mod tests {
         let mut b = [0u8; MAX_MSG];
         assert_eq!(
             Request::Open {
-                flags: 64,
+                flags: 128,
                 path: "/"
             }
             .encode(&mut b)
@@ -859,7 +885,7 @@ mod tests {
             Some(WireError::BadFlags)
         );
         assert_eq!(
-            Request::decode(&[OP_OPEN, 64, 0, 0, 0, 1, b'/']).err(),
+            Request::decode(&[OP_OPEN, 128, 0, 0, 0, 1, b'/']).err(),
             Some(WireError::BadFlags)
         );
     }

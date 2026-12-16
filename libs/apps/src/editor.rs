@@ -2,13 +2,16 @@
 use crate::xfer::{Loader, MAX_FILE, Saver, Step, XferError};
 use alloc::{format, string::String, vec, vec::Vec};
 use deskproto::{FsRep, FsReq, MAX_PATH};
-use fsproto::wire::ENOENT;
+use fsproto::wire::{EEXIST, ENAMETOOLONG};
 
 /// Longest line in characters (the window scrolls sideways).
 pub const MAX_LINE: usize = 400;
 
 /// How many names a new document tries before it gives up: `untitled.txt`, `untitled-2.txt`, ...
 const MAX_NAMES: u32 = 100;
+
+/// How many names a save tries for its temporary file (saves that were cut off leave theirs behind).
+const MAX_TEMPS: usize = 100;
 
 #[derive(Debug)]
 enum Io {
@@ -19,20 +22,42 @@ enum Io {
         path: String,
         loader: Loader,
     },
-    /// Asking whether `path`, candidate number `n` for a new document, is free. `data` is the
-    /// snapshot to save and `edits` the edit count it was taken at.
-    Naming {
-        path: String,
-        n: u32,
-        data: Vec<u8>,
-        edits: u64,
-    },
-    /// Writing a snapshot, taken at edit count `edits`, to `path`.
+    /// Saving a snapshot, taken at edit count `edits`, as `path` (for a new document: candidate
+    /// number `n`). It is written to the new file `temp` beside it and renamed once it is all
+    /// there, so a failure or a power cut on the way leaves what `path` names as it was.
     Saving {
         path: String,
-        saver: Saver,
+        n: u32,
+        temp: String,
         edits: u64,
+        phase: Phase,
     },
+}
+
+#[derive(Debug)]
+enum Phase {
+    /// Asking for `temp` to be created, the `tried`-th name for it.
+    Creating {
+        tried: usize,
+        data: Vec<u8>,
+    },
+    Writing(Saver),
+    /// Asking for `temp` to be given its real name.
+    Committing,
+    /// Removing `temp` after the save failed for this reason.
+    Cleaning(XferError),
+}
+
+/// The `k`-th name to try for the temporary file of a save to `path`, if there is one that fits.
+fn temp_name(path: &str, k: usize) -> Option<String> {
+    let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+    let room = MAX_PATH.checked_sub(dir.len())?;
+    if room >= 8 {
+        return (k < MAX_TEMPS).then(|| format!("{dir}.save~{k:02}"));
+    }
+    // a path this close to the length limit leaves room for a very short name only
+    let c = "0123456789~#%+=@".chars().nth(k).filter(|_| room > 0)?;
+    Some(format!("{dir}{c}"))
 }
 
 /// The `n`-th name to try for a new document suggested as `path`: the path itself, then
@@ -138,9 +163,9 @@ impl Editor {
     }
 
     /// Whether ending the session now would lose text: it has unsaved changes, or a save has not
-    /// finished (which leaves the file cut short even when the text was not changed).
+    /// finished (the file still has its old contents then, or does not exist).
     pub fn unsaved(&self) -> bool {
-        self.dirty || matches!(self.io, Io::Naming { .. } | Io::Saving { .. })
+        self.dirty || matches!(self.io, Io::Saving { .. })
     }
 
     /// The transfer in flight will never be answered (the session ended). The text stays.
@@ -186,66 +211,115 @@ impl Editor {
             return Err(XferError::Protocol);
         }
         let data = self.text().into_bytes();
-        let edits = self.edits;
         let path = self.path.clone();
-        if !self.untitled {
-            return self.start_saver(path, data, edits);
-        }
-        if data.len() > MAX_FILE {
-            self.status = XferError::TooLarge.message();
-            return Err(XferError::TooLarge);
-        }
+        let temp = match temp_name(&path, 0) {
+            _ if data.len() > MAX_FILE => Err(XferError::TooLarge),
+            Some(t) => Ok(t),
+            None => Err(XferError::Fs(ENAMETOOLONG)),
+        };
+        let temp = temp.inspect_err(|e| self.status = e.message())?;
         self.status = format!("Saving {path}...");
-        let r = FsReq::Stat { path: path.clone() };
-        self.io = Io::Naming {
+        let r = FsReq::Create { path: temp.clone() };
+        self.io = Io::Saving {
             path,
             n: 1,
-            data,
-            edits,
+            temp,
+            edits: self.edits,
+            phase: Phase::Creating { tried: 0, data },
         };
         Ok(r)
     }
 
-    fn start_saver(&mut self, path: String, data: Vec<u8>, edits: u64) -> Result<FsReq, XferError> {
-        let (saver, r) = Saver::start(&path, data).inspect_err(|e| {
-            self.status = e.message();
-        })?;
-        self.status = format!("Saving {path}...");
-        self.io = Io::Saving { path, saver, edits };
-        Ok(r)
+    fn not_saved(&mut self, why: XferError) -> Option<FsReq> {
+        self.status = format!("Not saved: {}", why.message());
+        None
     }
 
-    /// The answer to "is candidate `n` taken?" for a new document.
-    fn named(
+    /// One answer of the file service during a save; returns the next request, if any.
+    fn save_step(
         &mut self,
         rep: FsRep,
-        path: String,
-        n: u32,
-        data: Vec<u8>,
+        mut path: String,
+        mut n: u32,
+        mut temp: String,
         edits: u64,
+        phase: Phase,
     ) -> Option<FsReq> {
-        let why = match rep {
-            FsRep::Err(ENOENT) => return self.start_saver(path, data, edits).ok(),
-            FsRep::Stat { .. } if n < MAX_NAMES => {
-                let next = numbered(&self.path, n + 1);
-                if next.len() <= MAX_PATH {
-                    let r = FsReq::Stat { path: next.clone() };
-                    self.io = Io::Naming {
-                        path: next,
-                        n: n + 1,
-                        data,
-                        edits,
+        let (phase, r) = match phase {
+            Phase::Creating { tried, data } => match rep {
+                FsRep::Done => match Saver::start(&temp, data) {
+                    Ok((saver, r)) => (Phase::Writing(saver), r),
+                    Err(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+                },
+                FsRep::Err(EEXIST) => {
+                    let Some(next) = temp_name(&path, tried + 1) else {
+                        return self.not_saved(XferError::Fs(EEXIST));
                     };
-                    return Some(r);
+                    temp = next;
+                    let r = FsReq::Create { path: temp.clone() };
+                    let tried = tried + 1;
+                    (Phase::Creating { tried, data }, r)
                 }
-                XferError::Fs(fsproto::wire::ENAMETOOLONG).message()
+                FsRep::Err(e) => return self.not_saved(XferError::Fs(e)),
+                _ => return self.not_saved(XferError::Protocol),
+            },
+            Phase::Writing(mut saver) => match saver.reply(rep) {
+                Step::Request(r) => (Phase::Writing(saver), r),
+                Step::Done(()) => (
+                    Phase::Committing,
+                    FsReq::Commit {
+                        from: temp.clone(),
+                        to: path.clone(),
+                        replace: !self.untitled,
+                    },
+                ),
+                Step::Failed(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+            },
+            Phase::Committing => {
+                let why = match rep {
+                    FsRep::Done => {
+                        self.dirty = self.edits != edits;
+                        self.status = if self.dirty {
+                            format!("Saved {path}, without the changes made since")
+                        } else {
+                            format!("Saved {path}")
+                        };
+                        self.path = path;
+                        self.untitled = false;
+                        return None;
+                    }
+                    FsRep::Err(e) => XferError::Fs(e),
+                    _ => XferError::Protocol,
+                };
+                let next = numbered(&self.path, n + 1);
+                if why == XferError::Fs(EEXIST)
+                    && self.untitled
+                    && n < MAX_NAMES
+                    && next.len() <= MAX_PATH
+                {
+                    // the name is somebody's: the finished file takes the next one
+                    (path, n) = (next, n + 1);
+                    let r = FsReq::Commit {
+                        from: temp.clone(),
+                        to: path.clone(),
+                        replace: false,
+                    };
+                    (Phase::Committing, r)
+                } else {
+                    (Phase::Cleaning(why), FsReq::Remove { path: temp.clone() })
+                }
             }
-            FsRep::Stat { .. } => XferError::Fs(fsproto::wire::EEXIST).message(),
-            FsRep::Err(e) => XferError::Fs(e).message(),
-            _ => XferError::Protocol.message(),
+            // whether or not the temporary file could be removed, the first failure is the news
+            Phase::Cleaning(why) => return self.not_saved(why),
         };
-        self.status = format!("Not saved: {why}");
-        None
+        self.io = Io::Saving {
+            path,
+            n,
+            temp,
+            edits,
+            phase,
+        };
+        Some(r)
     }
 
     /// Handles the file service's reply; returns the next request of the transfer, if any.
@@ -273,40 +347,13 @@ impl Editor {
                     None
                 }
             },
-            Io::Naming {
-                path,
-                n,
-                data,
-                edits,
-            } => self.named(rep, path, n, data, edits),
             Io::Saving {
                 path,
-                mut saver,
+                n,
+                temp,
                 edits,
-            } => match saver.reply(rep) {
-                Step::Request(r) => {
-                    // the first chunk is in: the file is this document's now
-                    self.path = path.clone();
-                    self.untitled = false;
-                    self.io = Io::Saving { path, saver, edits };
-                    Some(r)
-                }
-                Step::Done(()) => {
-                    self.dirty = self.edits != edits;
-                    self.status = if self.dirty {
-                        format!("Saved {path}, without the changes made since")
-                    } else {
-                        format!("Saved {path}")
-                    };
-                    self.path = path;
-                    self.untitled = false;
-                    None
-                }
-                Step::Failed(e) => {
-                    self.status = format!("Not saved: {}", e.message());
-                    None
-                }
-            },
+                phase,
+            } => self.save_step(rep, path, n, temp, edits, phase),
         }
     }
 

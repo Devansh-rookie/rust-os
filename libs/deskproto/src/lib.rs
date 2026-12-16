@@ -64,6 +64,18 @@ pub enum FsReq {
     Remove {
         path: String,
     },
+    /// Creates an empty file only its owner can read, refusing (EEXIST) if the name is taken.
+    Create {
+        path: String,
+    },
+    /// Renames the finished file `from` to `to` in one step. With `replace` a file at `to` is
+    /// replaced, its mode and owner staying as they were (and nothing happens if it may not be
+    /// written); without it anything at `to` is EEXIST.
+    Commit {
+        from: String,
+        to: String,
+        replace: bool,
+    },
 }
 
 /// What the file service answered.
@@ -254,6 +266,16 @@ impl FsReq {
                 w.u8(6);
                 w.str(path);
             }
+            FsReq::Create { path } => {
+                w.u8(7);
+                w.str(path);
+            }
+            FsReq::Commit { from, to, replace } => {
+                w.u8(8);
+                w.str(from);
+                w.str(to);
+                w.u8(*replace as u8);
+            }
         }
     }
 
@@ -291,6 +313,16 @@ impl FsReq {
             }
             5 => FsReq::Mkdir { path: r.path()? },
             6 => FsReq::Remove { path: r.path()? },
+            7 => FsReq::Create { path: r.path()? },
+            8 => FsReq::Commit {
+                from: r.path()?,
+                to: r.path()?,
+                replace: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                },
+            },
             _ => return Err(ProtoError::Malformed),
         })
     }
@@ -590,6 +622,26 @@ mod tests {
             ToDeskd::Fs {
                 id: 12,
                 req: FsReq::Remove { path: p() },
+            },
+            ToDeskd::Fs {
+                id: 13,
+                req: FsReq::Create { path: p() },
+            },
+            ToDeskd::Fs {
+                id: 14,
+                req: FsReq::Commit {
+                    from: "/home/alice/.save~00".into(),
+                    to: p(),
+                    replace: true,
+                },
+            },
+            ToDeskd::Fs {
+                id: 15,
+                req: FsReq::Commit {
+                    from: "/".repeat(MAX_PATH),
+                    to: "/".repeat(MAX_PATH),
+                    replace: false,
+                },
             },
         ]
     }

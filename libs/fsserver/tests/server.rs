@@ -620,3 +620,37 @@ fn a_non_root_user_gets_a_refusal_too() {
     }
     assert!(s.vfs().exists("/", "/etc") && s.vfs().exists("/", "/tmp"));
 }
+
+#[test]
+fn a_private_create_is_readable_by_its_owner_only() {
+    let mut t = T::new();
+    let mode =
+        |t: &mut T, path: &str| StatInfo::from_reply(&t.call(A, Request::Stat { path })).mode;
+    t.open(A, "/p", O_WRITE | O_CREATE | O_EXCL | O_PRIVATE);
+    assert_eq!(mode(&mut t, "/p"), 0o600);
+    t.open(A, "/q", O_WRITE | O_CREATE);
+    assert_eq!(mode(&mut t, "/q"), 0o644);
+    // only a file the open creates
+    t.open(A, "/q", O_WRITE | O_CREATE | O_PRIVATE);
+    assert_eq!(mode(&mut t, "/q"), 0o644);
+}
+
+#[test]
+fn rename_new_never_replaces_anything() {
+    let mut t = T::new();
+    let h = t.open(A, "/tmp-file", O_WRITE | O_CREATE);
+    assert_eq!(t.put(A, h, 0, b"new").a, 3);
+    let h = t.open(A, "/taken", O_READ | O_WRITE | O_CREATE);
+    assert_eq!(t.put(A, h, 0, b"keep me").a, 7);
+    assert_eq!(t.call(A, Request::Mkdir { path: "/dir" }).status, OK);
+    let (from, to) = ("/tmp-file", "/taken");
+    assert_eq!(t.call(A, Request::RenameNew { from, to }).status, EEXIST);
+    assert_eq!(t.get(A, h, 0, 100), b"keep me");
+    let to = "/dir";
+    assert_eq!(t.call(A, Request::RenameNew { from, to }).status, EEXIST);
+    let to = "/free";
+    assert_eq!(t.call(A, Request::RenameNew { from, to }).status, OK);
+    assert_eq!(t.call(A, Request::Stat { path: from }).status, ENOENT);
+    let h = t.open(A, "/free", O_READ);
+    assert_eq!(t.get(A, h, 0, 100), b"new");
+}

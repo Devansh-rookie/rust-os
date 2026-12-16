@@ -1378,3 +1378,48 @@ fn cp_over_ones_own_file_keeps_mode_owner_and_group() {
         assert_eq!(t.out("ls /d"), "dst\nsrc\n");
     }
 }
+
+#[test]
+fn ls_lists_a_directory_of_any_size() {
+    // names are printed as they are read: collecting them ran the utility out of its heap
+    let mut t = T::new();
+    t.sys.server.vfs_mut().metadata_capacity = 4 << 20;
+    t.out("mkdir /many");
+    let mut want = String::new();
+    for i in 0..5000 {
+        let name = format!("f{i:04}");
+        let path = format!("/many/{name}");
+        t.sys
+            .server
+            .vfs_mut()
+            .create_file("/", &path, 0o644)
+            .unwrap();
+        want += &name;
+        want.push('\n');
+    }
+    assert!(
+        t.out("ls /many") == want,
+        "the listing is incomplete or out of order"
+    );
+}
+
+#[test]
+fn cp_to_a_new_name_keeps_the_mode_of_the_source() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", b"contents");
+    // group and others never get write permission they did not ask for by chmod
+    for (mode, want) in [
+        (0o600, 0o600),
+        (0o644, 0o644),
+        (0o400, 0o400),
+        (0o750, 0o750),
+        (0o666, 0o644),
+    ] {
+        t.chmod("/src", mode);
+        t.out("cp /src /d/new");
+        assert_eq!(t.file("/d/new"), b"contents");
+        assert_eq!(t.sys.stat("/d/new").unwrap().mode, want, "{mode:o}");
+        t.out("rm /d/new");
+    }
+}

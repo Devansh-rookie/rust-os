@@ -3,13 +3,15 @@ use apps::editor::Editor;
 use apps::files::{Act, Files, join, parent};
 use apps::xfer::MAX_FILE;
 use deskproto::{FsRep, FsReq, MAX_DATA};
-use fsproto::wire::{EACCES, ENOENT};
+use fsproto::wire::{EACCES, EEXIST, ENOENT, ENOSPC};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 struct Fake {
     files: BTreeMap<String, Vec<u8>>,
     dirs: Vec<String>,
+    /// Bytes that can still be written before the disk is full (None: no end).
+    room: Option<usize>,
 }
 
 impl Fake {
@@ -78,6 +80,12 @@ impl Fake {
                 if path.ends_with("/secret") {
                     return FsRep::Err(EACCES);
                 }
+                if let Some(left) = &mut self.room {
+                    let Some(rest) = left.checked_sub(data.len()) else {
+                        return FsRep::Err(ENOSPC);
+                    };
+                    *left = rest;
+                }
                 let f = self.files.entry(path).or_default();
                 if truncate {
                     f.clear();
@@ -102,6 +110,26 @@ impl Fake {
                 } else {
                     FsRep::Err(ENOENT)
                 }
+            }
+            FsReq::Create { path } => {
+                if self.files.contains_key(&path) || self.dirs.contains(&path) {
+                    return FsRep::Err(EEXIST);
+                }
+                self.files.insert(path, Vec::new());
+                FsRep::Done
+            }
+            FsReq::Commit { from, to, replace } => {
+                if to.ends_with("/secret") {
+                    return FsRep::Err(EACCES);
+                }
+                if !replace && (self.files.contains_key(&to) || self.dirs.contains(&to)) {
+                    return FsRep::Err(EEXIST);
+                }
+                let Some(data) = self.files.remove(&from) else {
+                    return FsRep::Err(ENOENT);
+                };
+                self.files.insert(to, data);
+                FsRep::Done
             }
         }
     }
@@ -414,9 +442,11 @@ fn a_save_of_several_chunks_writes_one_snapshot() {
     let mut e = Editor::new("/home/alice/t.txt");
     let text: String = (0..30).map(|_| format!("{}\n", "y".repeat(100))).collect();
     e.set_text(text.as_bytes()).unwrap();
-    let r = e.save().unwrap();
-    let rep = fs.serve(r);
-    let second = e.reply(rep).expect("a second chunk");
+    let mut second = e.save().unwrap();
+    while !matches!(second, FsReq::Write { offset: 1.., .. }) {
+        let rep = fs.serve(second);
+        second = e.reply(rep).expect("a second chunk");
+    }
     assert!(e.type_char('!'));
     run_editor(&mut fs, &mut e, second);
     assert_eq!(fs.files["/home/alice/t.txt"], text.as_bytes());
@@ -462,4 +492,119 @@ fn a_selection_that_vanished_behind_our_back_is_dropped() {
     let r = f.refresh();
     run_files(&mut fs, &mut f, r);
     assert_eq!(f.sel, None);
+}
+
+// ---- regressions: a save never leaves half a file, and never takes a name that is in use ----
+
+fn long_text(c: char) -> String {
+    (0..30)
+        .map(|_| format!("{}\n", c.to_string().repeat(100)))
+        .collect()
+}
+
+#[test]
+fn a_save_that_runs_out_of_space_leaves_the_old_contents() {
+    let text = long_text('n');
+    for room in [0, 1, MAX_DATA, 3 * MAX_DATA] {
+        let mut fs = Fake::new();
+        let before = fs.names("/home/alice");
+        let mut e = Editor::new("/x");
+        let r = e.open("/home/alice/a.txt");
+        run_editor(&mut fs, &mut e, r);
+        e.set_text(text.as_bytes()).unwrap();
+        e.type_char('!');
+        fs.room = Some(room);
+        let r = e.save().unwrap();
+        run_editor(&mut fs, &mut e, r);
+        assert_eq!(
+            fs.files["/home/alice/a.txt"], b"hello\nworld\n",
+            "room for {room}"
+        );
+        assert!(e.dirty && !e.busy());
+        assert!(e.status.contains("no space"), "{}", e.status);
+        assert_eq!(fs.names("/home/alice"), before, "nothing is left behind");
+    }
+}
+
+#[test]
+fn a_save_cut_off_after_any_request_leaves_the_old_or_the_new_contents() {
+    let text = long_text('n');
+    for answered in 0.. {
+        let mut fs = Fake::new();
+        let mut e = Editor::new("/x");
+        let r = e.open("/home/alice/a.txt");
+        run_editor(&mut fs, &mut e, r);
+        e.set_text(text.as_bytes()).unwrap();
+        let mut next = Some(e.save().unwrap());
+        for _ in 0..answered {
+            let Some(r) = next.take() else { break };
+            let rep = fs.serve(r);
+            next = e.reply(rep);
+        }
+        let now = &fs.files["/home/alice/a.txt"];
+        assert!(
+            now == b"hello\nworld\n" || now == text.as_bytes(),
+            "half a file after {answered} requests ({} bytes)",
+            now.len()
+        );
+        if next.is_none() {
+            assert_eq!(now, text.as_bytes());
+            break;
+        }
+        assert!(answered < 100, "the save does not end");
+    }
+}
+
+#[test]
+fn what_an_interrupted_save_left_behind_does_not_stop_the_next_one() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/home/alice/t.txt");
+    e.set_text(long_text('a').as_bytes()).unwrap();
+    let r = e.save().unwrap();
+    let rep = fs.serve(r);
+    assert!(e.reply(rep).is_some());
+    e.interrupted();
+    assert!(!e.busy());
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(
+        fs.files["/home/alice/t.txt"],
+        long_text('a').as_bytes(),
+        "{}",
+        e.status
+    );
+}
+
+#[test]
+fn a_file_that_appears_while_a_new_document_is_being_saved_is_not_replaced() {
+    // the other program gets in after each request of the save in turn
+    for before in 1.. {
+        let mut fs = Fake::new();
+        let taken = "/home/alice/untitled.txt";
+        let mut e = Editor::untitled(taken);
+        e.type_char('m');
+        let mut next = Some(e.save().unwrap());
+        let mut served = 0;
+        let mut theirs = false;
+        while let Some(r) = next {
+            if served == before && !fs.files.contains_key(taken) {
+                fs.files.insert(taken.into(), b"theirs".to_vec());
+                theirs = true;
+            }
+            let rep = fs.serve(r);
+            served += 1;
+            next = e.reply(rep);
+        }
+        if !theirs {
+            assert!(before > 1, "the save took no requests");
+            break;
+        }
+        assert_eq!(
+            fs.files[taken], b"theirs",
+            "replaced after {before} requests"
+        );
+        assert_eq!(e.path, "/home/alice/untitled-2.txt");
+        assert_eq!(fs.files["/home/alice/untitled-2.txt"], b"m");
+        assert!(!e.dirty, "{}", e.status);
+    }
 }

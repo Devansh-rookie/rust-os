@@ -32,9 +32,10 @@ const HEAP_SIZE: usize = 6 * 1024 * 1024;
 const FS_CAPACITY: usize = 1024 * 1024;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
-/// How long a client has to take a reply before it is treated as dead. Nobody waits for it in the
-/// meantime (see [Outbox]).
-const REPLY_TIMEOUT_MS: u64 = 200;
+/// How long a client has to take a reply before it is treated as dead: as long as the client itself
+/// waits for it, so one that is alive but slow to get to its receive is not dropped. Nobody waits
+/// for a session's client in the meantime (see [Outbox]).
+const REPLY_TIMEOUT_MS: u64 = CALL_TIMEOUT_MS;
 /// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
 const MAX_REFUSALS: usize = 4;
 
@@ -233,15 +234,20 @@ fn settle(
     outbox: &mut Outbox<Owed>,
     key: usize,
     o: Owed,
-    taken: bool,
+    // what the last attempt to hand the answer over came to; nothing is sent from here
+    outcome: Sent,
 ) {
     if key >= MAX_SESSIONS {
         cap_close(o.to as u64); // a refusal: there is no session behind it
         return;
     }
-    if !taken {
+    if outcome != Sent::Taken {
         // the client is gone or stuck: forget it and release what it held open
-        print("vfsd: client unresponsive, dropping session\n");
+        print(if outcome == Sent::Gone {
+            "vfsd: client exited before taking its answer, dropping session\n"
+        } else {
+            "vfsd: client unresponsive, dropping session\n"
+        });
         if let Some(child) = o.delegated {
             let _ = server.revoke(o.badge, child);
         }
@@ -282,8 +288,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut outbox: Outbox<Owed> = Outbox::new();
     let mut buf = [0u8; 256];
     loop {
-        if let Some((key, o, taken)) = outbox.turn(uptime_ms(), try_reply) {
-            settle(&mut server, &mut links, &mut outbox, key, o, taken);
+        let mut outcome = Sent::Waiting;
+        let settled = outbox.turn(uptime_ms(), |o| {
+            outcome = try_reply(o);
+            outcome
+        });
+        if let Some((key, o, _)) = settled {
+            settle(&mut server, &mut links, &mut outbox, key, o, outcome);
         }
         // with answers still to deliver, only look for a request (one tick at most)
         let wait = if outbox.is_empty() { FOREVER } else { 0 };
@@ -329,14 +340,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     };
                     match try_reply(&o) {
                         Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
-                        sent => settle(
-                            &mut server,
-                            &mut links,
-                            &mut outbox,
-                            slot,
-                            o,
-                            sent == Sent::Taken,
-                        ),
+                        sent => settle(&mut server, &mut links, &mut outbox, slot, o, sent),
                     }
                 }
                 continue;
@@ -346,7 +350,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             // a client waits for each answer before it asks again. One that did not has given up
             // on the answer: attaching a new reply endpoint is fine, anything else ends the session.
             let reattach = matches!(req, Request::AttachReply);
-            settle(&mut server, &mut links, &mut outbox, slot, old, reattach);
+            let outcome = if reattach { Sent::Taken } else { Sent::Waiting };
+            settle(&mut server, &mut links, &mut outbox, slot, old, outcome);
             if !reattach {
                 if cap >= 0 {
                     cap_close(cap as u64);
@@ -423,7 +428,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     Reply::err(EINVAL)
                 } else if link.mapped {
                     Reply::err(EBUSY)
-                } else if shm_map(cap as u64, va) < 0 {
+                } else if shm_map_exact(cap as u64, va, BUF_PAGES as u64, true) < 0 {
+                    // `pages` is only what the client says: the kernel checks the size of the
+                    // object and that the capability allows the replies to be written into it
                     Reply::err(EINVAL)
                 } else {
                     link.mapped = true;
@@ -463,14 +470,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         match try_reply(&o) {
             Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
-            sent => settle(
-                &mut server,
-                &mut links,
-                &mut outbox,
-                slot,
-                o,
-                sent == Sent::Taken,
-            ),
+            sent => settle(&mut server, &mut links, &mut outbox, slot, o, sent),
         }
     }
 }
