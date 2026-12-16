@@ -137,8 +137,15 @@ impl Editor {
         matches!(self.io, Io::Loading { .. })
     }
 
+    /// Whether ending the session now would lose text: it has unsaved changes, or a save has not
+    /// finished (which leaves the file cut short even when the text was not changed).
+    pub fn unsaved(&self) -> bool {
+        self.dirty || matches!(self.io, Io::Naming { .. } | Io::Saving { .. })
+    }
+
     /// The transfer in flight will never be answered (the session ended). The text stays.
     pub fn interrupted(&mut self) {
+        self.dirty = self.unsaved();
         self.io = Io::Idle;
         if self.dirty {
             self.status = "Not saved: the session ended".into();

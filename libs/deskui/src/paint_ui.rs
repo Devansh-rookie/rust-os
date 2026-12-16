@@ -200,7 +200,7 @@ impl Desk {
             "Unsaved changes",
             TEXT,
         );
-        let what = if self.mode() != Mode::Login && self.editor().dirty {
+        let what = if self.mode() != Mode::Login && self.editor().unsaved() {
             "The Text Editor has changes that were not saved."
         } else {
             "A Text Editor still holds text from a session that ended."

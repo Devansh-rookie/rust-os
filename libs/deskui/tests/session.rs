@@ -1091,7 +1091,16 @@ fn a_new_uptime_repaints_the_monitors_changed_rows_only() {
 
 #[test]
 fn every_kind_of_timer_change_leaves_no_stale_pixels() {
-    let (mut d, mut c) = desktop("alice");
+    timer_changes(1);
+    timer_changes(2);
+}
+
+fn timer_changes(scale: i32) {
+    let mut d = Desk::new(1152, 720, scale, "test");
+    d.adopt_session_unchecked("alice", perm::Cred::new(1000, 100, &[10]).unwrap());
+    d.tick(T0, stats);
+    let mut c = canvas(&d);
+    d.render(&mut c);
     d.open(Kind::Monitor);
     let base = stats();
     let steps = [
@@ -1138,4 +1147,28 @@ fn every_kind_of_timer_change_leaves_no_stale_pixels() {
     });
     assert!(d.has_damage(), "a new minute repaints the big clock");
     check(&mut d, &mut c, "login clock");
+}
+
+#[test]
+fn a_save_that_has_not_finished_counts_as_unsaved() {
+    let (mut d, mut c) = login_desk();
+    let mut now = T0;
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    d.open(Kind::Editor);
+    let ctrl = Mods {
+        ctrl: true,
+        ..NOMODS
+    };
+    d.key(Key::Char('s'), ctrl);
+    assert!(d.editor().busy() && !d.editor().dirty);
+    d.take_events();
+    menu(&mut d, UserItem::Logout);
+    assert_eq!(d.popup(), Popup::Confirm(UserItem::Logout));
+    answer(&mut d, false);
+    // the shell exits under it: the text comes back marked as not saved
+    d.logout();
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    assert!(d.editor().dirty && !d.editor().busy());
 }

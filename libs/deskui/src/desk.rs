@@ -483,7 +483,7 @@ impl Desk {
         let Some(u) = &self.user else {
             return;
         };
-        if self.apps.editor.dirty {
+        if self.apps.editor.unsaved() {
             let name = u.name.clone();
             let mut editor =
                 core::mem::replace(&mut self.apps.editor, apps::editor::Editor::new("/"));
@@ -505,9 +505,9 @@ impl Desk {
     fn loses_text(&self, item: UserItem) -> bool {
         match item {
             UserItem::Lock => false,
-            UserItem::Logout => self.apps.editor.dirty,
+            UserItem::Logout => self.apps.editor.unsaved(),
             UserItem::Shutdown | UserItem::Restart => {
-                self.apps.editor.dirty || !self.kept.is_empty()
+                self.apps.editor.unsaved() || !self.kept.is_empty()
             }
         }
     }
