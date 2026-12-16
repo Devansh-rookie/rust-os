@@ -1,6 +1,12 @@
 //! Minimal virtio-mmio transport (legacy v1 and modern v2), polled, shared by all virtio drivers.
+//!
+//! The split virtqueue itself (descriptors, rings, barriers, validation of what the device writes
+//! back) is the host-tested `virtq` crate; this file gives it DMA memory and tells the device where
+//! the memory is. When to notify, how long to wait and what to do on a timeout is up to each driver.
+use crate::mm::{frame, phys_to_virt};
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
+use virtq::{RING_BYTES, RingMemory, USED_OFFSET, Virtqueue};
 
 pub const MMIO_BASE: usize = crate::mm::mmio(0x0a00_0000);
 pub const SLOTS: usize = 32;
@@ -21,6 +27,64 @@ pub fn find(device_id: u32) -> Vec<usize> {
         .map(|i| MMIO_BASE + i * STRIDE)
         .filter(|&b| rd(b, 0) == 0x7472_6976 && rd(b, 8) == device_id)
         .collect()
+}
+
+/// The two frames of one virtqueue. Only [Transport::queue] makes one, from frames it allocated, and
+/// only [free_queue] gives them back.
+pub struct Ring {
+    pa: usize,
+}
+
+impl Ring {
+    fn at<T>(&self, off: usize) -> *mut T {
+        assert!(off.is_multiple_of(size_of::<T>()) && off + size_of::<T>() <= RING_BYTES);
+        (phys_to_virt(self.pa) + off) as *mut T
+    }
+
+    fn read<T: Copy>(&self, off: usize) -> T {
+        // SAFETY: `at` keeps the access aligned and inside the frames this ring owns; volatile,
+        // because the device writes the same memory.
+        unsafe { self.at::<T>(off).read_volatile() }
+    }
+
+    fn write<T: Copy>(&mut self, off: usize, v: T) {
+        // SAFETY: as in `read`.
+        unsafe { self.at::<T>(off).write_volatile(v) }
+    }
+}
+
+impl RingMemory for Ring {
+    fn read16(&self, off: usize) -> u16 {
+        self.read(off)
+    }
+    fn read32(&self, off: usize) -> u32 {
+        self.read(off)
+    }
+    fn write16(&mut self, off: usize, v: u16) {
+        self.write(off, v)
+    }
+    fn write32(&mut self, off: usize, v: u32) {
+        self.write(off, v)
+    }
+    fn write64(&mut self, off: usize, v: u64) {
+        self.write(off, v)
+    }
+}
+
+pub type Queue<const N: usize> = Virtqueue<Ring, N>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueueError {
+    NoMemory,
+    /// The device does not offer a queue of the requested size.
+    Unsupported,
+}
+
+/// Frees the memory of a queue. Only after the device has been reset: until then it may write there.
+pub fn free_queue<const N: usize>(q: Queue<N>) {
+    let ring = q.into_memory();
+    frame::free(ring.pa);
+    frame::free(ring.pa + 4096);
 }
 
 #[derive(Clone, Copy)]
@@ -65,30 +129,31 @@ impl Transport {
         Some((Transport { base, version }, offered, accepted))
     }
 
-    /// Queue memory layout: descriptors at ring, avail ring right after, used ring at ring + 4096.
-    /// `ring` is the queue memory's physical (device-visible) address.
-    pub fn setup_queue(&self, idx: u32, n: usize, ring: usize) -> bool {
+    /// Allocates queue `idx` with `N` descriptors and hands its memory to the device.
+    pub fn queue<const N: usize>(&self, idx: u32) -> Result<Queue<N>, QueueError> {
         let b = self.base;
         wr(b, 0x30, idx);
-        if rd(b, 0x34) < n as u32 {
-            return false;
+        if rd(b, 0x34) < N as u32 {
+            return Err(QueueError::Unsupported);
         }
-        wr(b, 0x38, n as u32);
-        let avail = ring + n * 16;
+        let pa = frame::alloc_contig(RING_BYTES / 4096).ok_or(QueueError::NoMemory)?;
+        let q = Queue::<N>::new(Ring { pa });
+        wr(b, 0x38, N as u32);
         if self.version == 1 {
             wr(b, 0x28, 4096);
             wr(b, 0x3c, 4096);
-            wr(b, 0x40, (ring / 4096) as u32);
+            wr(b, 0x40, (pa / 4096) as u32);
         } else {
-            wr(b, 0x80, ring as u32);
-            wr(b, 0x84, 0);
-            wr(b, 0x90, avail as u32);
-            wr(b, 0x94, 0);
-            wr(b, 0xa0, (ring + 4096) as u32);
-            wr(b, 0xa4, 0);
+            let reg = |off: usize, addr: usize| {
+                wr(b, off, addr as u32);
+                wr(b, off + 4, (addr as u64 >> 32) as u32);
+            };
+            reg(0x80, pa);
+            reg(0x90, pa + Queue::<N>::AVAIL_OFFSET);
+            reg(0xa0, pa + USED_OFFSET);
             wr(b, 0x44, 1);
         }
-        true
+        Ok(q)
     }
 
     pub fn driver_ok(&self) {
