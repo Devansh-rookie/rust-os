@@ -194,21 +194,10 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
     }
 }
 
-/// Cleans the data cache and invalidates the instruction cache over freshly written code. `go_on`
-/// is called every [PAGES_PER_CHECK] pages; false stops the work and is returned.
-fn sync_icache(space: &AddrSpace, va: usize, len: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
+/// Cleans the data cache and invalidates the instruction cache over freshly written code.
+fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
     let mut a = va & !63;
-    let mut check_at = a + PAGES_PER_CHECK * 4096;
     while a < va + len {
-        if a >= check_at {
-            // SAFETY: a barrier only: what was cleaned so far is complete before this thread can
-            // be moved to another CPU.
-            unsafe { core::arch::asm!("dsb ish", options(nostack)) };
-            if !go_on() {
-                return false;
-            }
-            check_at = a + PAGES_PER_CHECK * 4096;
-        }
         if let Some((pa, _)) = space.translate(a) {
             // SAFETY: cache maintenance by address on a mapped frame; no architectural side effects.
             unsafe {
@@ -219,7 +208,6 @@ fn sync_icache(space: &AddrSpace, va: usize, len: usize, go_on: &mut dyn FnMut()
     }
     // SAFETY: barriers plus a full instruction-cache invalidate so the new code is fetched from memory.
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
-    true
 }
 
 /// Loads a validated ELF executable into a new address space and starts it.
@@ -263,8 +251,15 @@ pub fn spawn_elf(
                 MapError::Interrupted => SpawnError::Killed,
                 e => SpawnError::Map(e),
             })?;
-        if seg.executable() && !sync_icache(&space, va, len, &mut go_on) {
-            return Err(SpawnError::Killed);
+        if seg.executable() {
+            // in pieces that are each complete, so the thread may change CPUs between them
+            let piece = PAGES_PER_CHECK * 4096;
+            for at in (0..len).step_by(piece) {
+                if at != 0 && !go_on() {
+                    return Err(SpawnError::Killed);
+                }
+                sync_icache(&space, va + at, piece.min(len - at));
+            }
         }
     }
     space
