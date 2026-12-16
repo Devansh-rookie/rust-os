@@ -155,6 +155,219 @@ fn leave_a_program_running(link: &mut deskd::Link) {
 }
 
 #[cfg(feature = "dev-accounts")]
+/// Reads a supervised daemon's messages until one is accepted by `wanted`, keeping the supervisor
+/// going meanwhile: a daemon that is lost is replaced while this waits.
+fn supervised<T>(
+    daemon: &mut deskd::Supervisor,
+    what: &str,
+    mut wanted: impl FnMut(&FromDeskd) -> Option<T>,
+) -> T {
+    let t0 = desktop::uptime_ms();
+    loop {
+        let mut seen = Vec::new();
+        daemon.poll(&mut seen);
+        if let Some(t) = seen.iter().find_map(&mut wanted) {
+            return t;
+        }
+        assert!(
+            daemon.coming(),
+            "service supervision: {what}: the daemon was given up"
+        );
+        assert!(
+            desktop::uptime_ms() < t0 + 120_000,
+            "service supervision: timed out waiting for {what}"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+}
+
+#[cfg(feature = "dev-accounts")]
+/// The product's services dying under it: the file service is killed while a request is waiting for
+/// its answer, then the session daemon itself is killed. Both times the client is told or the
+/// services come back, and what was saved before is still on the disk.
+fn supervision() {
+    fn ask(daemon: &mut deskd::Supervisor, m: ToDeskd) {
+        daemon
+            .send(&m)
+            .unwrap_or_else(|e| panic!("service supervision: {e}"));
+    }
+    fn accounts(daemon: &mut deskd::Supervisor) {
+        supervised(daemon, "the services", |m| {
+            if let FromDeskd::Ready { persistent } = m {
+                assert!(
+                    *persistent,
+                    "service supervision: the disk was not taken up again"
+                );
+            }
+            matches!(m, FromDeskd::Accounts { .. }).then_some(())
+        });
+    }
+    fn session(daemon: &mut deskd::Supervisor, id: u32) {
+        ask(
+            daemon,
+            ToDeskd::Auth {
+                id,
+                unlock: false,
+                name: "alice".into(),
+                password: b"wonderland".to_vec(),
+            },
+        );
+        let reply = supervised(daemon, "a sign-in", |m| match m {
+            FromDeskd::Auth { reply, .. } => Some(reply.clone()),
+            _ => None,
+        });
+        assert!(
+            matches!(reply, AuthReply::Granted { uid: 1000, .. }),
+            "service supervision: {reply:?}"
+        );
+        ask(daemon, ToDeskd::Start { session: id });
+        supervised(daemon, "the shell", |m| {
+            (*m == FromDeskd::Started { session: id }).then_some(())
+        });
+    }
+    fn file(daemon: &mut deskd::Supervisor, req: FsReq) -> FsRep {
+        ask(daemon, ToDeskd::Fs { id: 7, req });
+        supervised(daemon, "a file reply", |m| match m {
+            FromDeskd::Fs { id: 7, rep } => Some(rep.clone()),
+            _ => None,
+        })
+    }
+    let kept = b"written before the file service died".to_vec();
+    let write = |name: &str, data: &[u8]| FsReq::Write {
+        path: format!("/home/alice/{name}"),
+        offset: 0,
+        truncate: true,
+        data: data.to_vec(),
+    };
+    let read = || FsReq::Read {
+        path: "/home/alice/desk-supervised.txt".into(),
+        offset: 0,
+        len: 100,
+    };
+
+    let mut daemon =
+        deskd::Supervisor::start(true).unwrap_or_else(|e| panic!("service supervision: {e}"));
+    accounts(&mut daemon);
+    session(&mut daemon, 1);
+    assert_eq!(
+        file(&mut daemon, write("desk-supervised.txt", &kept)),
+        FsRep::Wrote(kept.len() as u32)
+    );
+
+    // with the disk held the file service cannot answer a write, so it dies owing the reply
+    let held = crate::virtio_blk::hold().expect("the disk is idle or becomes idle");
+    let req = write("desk-never.txt", b"x");
+    ask(&mut daemon, ToDeskd::Fs { id: 7, req });
+    let t0 = desktop::uptime_ms();
+    while crate::virtio_blk::waiters() == 0 {
+        assert!(
+            desktop::uptime_ms() < t0 + 10_000,
+            "service supervision: the file service never went to the disk"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    let services = sched::live_named("vfsd");
+    assert_eq!(services.len(), 1, "one file service is running");
+    assert!(sched::kill(services[0].0));
+    let rep = supervised(
+        &mut daemon,
+        "the answer for a dead file service",
+        |m| match m {
+            FromDeskd::Fs { id: 7, rep } => Some(rep.clone()),
+            _ => None,
+        },
+    );
+    // EPIPE, the dead server noticed, and not the ETIMEDOUT of the client's own deadline
+    assert_eq!(
+        rep,
+        FsRep::Err(-32),
+        "service supervision: the waiting client"
+    );
+    drop(held);
+
+    accounts(&mut daemon);
+    session(&mut daemon, 2);
+    assert_eq!(file(&mut daemon, read()), FsRep::Data(kept.clone()));
+
+    // the daemon itself: its file service still holds the disk and has to go first
+    let first = daemon.pid().expect("a daemon is up");
+    assert!(sched::kill(first));
+    accounts(&mut daemon);
+    assert_ne!(daemon.pid(), Some(first));
+    session(&mut daemon, 3);
+    assert_eq!(file(&mut daemon, read()), FsRep::Data(kept));
+
+    ask(&mut daemon, ToDeskd::Stop);
+    close(daemon.into_link().expect("a daemon is up"));
+    crate::println!(
+        "selftest: service supervision OK (a client of a killed file service was told, file service and session daemon were restarted, files kept)"
+    );
+}
+
+#[cfg(feature = "dev-accounts")]
+/// The requests of an Editor save, through the daemon and the file service it runs: a temporary
+/// file, then a commit that either takes a free name or gives an existing file its contents. (Who
+/// may save what is tested on the host, in libs/deskproto/tests/save.rs.)
+fn editor_saves(link: &mut deskd::Link) {
+    use fsproto::wire::{EACCES, EEXIST, ENOENT};
+    let p = |s: &str| String::from(s);
+    let temp = "/home/alice/.save~00";
+    let dst = "/home/alice/desk-saved.txt";
+    let mut id = 40;
+    let mut ask = |link: &mut deskd::Link, req: FsReq| {
+        id += 1;
+        fs(link, id, req)
+    };
+    let create = || FsReq::Create { path: p(temp) };
+    let write = |data: &[u8]| FsReq::Write {
+        path: p(temp),
+        offset: 0,
+        truncate: true,
+        data: data.to_vec(),
+    };
+    let commit = |to: &str, replace| FsReq::Commit {
+        from: p(temp),
+        to: p(to),
+        replace,
+    };
+    let stat = |path: &str| FsReq::Stat { path: p(path) };
+    assert_eq!(ask(link, create()), FsRep::Done);
+    assert_eq!(ask(link, create()), FsRep::Err(EEXIST));
+    assert!(matches!(
+        ask(link, stat(temp)),
+        FsRep::Stat { mode: 0o600, .. }
+    ));
+    let taken = commit("/home/alice/desk-note.txt", false);
+    assert_eq!(ask(link, taken), FsRep::Err(EEXIST));
+    assert_eq!(ask(link, commit(dst, false)), FsRep::Done);
+    assert!(matches!(
+        ask(link, stat(dst)),
+        FsRep::Stat {
+            size: 0,
+            mode: 0o644,
+            ..
+        }
+    ));
+    assert_eq!(ask(link, create()), FsRep::Done);
+    assert_eq!(ask(link, write(b"12345")), FsRep::Wrote(5));
+    assert_eq!(ask(link, commit("/etc/passwd", true)), FsRep::Err(EACCES));
+    assert_eq!(ask(link, commit(dst, true)), FsRep::Done);
+    assert_eq!(ask(link, stat(temp)), FsRep::Err(ENOENT));
+    let read = FsReq::Read {
+        path: p(dst),
+        offset: 0,
+        len: 100,
+    };
+    assert_eq!(ask(link, read), FsRep::Data(b"12345".to_vec()));
+    assert!(matches!(
+        ask(link, stat(dst)),
+        FsRep::Stat { mode: 0o644, .. }
+    ));
+}
+
+#[cfg(feature = "dev-accounts")]
 /// Failures of the lifecycle checks, reported together at the end.
 struct Checks(Vec<&'static str>);
 
@@ -326,6 +539,7 @@ pub fn persistence(reboot: bool) {
         );
     } else {
         crate::println!("selftest: desktop persistence: saved a file for the next boot");
+        supervision();
     }
 }
 
@@ -541,6 +755,8 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         ),
         FsRep::Err(fsproto::wire::EACCES)
     );
+
+    editor_saves(link);
 
     printing_does_not_block_commands(link, &mut checks);
 

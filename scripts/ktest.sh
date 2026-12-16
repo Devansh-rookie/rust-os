@@ -104,7 +104,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -131,7 +131,8 @@ feed() { printf "$1" >&3; }
 
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
-  await "login: " && feed 'ghost\n'
+  # counted from power-on: every boot self-test runs before the prompt
+  await "login: " 150 && feed 'ghost\n'
   await "Password: " && feed 'nosuchpassword\n'
   await "Login incorrect" 90
   for pw in wrongone wrongtwo wrongthree wrongfour; do
@@ -175,17 +176,17 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
-  # a program the session's shell starts is not given the console the shell reads
-  await '$ ' && feed 'run sandbox-probe no-console\n'
-  await '$ ' && feed 'echo console-probe=$?\n'
-  # ps shows her her own processes and nobody else's
-  await '$ ' && feed 'ps\n'
   # programs from the filesystem (login-demo stored them): one that runs, one without the execute
   # bit, one that is not a program
   await '$ ' && feed "run /bin/diskprog one 'two words'\n"
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a program the session's shell starts is not given the console the shell reads
+  await '$ ' && feed 'run sandbox-probe no-console\n'
+  await '$ ' && feed 'echo console-probe=$?\n'
+  # ps shows her her own processes and nobody else's
+  await '$ ' && feed 'ps\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -456,6 +457,9 @@ else
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi
 echo "$out" | grep -q "selftest: user mode OK"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  echo "$out" | grep -q "selftest: service supervision OK"
+fi
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
 echo "$out" | grep -q "Hello Ferrite"
 # Second boot on the same disk image: the accounts the installer made and the files alice wrote are

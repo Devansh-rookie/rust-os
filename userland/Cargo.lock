@@ -19,6 +19,7 @@ name = "authd"
 version = "0.1.0"
 dependencies = [
  "authproto",
+ "fsproto",
  "perm",
 ]
 
@@ -33,6 +34,9 @@ version = "0.1.0"
 [[package]]
 name = "deskproto"
 version = "0.1.0"
+dependencies = [
+ "fsproto",
+]
 
 [[package]]
 name = "deskui"

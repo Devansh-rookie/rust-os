@@ -62,6 +62,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("fuzz"), _) => authority::fuzz(),
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
+        (Some("poll-and-die"), _) => poll_and_die(),
         (Some("reply-server"), _) => reply_server(),
         (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
         (Some("linger"), _) => {
@@ -266,6 +267,7 @@ fn nonet_child() -> ! {
 /// exit status names the failing check.
 fn kernel() -> ! {
     poller_is_not_a_server();
+    poller_that_dies_with_a_client_waiting();
     dead_server();
     dead_reply_server();
     map_exact();
@@ -656,6 +658,51 @@ fn poller_is_not_a_server() {
         fail(108, "a sender was not told that the real server died");
     }
     cap_close(ep);
+}
+
+/// Is handed an endpoint over the one in handle 0, looks there once for a message, says that it has
+/// looked by receiving again, and exits a while later without ever receiving on it again.
+fn poll_and_die() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(122, "the poller could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 {
+        fail(123, "the poller was not asked whether it has looked");
+    }
+    sleep_ms(600);
+    exit(0)
+}
+
+/// A server that only ever looked (its receive timed out) and dies with a client queued behind it
+/// will not take that message: the client is told, instead of waiting for ever.
+fn poller_that_dies_with_a_client_waiting() {
+    let (ep, sync) = (ep_create(), ep_create());
+    if ep < 0 || sync < 0 {
+        fail(124, "no endpoint");
+    }
+    let (ep, sync) = (ep as u64, sync as u64);
+    if spawn_args("sandbox-probe", &["poll-and-die"], sync, R_RECV) < 0 {
+        fail(125, "cannot start the poller");
+    }
+    let theirs = cap_derive(ep, R_RECV | R_GRANT);
+    if theirs < 0 || send(sync, b"here", theirs as u64) != 0 || send(sync, b"looked?", NO_CAP) != 0
+    {
+        fail(126, "the poller did not look");
+    }
+    cap_close(theirs as u64);
+    if send_timeout(ep, b"anybody?", NO_CAP, 5000) != EPIPE {
+        fail(
+            127,
+            "a sender was not told that the poller it waited for died",
+        );
+    }
+    if reap() != 0 {
+        fail(128, "the poller failed");
+    }
+    cap_close(ep);
+    cap_close(sync);
 }
 
 /// Serves requests that come with a capability to answer on: "echo" is answered and the capability

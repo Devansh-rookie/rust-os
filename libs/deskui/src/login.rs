@@ -85,6 +85,14 @@ pub enum Notice {
     AlreadySet,
     /// The first password is set. Not an error.
     PasswordSet,
+    /// The disk with the accounts cannot be used, so nobody can sign in.
+    DiskUnusable,
+    /// The sign-in of this boot is the one on the serial console.
+    ConsoleLogin,
+    /// The session service ended and is being started again.
+    Restarting,
+    /// The session service ended and is not coming back in this boot.
+    ServiceLost,
 }
 
 impl Notice {
@@ -128,6 +136,10 @@ impl Notice {
             Notice::NotStored => "The password could not be stored".into(),
             Notice::AlreadySet => "A password is already set. Sign in with it".into(),
             Notice::PasswordSet => "Password set. Sign in as root".into(),
+            Notice::DiskUnusable => "The disk cannot be used. Sign-in is disabled".into(),
+            Notice::ConsoleLogin => "Sign in on the serial console".into(),
+            Notice::Restarting => "The session service stopped. Starting it again".into(),
+            Notice::ServiceLost => "The session service stopped. Restart the computer".into(),
         }
     }
 
@@ -165,6 +177,8 @@ pub struct Login {
     setup: bool,
     /// The first password as typed once, waiting to be typed again.
     first: Option<Secret>,
+    /// Nobody can sign in on this screen, for this reason: the form takes nothing.
+    pub(crate) closed: Option<Notice>,
 }
 
 impl Login {
@@ -181,6 +195,7 @@ impl Login {
             awaiting: None,
             setup: false,
             first: None,
+            closed: None,
         }
     }
 
@@ -334,7 +349,7 @@ impl Login {
         self.awaiting = None;
         self.first = None;
         self.logging_out = false;
-        self.notice = None;
+        self.notice = self.closed;
         self.focus = Field::Password;
         self.name = if self.setup {
             ACCOUNT.into()

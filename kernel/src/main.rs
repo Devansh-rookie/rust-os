@@ -502,9 +502,10 @@ fn primitives_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();
     let frames = mm::frame::free_count();
-    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    syscall::WATCHED_OK.store(false, Relaxed);
     let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
         .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
+    syscall::WATCHED.store(id, Relaxed);
     let t0 = desktop::uptime_ms();
     while sched::snapshot()
         .iter()
@@ -519,9 +520,10 @@ fn primitives_selftest() {
     }
     settle();
     assert!(
-        syscall::EXITS_OK.load(Relaxed) > ok0,
+        syscall::WATCHED_OK.load(Relaxed),
         "the primitives probe failed (see its output above)"
     );
+    syscall::WATCHED.store(u32::MAX, Relaxed);
     assert_eq!(
         mm::frame::free_count(),
         frames,

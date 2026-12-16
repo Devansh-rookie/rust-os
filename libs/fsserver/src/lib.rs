@@ -635,6 +635,41 @@ impl Server {
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, n as u64, 0))
             }
+            Request::Replace { handle, len } => {
+                let h = self.handle_of(slot, handle, O_WRITE)?;
+                let len = len as usize;
+                if len > buf.len() {
+                    return Err(Reply::err(EINVAL));
+                }
+                let mut tmp = vec![0u8; len];
+                buf.copy_out(0, &mut tmp);
+                self.vfs.replace_contents(h.ino, &tmp).map_err(fail)?;
+                Ok(Reply::new(OK, len as u64, 0))
+            }
+            Request::ReplaceFrom { from, to } => {
+                let cred = self.cred_of(slot)?;
+                // the source loses its name and gives up its contents, the target is written
+                self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+                let src = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+                    .map_err(fail)?;
+                self.vfs.check_access(&cred, src, Access::R).map_err(fail)?;
+                let target = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, to)?, true)
+                    .map_err(fail)?;
+                if matches!(self.vfs.node(target).map_err(fail)?.kind, Kind::Dir { .. }) {
+                    return Err(Reply::err(EISDIR));
+                }
+                self.vfs
+                    .check_access(&cred, target, Access::W)
+                    .map_err(fail)?;
+                self.vfs
+                    .replace_from("/", self.path_arg(slot, from)?, target)
+                    .map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
             Request::Truncate { handle, len } => {
                 let h = self.handle_of(slot, handle, O_WRITE)?;
                 let len = usize::try_from(len).map_err(|_| Reply::err(EINVAL))?;

@@ -119,6 +119,10 @@ pub const EINVAL: u64 = (-22i64) as u64;
 
 /// Counters used by the boot self-test.
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
+/// A self-test that must know how one particular program ended puts its id here; [WATCHED_OK] is set
+/// if that process itself exits with status 0 (what its children do does not count).
+pub static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
+pub static WATCHED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
 /// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
 pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
@@ -312,6 +316,7 @@ fn blk_open() -> u64 {
     match crate::virtio_blk::claim(id, alive) {
         Ok(blocks) => blocks,
         Err(crate::virtio_blk::ClaimError::NoDevice) => ENODEV,
+        Err(crate::virtio_blk::ClaimError::Unusable) => EIO,
         Err(crate::virtio_blk::ClaimError::ReadOnly) => EROFS,
         Err(crate::virtio_blk::ClaimError::Busy) => EBUSY,
     }
@@ -495,6 +500,9 @@ fn dispatch(f: &mut Frame) {
             // the self-test counts its demo programs; the utilities the shell starts are not among them
             if a0 == 0 && !confined() {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
+                WATCHED_OK.store(true, Ordering::Relaxed);
             }
             sched::exit_current(a0)
         }

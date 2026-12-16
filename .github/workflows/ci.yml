@@ -82,6 +82,17 @@ jobs:
         run: sh scripts/fault-tests.sh
       - name: Power tests (PSCI shut down and restart reach QEMU)
         run: sh scripts/power-tests.sh
+  # The desktop with a GPU and input devices and no window, driven over QMP: sign-in, lock, unlock, log out.
+  desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - name: Desktop test (QEMU TCG, headless)
+        run: sh scripts/desktop-test.sh
   # The release image must rebuild bit for bit from a clean export (same stage directory, fresh target directory).
   reproducible:
     runs-on: ubuntu-latest

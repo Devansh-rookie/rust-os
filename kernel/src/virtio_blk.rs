@@ -327,6 +327,8 @@ pub fn selftest(write_test: bool) -> Option<BlockDev> {
         }
         Err(e) => panic!("virtio-blk: device present but init failed: {e:?}"),
     };
+    // until [install] says otherwise: a disk that fails one of the checks below is still a disk
+    ATTACHED.store(true, Ordering::Release);
     let geo = dev.geometry();
     let cap = geo.capacity_sectors;
     if cap < 128 {
@@ -465,8 +467,18 @@ fn geometry() -> Option<Geometry> {
     })
 }
 /// True when the machine has a block device that the boot brought up.
+#[cfg(feature = "dev-accounts")]
 pub fn present() -> bool {
     geometry().is_some()
+}
+
+/// A device was found, whether or not the self-test accepted it.
+static ATTACHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// True when the machine has a block device at all, usable or not. A disk that cannot be used is
+/// not the same as no disk: the system on it has accounts, so nothing may run in its place.
+pub fn attached() -> bool {
+    ATTACHED.load(Ordering::Acquire)
 }
 
 const NO_OWNER: u64 = u64::MAX;
@@ -481,6 +493,8 @@ pub fn install(dev: BlockDev) {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClaimError {
     NoDevice,
+    /// A device is attached and the boot self-test did not accept it.
+    Unusable,
     ReadOnly,
     /// Another live process holds the device.
     Busy,
@@ -491,7 +505,11 @@ pub enum ClaimError {
 /// 4 KiB blocks. Callers decide who may ask; this only enforces exclusivity.
 pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
     crate::sched::without_irq(|| {
-        let geo = geometry().ok_or(ClaimError::NoDevice)?;
+        let geo = geometry().ok_or(if attached() {
+            ClaimError::Unusable
+        } else {
+            ClaimError::NoDevice
+        })?;
         if geo.read_only {
             return Err(ClaimError::ReadOnly);
         }
@@ -545,6 +563,33 @@ fn take_dev() -> Result<BlockDev, BlkError> {
         WAITERS.fetch_sub(1, Ordering::Relaxed);
     }
     r
+}
+
+#[cfg(feature = "dev-accounts")]
+/// The idle device, taken out of service for a boot self-test: whoever asks for it waits, as behind
+/// a slow request, until this is dropped.
+pub struct Held(Option<BlockDev>);
+
+#[cfg(feature = "dev-accounts")]
+pub fn hold() -> Option<Held> {
+    crate::sched::without_irq(take_dev)
+        .ok()
+        .map(|d| Held(Some(d)))
+}
+
+#[cfg(feature = "dev-accounts")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0.take() {
+            crate::sched::without_irq(|| *DEV.lock() = Slot::Idle(dev));
+        }
+    }
+}
+
+#[cfg(feature = "dev-accounts")]
+/// How many threads are waiting for the device.
+pub fn waiters() -> usize {
+    WAITERS.load(Ordering::Relaxed)
 }
 
 /// Runs f on the device. IRQs stay masked while this thread runs, so a kill cannot tear it down
