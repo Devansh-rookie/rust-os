@@ -56,6 +56,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("ps-own"), _) => authority::ps_own(),
         (Some("filter-self"), _) => authority::filter_self(),
         (Some("filter-children"), _) => authority::filter_children(),
+        (Some("filter-image"), _) => authority::filter_image(),
         (Some("filter-child"), _) => authority::filter_child(),
         (Some("filter-grandchild"), _) => authority::filter_grandchild(),
         (Some("fuzz"), _) => authority::fuzz(),

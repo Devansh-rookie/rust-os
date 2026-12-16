@@ -180,6 +180,12 @@ feeder() {
   await '$ ' && feed 'echo console-probe=$?\n'
   # ps shows her her own processes and nobody else's
   await '$ ' && feed 'ps\n'
+  # programs from the filesystem (login-demo stored them): one that runs, one without the execute
+  # bit, one that is not a program
+  await '$ ' && feed "run /bin/diskprog one 'two words'\n"
+  await '$ ' && feed 'echo disk-status=$?\n'
+  await '$ ' && feed 'run /bin/noexec\n'
+  await '$ ' && feed 'run /bin/garbage\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -328,6 +334,10 @@ sh_line "down-restores-the-draft"
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "viaconsole"
 login_text "uid=1000 gid=100"
+sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
+sh_line "disk-status=7"
+sh_line "run: /bin/noexec: permission denied (not executable)"
+sh_line "run: /bin/garbage: not a program this system can run"
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
@@ -377,6 +387,9 @@ echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
 echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"
 echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
+echo "$out" | grep -q "exec-probe: programs from memory OK"
+echo "$out" | grep -q "selftest: programs from memory OK"
+echo "$out" | grep -q "selftest: kernel heap exhaustion OK"
 [ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"

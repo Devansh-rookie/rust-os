@@ -30,6 +30,7 @@ pub const STREAM_WRITE: u64 = 24;
 pub const SHM_UNMAP: u64 = 27;
 pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
+pub const SPAWN_IMAGE: u64 = 35;
 
 /// How many call numbers a filter covers. Numbers from here up name no system call.
 pub const LIMIT: u64 = 64;
@@ -123,9 +124,26 @@ mod tests {
     #[test]
     fn no_utility_starts_programs_opens_sockets_or_touches_the_console() {
         // write, spawn, console read, net info and ping, pipe, console capability, spawn with
-        // capabilities, spawn as a user, job kill, sockets, block device
+        // capabilities, spawn as a user, job kill, spawn from memory, sockets, block device
         let denied = [
-            1, 13, 18, 19, 20, 22, 25, 26, 28, 30, 31, 40, 41, 42, 43, 48, 60,
+            1,
+            13,
+            18,
+            19,
+            20,
+            22,
+            25,
+            26,
+            28,
+            30,
+            31,
+            SPAWN_IMAGE,
+            40,
+            41,
+            42,
+            43,
+            48,
+            60,
         ];
         for name in ["cat", "ps", "kill", "sleep"] {
             for n in denied {

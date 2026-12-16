@@ -222,6 +222,7 @@ pub fn fuzz() -> ! {
         SYS_SPAWN_CAPS,
         SYS_SPAWN_USER,
         SYS_SPAWN_CAPS_USER,
+        SYS_SPAWN_IMAGE,
     ];
     for i in 0..FUZZ_CALLS {
         if i % 256 == 0 {
@@ -407,6 +408,9 @@ fn syscall_filters() {
     if spawn_args("sandbox-probe", &["filter-children"], NO_CAP, 0) < 0 || reap() != 0 {
         fail(251, "a syscall filter for children does not hold");
     }
+    if spawn_user("sandbox-probe", &["filter-image"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+        fail(249, "a syscall filter does not cover programs from memory");
+    }
     // a utility is filtered from its first instruction, a program that is no utility is not
     let Ok((r, w)) = pipe() else {
         fail(252, "no pipe")
@@ -426,6 +430,7 @@ fn syscall_filters() {
         SYS_SPAWN_CAPS,
         SYS_SPAWN_USER,
         SYS_SPAWN_CAPS_USER,
+        SYS_SPAWN_IMAGE,
         SYS_WRITE,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -463,6 +468,21 @@ fn syscall_filters() {
             "the filter of a process that is no child was disclosed",
         );
     }
+}
+
+/// Mode `filter-image`: a program started from memory inherits the filter like any other child,
+/// and starting one is a call a filter can take away. The program reports through its exit status
+/// whether the console write it tries was refused.
+pub fn filter_image() -> ! {
+    static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
+    const WRITE_REFUSED: i64 = 1 << 4;
+    let start = || spawn_image(PROGRAM, &["/probe", "probe"], NO_CAP, 0);
+    expect(31, start() >= 0 && reap() & WRITE_REFUSED == 0);
+    expect(32, filter(!bit(SYS_WRITE), FILTER_CHILDREN).0 == 0);
+    expect(33, start() >= 0 && reap() & WRITE_REFUSED != 0);
+    expect(34, filter(!bit(SYS_SPAWN_IMAGE), FILTER_SELF).0 == 0);
+    expect(35, start() == EPERM);
+    exit(0)
 }
 
 /// Exits with the number of the first check that does not hold, or 0.

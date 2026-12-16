@@ -15,6 +15,8 @@ fn main() {
         "../userland/sh",
         "../userland/vfsd",
         "../userland/utils",
+        "../userland/diskprog",
+        "../userland/build.rs",
         "../userland/Cargo.lock",
         "../libs",
     ] {
@@ -91,6 +93,8 @@ fn main() {
         "blocker-console",
         "argcheck",
         "args-demo",
+        "exec-probe",
+        "heap-probe",
         "installer",
         "authd",
         "login",

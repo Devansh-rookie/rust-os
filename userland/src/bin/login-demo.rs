@@ -133,6 +133,38 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
     Some(cap as u64)
 }
 
+/// The program the console session runs from the filesystem (see userland/diskprog).
+static DISKPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
+
+/// Stores what the boot test's console session runs with `run PATH`: an executable, the same bytes
+/// without an execute bit, and an executable file that is not a program. Files that an earlier boot
+/// of the disk left are kept.
+fn stage_programs(fs: &Fs) {
+    match fs.mkdir("/bin") {
+        Ok(()) => {}
+        Err(FsError(EEXIST)) => return,
+        Err(_) => fail("cannot make /bin"),
+    }
+    for (path, bytes, mode) in [
+        ("/bin/diskprog", DISKPROG, 0o755),
+        ("/bin/noexec", DISKPROG, 0o644),
+        ("/bin/garbage", b"this is not a program\n".as_slice(), 0o755),
+    ] {
+        let f = fs
+            .open(path, O_WRITE | O_CREATE)
+            .unwrap_or_else(|_| fail("cannot create a program file"));
+        check(
+            f.write(0, bytes) == Ok(bytes.len()),
+            "cannot write a program file",
+        );
+        drop(f);
+        check(
+            fs.chmod(path, mode).is_ok(),
+            "cannot set a program file's mode",
+        );
+    }
+}
+
 /// Starts the sandboxed application (uid 10000, session confined to its private directory, no
 /// network) that tries to get out, and checks from outside that it only touched its own directory.
 fn escape_test(fs: &Fs, cap: u64) {
@@ -222,6 +254,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
     check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
     let app_cap = prepare_app(&control, &fs, ep);
+    if !interactive {
+        stage_programs(&fs);
+    }
 
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
