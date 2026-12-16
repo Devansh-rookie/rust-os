@@ -38,6 +38,12 @@ pub enum DecodeError {
     Tree(RestoreError),
 }
 
+/// Most node slots believed for a tree of `capacity` bytes: far more than fit its quota for nodes,
+/// few enough that the count in a damaged or crafted snapshot cannot ask for a huge table.
+fn max_slots(capacity: usize) -> u32 {
+    (capacity / 16).clamp(4096, MAX_SLOTS as usize) as u32
+}
+
 /// Encodes `vfs` as snapshot number `generation`.
 pub fn encode(vfs: &Vfs, generation: u64) -> Vec<u8> {
     let mut o = Vec::new();
@@ -152,7 +158,7 @@ pub fn decode(data: &[u8], capacity: usize) -> Result<(Vfs, u64), DecodeError> {
     let clock = r.u64()?;
     let slots = r.u32()?;
     let nprot = r.u32()?;
-    if slots > MAX_SLOTS || slots as usize > r.left() {
+    if slots > max_slots(capacity) || slots as usize > r.left() {
         return Err(DecodeError::TooManySlots);
     }
     let mut prot = Vec::new();

@@ -353,3 +353,21 @@ fn a_disk_with_data_behind_a_format_marker_is_not_formatted() {
     assert!(matches!(e, OpenError::Fs(_)), "{e:?}");
     assert_eq!(dev.data, before);
 }
+
+#[test]
+fn a_slot_count_too_large_for_the_tree_is_refused_before_the_table_is_allocated() {
+    // a well-formed header and checksum, a million declared slots and a byte for each
+    let slots: u32 = snap::MAX_SLOTS;
+    let mut img = Vec::new();
+    img.extend_from_slice(&snap::MAGIC);
+    img.extend_from_slice(&[0; 16]);
+    img.extend_from_slice(&slots.to_le_bytes());
+    img.extend_from_slice(&0u32.to_le_bytes());
+    img.resize(img.len() + slots as usize, 0);
+    let crc = ffs::crc32c(&img);
+    img.extend_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        snap::decode(&img, CAP).err(),
+        Some(DecodeError::TooManySlots)
+    );
+}

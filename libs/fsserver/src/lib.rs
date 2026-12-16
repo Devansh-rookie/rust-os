@@ -99,6 +99,8 @@ pub struct Server {
     /// (delegated badge, the badge that delegated it)
     delegated: alloc::vec::Vec<(u64, u64)>,
     next_delegate: u64,
+    /// ReadDir requests that had to count entries from the start of their directory.
+    listing_walks: u64,
 }
 
 fn status(e: Errno) -> i32 {
@@ -144,7 +146,15 @@ impl Server {
             bindings: [const { None }; MAX_BINDINGS],
             delegated: alloc::vec::Vec::new(),
             next_delegate: DELEGATE_BASE,
+            listing_walks: 0,
         }
+    }
+
+    /// How many ReadDir requests had to walk their directory from its first entry. For tests of
+    /// what a listing costs.
+    #[doc(hidden)]
+    pub fn listing_walks(&self) -> u64 {
+        self.listing_walks
     }
 
     pub fn vfs(&self) -> &Vfs {
@@ -721,7 +731,10 @@ impl Server {
             {
                 self.vfs.entry_after(dir, &l.name)
             }
-            _ => self.vfs.entry_at(dir, index as usize),
+            _ => {
+                self.listing_walks += 1;
+                self.vfs.entry_at(dir, index as usize)
+            }
         };
         let Some(name) = found.map_err(fail)? else {
             return Ok(Reply::err(END));
