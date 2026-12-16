@@ -19,9 +19,12 @@ name = "authd"
 version = "0.1.0"
 dependencies = [
  "authproto",
+ "ffs",
  "fsproto",
  "fsserver",
  "perm",
+ "persist",
+ "vfs",
 ]
 
 [[package]]

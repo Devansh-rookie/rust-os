@@ -123,6 +123,11 @@ impl Fs {
     pub fn rename_new(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::RenameNew { from, to }).map(|_| ())
     }
+    /// Gives the existing file `to` the contents of the file `from` and removes `from`, in one
+    /// step. `to` keeps its owner, group and mode.
+    pub fn replace_from(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::ReplaceFrom { from, to }).map(|_| ())
+    }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
     }
@@ -155,6 +160,45 @@ impl Fs {
             return Ok(None);
         }
         Ok(Some(Name::new(r.name())))
+    }
+}
+
+impl fsproto::sysfs::SystemFs for Fs {
+    fn size(&mut self, path: &str) -> Result<Option<u64>, i32> {
+        match self.stat(path) {
+            Ok(st) => Ok(Some(st.size)),
+            Err(FsError(ENOENT)) => Ok(None),
+            Err(e) => Err(e.0),
+        }
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), i32> {
+        Fs::mkdir(self, path).map_err(|e| e.0)
+    }
+    fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
+        Fs::chmod(self, path, mode).map_err(|e| e.0)
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), i32> {
+        Fs::chown(self, path, Some(uid), Some(gid)).map_err(|e| e.0)
+    }
+    fn write_new(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
+        let f = self
+            .open(path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)
+            .map_err(|e| e.0)?;
+        if f.write(0, data).map_err(|e| e.0)? != data.len() {
+            return Err(ENOSPC);
+        }
+        f.close().map_err(|e| e.0)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        Fs::rename(self, from, to).map_err(|e| e.0)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), i32> {
+        Fs::unlink(self, path).map_err(|e| e.0)
+    }
+    fn replace(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
+        let f = self.open(path, O_WRITE).map_err(|e| e.0)?;
+        f.replace(data).map_err(|e| e.0)?;
+        f.close().map_err(|e| e.0)
     }
 }
 
@@ -236,6 +280,22 @@ impl File<'_> {
             done += n;
         }
         Ok(done)
+    }
+
+    /// Makes `data` the whole contents of the file, in one step: a failure or a power cut leaves
+    /// the old contents. At most [BUF_SIZE] bytes (EINVAL otherwise): it is a single request.
+    pub fn replace(&self, data: &[u8]) -> Res<()> {
+        if data.len() > BUF_SIZE {
+            return Err(FsError(EINVAL));
+        }
+        // SAFETY: as in read: the buffer is mapped, and data.len() <= BUF_SIZE was checked above.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
+        self.fs
+            .call(Request::Replace {
+                handle: self.h,
+                len: data.len() as u32,
+            })
+            .map(|_| ())
     }
 
     pub fn truncate(&self, len: u64) -> Res<()> {

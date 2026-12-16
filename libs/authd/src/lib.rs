@@ -14,4 +14,5 @@ pub mod defaults;
 pub mod firstboot;
 pub mod lockout;
 pub mod phc;
+pub mod sysfs;
 pub mod userdb;

@@ -1448,6 +1448,83 @@ impl Vfs {
         Ok(data.len())
     }
 
+    /// Replaces the whole contents of an open file in one step: afterwards the file holds exactly
+    /// `data`, or the call failed and the file is as it was. Owner, group, mode and links stay.
+    pub fn replace_contents(&mut self, ino: Ino, data: &[u8]) -> Res<()> {
+        self.need(ino, Access::W)?;
+        let (uid, old) = self.file_len(ino)?;
+        let mut new = Vec::new();
+        new.try_reserve_exact(data.len())
+            .map_err(|_| Errno::NoSpace)?;
+        new.extend_from_slice(data);
+        if data.len() > old {
+            self.charge(uid, data.len() - old, 0)?;
+        } else {
+            self.release(uid, old - data.len(), 0);
+        }
+        self.put_contents(ino, new)
+    }
+
+    /// Gives the file `to` the contents of the file named `from` and removes that name, in one
+    /// step: afterwards `to` is the same file as before (owner, group, mode, links) with the new
+    /// contents, or the call failed and both are as they were. `from` must be the only name of its
+    /// file, and nobody may have it open.
+    pub fn replace_from(&mut self, cwd: &str, from: &str, to: Ino) -> Res<()> {
+        self.check_removable(cwd, from)?;
+        let (p, name) = self.split_parent(cwd, from)?;
+        let src = *self.entries(p)?.get(&name).ok_or(Errno::NoEnt)?;
+        let (src_uid, len) = self.file_len(src)?;
+        let (uid, old) = self.file_len(to)?;
+        if src == to || self.node(src)?.nlink != 1 || self.pins.contains_key(&src) {
+            return Err(Errno::Inval);
+        }
+        self.need_may_remove(p, src)?;
+        self.need(src, Access::R)?;
+        self.need(to, Access::W)?;
+        // the source's bytes stop counting with its name, which may be what makes room
+        self.release(src_uid, len, 0);
+        if len > old {
+            if let Err(e) = self.charge(uid, len - old, 0) {
+                self.book(src_uid, len, 0);
+                return Err(e);
+            }
+        } else {
+            self.release(uid, old - len, 0);
+        }
+        let data = match &mut self.node_mut(src)?.kind {
+            Kind::File(d) => core::mem::take(d),
+            _ => return Err(Errno::Inval), // file_len has said it is a file
+        };
+        self.put_contents(to, data)?;
+        self.entries_mut(p)?.remove(&name);
+        self.release(src_uid, 0, entry_cost(&name));
+        let now = self.now;
+        self.node_mut(p)?.mtime = now;
+        self.drop_node(src);
+        Ok(())
+    }
+
+    /// The owner and length of a regular file.
+    fn file_len(&self, ino: Ino) -> Res<(u32, usize)> {
+        let n = self.node(ino)?;
+        match &n.kind {
+            Kind::File(d) => Ok((n.uid, d.len())),
+            Kind::Dir { .. } => Err(Errno::IsDir),
+            Kind::Symlink(_) => Err(Errno::Inval),
+        }
+    }
+
+    /// Puts `data` in place as the contents of a file. The caller has settled the accounting.
+    fn put_contents(&mut self, ino: Ino, data: Vec<u8>) -> Res<()> {
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        if let Kind::File(d) = &mut n.kind {
+            *d = data;
+        }
+        n.mtime = now;
+        Ok(())
+    }
+
     pub fn unlink(&mut self, cwd: &str, path: &str) -> Res<()> {
         self.check_removable(cwd, path)?;
         let (p, name) = self.split_parent(cwd, path)?;
