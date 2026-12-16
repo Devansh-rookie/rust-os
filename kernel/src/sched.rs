@@ -901,6 +901,20 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+#[cfg(feature = "dev-accounts")]
+/// (id, uid) of the live user processes named `name`, for the boot self-tests.
+pub fn live_named(name: &str) -> Vec<(u32, u32)> {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .filter(|t| t.space.is_some() && t.state != State::Dead && t.name == name)
+            .map(|t| (t.id, t.ident.uid))
+            .collect()
+    })
+}
+
 /// Asks a user process to die. It exits itself at its next kernel exit boundary, after unwinding,
 /// so nothing it holds (endpoint locks, capability Arcs) is leaked. Kernel threads cannot be killed:
 /// they may be preempted holding a non-IRQ lock, which would then never be released.

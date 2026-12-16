@@ -10,7 +10,11 @@
 //!   reused), binds it at the file service to the user's credentials, and replies with a send
 //!   capability for that badge. The user's identity exists only in that binding: nothing the login
 //!   program or the shell says can change it.
-//! - Logout: unbinds a session this service created.
+//! - Logout: unbinds a session this service created, and every session shared from it.
+//! - Share: a second badge with the identity of a live login session (the desktop's session daemon
+//!   reads and writes files for the user next to the user's shell).
+//! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
+//!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
 //!
 //! Anything unexpected on startup (bad bootstrap, unreadable or malformed database, scratch memory
 //! that does not fit) stops the service with a message instead of running with a guess.
@@ -23,12 +27,14 @@ use alloc::{string::String, vec, vec::Vec};
 use authd::argon2::{Block, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{DEV_PARAMS, DEV_POLICY};
+use authd::firstboot::{self, Refused};
+use authd::phc::NEW_SALT_LEN;
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
 };
 use linked_list_allocator::LockedHeap;
-use userland::fs::{Control, Fs};
+use userland::fs::{Control, Fs, FsError};
 use userland::*;
 
 const HEAP_SIZE: usize = 6 * 1024 * 1024;
@@ -87,6 +93,19 @@ fn read_text(fs: &Fs, path: &str) -> String {
     String::from_utf8(data).unwrap_or_else(|_| die(2, &alloc::format!("{path} is not valid UTF-8")))
 }
 
+/// Replaces the contents of /etc/shadow. One write puts the whole new text in place; a longer old
+/// text is cut off afterwards. Truncating first would leave a moment with no accounts at all.
+fn write_shadow(fs: &Fs, text: &str) -> Result<(), FsError> {
+    let f = fs.open("/etc/shadow", fsproto::wire::O_WRITE)?;
+    if f.write(0, text.as_bytes())? != text.len() {
+        return Err(FsError(fsproto::wire::ENOSPC));
+    }
+    if f.stat()?.size != text.len() as u64 {
+        f.truncate(text.len() as u64)?;
+    }
+    f.close()
+}
+
 fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
     let Ok(r) = Reply::new(status, value, home) else {
         return false;
@@ -111,13 +130,24 @@ fn send_reply(ep: u64, r: &Reply, xfer: u64) -> bool {
     send_timeout(ep, &m[..n], xfer, REPLY_TIMEOUT_MS) == 0
 }
 
+/// A file-service session this service bound.
+struct Live {
+    badge: u64,
+    /// The login session this one was shared from; None for a login session itself.
+    owner: Option<u64>,
+    cred: perm::Cred,
+    home: String,
+}
+
 struct Service {
     auth: Authenticator,
     scratch: Vec<Block>,
     root: u64,
+    /// The service's own file-service session (it owns /etc/shadow).
+    fs: Fs,
     control: Control,
     next_badge: u64,
-    live: Vec<u64>,
+    live: Vec<Live>,
 }
 
 impl Service {
@@ -153,8 +183,18 @@ impl Service {
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         };
-        if home.len() > MAX_HOME || self.live.len() >= MAX_LIVE {
-            print("authd: cannot start a session (home too long or too many sessions)\n");
+        if home.len() > MAX_HOME {
+            print("authd: cannot start a session (home too long)\n");
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        }
+        self.grant(ep, *cred, home, None);
+    }
+
+    /// Binds a new badge to `cred` and replies with the capability for it.
+    fn grant(&mut self, ep: u64, cred: perm::Cred, home: String, owner: Option<u64>) {
+        if self.live.len() >= MAX_LIVE {
+            print("authd: cannot start a session (too many sessions)\n");
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
@@ -184,31 +224,114 @@ impl Service {
         let sent = reply_granted(ep, badge, cred.uid(), &home, cap as u64);
         cap_close(cap as u64);
         if sent {
-            self.live.push(badge);
+            self.live.push(Live {
+                badge,
+                owner,
+                cred,
+                home,
+            });
         } else {
             // the client went away: do not leave a usable identity behind
             let _ = self.control.unbind(badge);
         }
     }
 
-    fn logout(&mut self, ep: u64, session: u64) {
-        let Some(i) = self.live.iter().position(|b| *b == session) else {
+    fn share(&mut self, ep: u64, session: u64) {
+        let Some(l) = self
+            .live
+            .iter()
+            .find(|l| l.badge == session && l.owner.is_none())
+        else {
             reply(ep, Status::BadRequest, 0, "", NO_CAP);
             return;
         };
-        match self.control.unbind(session) {
-            Ok(()) => {
-                self.live.swap_remove(i);
-                reply(ep, Status::LoggedOut, 0, "", NO_CAP);
-            }
-            Err(e) => {
-                print(&alloc::format!(
-                    "authd: unbind failed: {}\n",
-                    fsproto::wire::status_msg(e.0)
-                ));
-                reply(ep, Status::Failed, 0, "", NO_CAP);
+        let (cred, home) = (l.cred, l.home.clone());
+        self.grant(ep, cred, home, Some(session));
+    }
+
+    fn logout(&mut self, ep: u64, session: u64) {
+        if !self.live.iter().any(|l| l.badge == session) {
+            reply(ep, Status::BadRequest, 0, "", NO_CAP);
+            return;
+        }
+        let ending: Vec<u64> = self
+            .live
+            .iter()
+            .filter(|l| l.badge == session || l.owner == Some(session))
+            .map(|l| l.badge)
+            .collect();
+        let mut failed = false;
+        for badge in ending {
+            match self.control.unbind(badge) {
+                Ok(()) => self.live.retain(|l| l.badge != badge),
+                Err(e) => {
+                    print(&alloc::format!(
+                        "authd: unbind failed: {}\n",
+                        fsproto::wire::status_msg(e.0)
+                    ));
+                    failed = true;
+                }
             }
         }
+        let status = if failed {
+            Status::Failed
+        } else {
+            Status::LoggedOut
+        };
+        reply(ep, status, 0, "", NO_CAP);
+    }
+
+    fn setup(&mut self, ep: u64) {
+        let status = if firstboot::password_needed(self.auth.db()) {
+            Status::SetupNeeded
+        } else {
+            Status::SetupDone
+        };
+        reply(ep, status, 0, "", NO_CAP);
+    }
+
+    fn set_first(&mut self, ep: u64, password: &[u8]) {
+        let status = match self.store_first_password(password) {
+            Ok(()) => {
+                print("authd: the first password is set\n");
+                Status::SetupDone
+            }
+            Err(s) => s,
+        };
+        reply(ep, status, 0, "", NO_CAP);
+    }
+
+    fn store_first_password(&mut self, password: &[u8]) -> Result<(), Status> {
+        let refused = |r: Refused| match r {
+            Refused::AlreadySet => Status::Denied,
+            Refused::TooShort => Status::TooShort,
+            Refused::NoAccount | Refused::Hash(_) => Status::Failed,
+        };
+        firstboot::check(self.auth.db(), password).map_err(refused)?;
+        let mut salt = [0u8; NEW_SALT_LEN];
+        match getrandom(&mut salt) {
+            Ok(()) => {}
+            Err(e) if e == errno::ENOTSUP => return Err(Status::NoEntropy),
+            Err(_) => return Err(Status::Failed),
+        }
+        let db = firstboot::with_password(
+            self.auth.db(),
+            password,
+            DEV_PARAMS,
+            &salt,
+            &mut self.scratch,
+        )
+        .map_err(refused)?;
+        write_shadow(&self.fs, &db.to_shadow()).map_err(|e| {
+            print(&alloc::format!(
+                "authd: cannot store the password: {}\n",
+                fsproto::wire::status_msg(e.0)
+            ));
+            Status::Failed
+        })?;
+        // only what is stored becomes what is checked against
+        *self.auth.db_mut() = db;
+        Ok(())
     }
 }
 
@@ -247,12 +370,15 @@ pub extern "C" fn _start() -> ! {
         read_text(&fs, "/etc/group"),
         read_text(&fs, "/etc/shadow"),
     );
-    let db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
+    #[allow(unused_mut)]
+    let mut db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
         die(
             3,
             &alloc::format!("{:?}:{}: {:?}", e.file, e.line, e.reason),
         )
     });
+    #[cfg(not(feature = "dev-accounts"))]
+    firstboot::lock_development_hashes(&mut db);
     drop((passwd, group, shadow));
     let auth = Authenticator::new(db, DEV_POLICY, DEV_PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
@@ -278,6 +404,7 @@ pub extern "C" fn _start() -> ! {
         auth,
         scratch: vec![ZERO_BLOCK; blocks],
         root,
+        fs,
         control,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
@@ -297,6 +424,9 @@ pub extern "C" fn _start() -> ! {
         match Request::decode(&buf[..n as usize]) {
             Ok(Request::Login { user, password }) => svc.login(ep, user, password),
             Ok(Request::Logout { session }) => svc.logout(ep, session),
+            Ok(Request::Share { session }) => svc.share(ep, session),
+            Ok(Request::Setup) => svc.setup(ep),
+            Ok(Request::SetFirst { password }) => svc.set_first(ep, password),
             Err(_) => {
                 reply(ep, Status::BadRequest, 0, "", NO_CAP);
             }

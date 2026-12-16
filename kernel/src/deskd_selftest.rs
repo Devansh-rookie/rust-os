@@ -1,49 +1,75 @@
-//! Boot test of the desktop's Terminal path, without a display: the kernel's end of the link to
-//! `deskd` starts a session as alice, types into her EL0 shell and reads what it prints, uses the
-//! file requests the file manager and editor use, checks that her identity is enforced, ends the
-//! shell with `exit`, opens a second session, and finally closes the link (the daemon must stop
-//! its file service and exit).
+//! Boot test of the desktop's path without a display, from the kernel's end of the link to
+//! `deskd`: signing in through the login service, the EL0 shell behind the Terminal and the file
+//! requests of the file manager and editor. The link is closed at the end (the daemon must stop
+//! its services and exit).
+//!
+//! With the development accounts the session is alice's: authd checks the password, the shell runs
+//! as that uid and the file service enforces that identity, a shell that prints a lot does not keep
+//! the daemon from its commands, what a session left running dies at sign-out and when the shell
+//! exits, and a new session replaces one that was never stopped. Without them (a release image) the
+//! check is that nobody can sign in until a first password is chosen, and that it then works.
 use crate::{deskd, desktop, irq, sched};
-use alloc::{string::String, vec::Vec};
-use deskproto::{FromDeskd, FsRep, FsReq, ToDeskd};
+use alloc::{format, string::String, vec::Vec};
+use deskproto::{AuthReply, FromDeskd, ToDeskd};
+#[cfg(feature = "dev-accounts")]
+use deskproto::{FsRep, FsReq};
 
-/// Reads the daemon's messages until `done` accepts what has arrived; panics after `ms`.
-fn until(
+/// Reads the daemon's messages until `done` accepts what has arrived; false after `ms`.
+fn arrives(
     link: &mut deskd::Link,
     ms: u64,
     what: &str,
     seen: &mut Vec<FromDeskd>,
     mut done: impl FnMut(&[FromDeskd]) -> bool,
-) {
+) -> bool {
     let t0 = desktop::uptime_ms();
     loop {
         link.poll(seen)
             .unwrap_or_else(|e| panic!("desktop session: {what}: {e}"));
         if done(seen) {
-            return;
+            return true;
         }
-        assert!(
-            desktop::uptime_ms() < t0 + ms,
-            "desktop session: timed out waiting for {what}; got {seen:?} (text {:?})",
-            text(seen)
-        );
+        if desktop::uptime_ms() >= t0 + ms {
+            return false;
+        }
         irq::wait();
     }
+}
+
+/// Like [arrives]; panics after `ms`.
+fn until(
+    link: &mut deskd::Link,
+    ms: u64,
+    what: &str,
+    seen: &mut Vec<FromDeskd>,
+    done: impl FnMut(&[FromDeskd]) -> bool,
+) {
+    assert!(
+        arrives(link, ms, what, seen, done),
+        "desktop session: timed out waiting for {what}; got {} messages, the last {:?}",
+        seen.len(),
+        seen.last()
+    );
 }
 
 fn text(seen: &[FromDeskd]) -> String {
     let mut b = Vec::new();
     for m in seen {
-        if let FromDeskd::Output(o) = m {
-            b.extend_from_slice(o);
+        if let FromDeskd::Output { data, .. } = m {
+            b.extend_from_slice(data);
         }
     }
     String::from_utf8_lossy(&b).into_owned()
 }
 
-fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
-    link.send(&ToDeskd::Fs { id, req })
+fn send(link: &mut deskd::Link, m: &ToDeskd) {
+    link.send(m)
         .unwrap_or_else(|e| panic!("desktop session: {e}"));
+}
+
+#[cfg(feature = "dev-accounts")]
+fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
+    send(link, &ToDeskd::Fs { id, req });
     let mut seen = Vec::new();
     until(link, 20_000, "a file reply", &mut seen, |s| {
         s.iter()
@@ -57,41 +83,390 @@ fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
         .expect("reply present")
 }
 
-fn start(link: &mut deskd::Link) {
-    link.send(&ToDeskd::Start {
-        uid: 1000,
-        gid: 100,
-        groups: Vec::new(),
-        home: "/home/alice".into(),
-    })
-    .unwrap_or_else(|e| panic!("desktop session: {e}"));
+/// Puts a name and password to the daemon and returns what the login service said.
+fn sign_in(link: &mut deskd::Link, id: u32, unlock: bool, name: &str, password: &str) -> AuthReply {
+    send(
+        link,
+        &ToDeskd::Auth {
+            id,
+            unlock,
+            name: name.into(),
+            password: password.as_bytes().to_vec(),
+        },
+    );
+    let mut seen = Vec::new();
+    let answer = |m: &FromDeskd| match m {
+        FromDeskd::Auth { id: i, reply } if *i == id => Some(reply.clone()),
+        _ => None,
+    };
+    until(link, 90_000, "the answer to a sign-in", &mut seen, |s| {
+        s.iter().any(|m| answer(m).is_some())
+    });
+    seen.iter().find_map(answer).expect("answer present")
+}
+
+/// Whether `text` ends in the shell's prompt (root's is `# `).
+fn at_prompt(text: &str) -> bool {
+    text.ends_with("$ ") || text.ends_with("# ")
+}
+
+/// Starts the shell of a granted sign-in and waits for its prompt.
+fn start(link: &mut deskd::Link, session: u32) {
+    send(link, &ToDeskd::Start { session });
+    let mut seen = Vec::new();
+    until(link, 20_000, "the shell prompt", &mut seen, |s| {
+        s.contains(&FromDeskd::Started { session }) && at_prompt(&text(s))
+    });
+}
+
+/// Types a command line and waits for the prompt that follows it.
+fn command(link: &mut deskd::Link, line: &str) -> String {
+    send(link, &ToDeskd::Input(format!("{line}\n").into_bytes()));
+    let mut seen = Vec::new();
+    until(link, 60_000, line, &mut seen, |s| {
+        text(s).contains('\n') && at_prompt(&text(s))
+    });
+    text(&seen)
+}
+
+#[cfg(feature = "dev-accounts")]
+/// True once no live process named `name` is left. A kill only marks a process, so this waits a
+/// while, reading the daemon's messages meanwhile; what is still there afterwards is killed, so a
+/// failure does not leave it running.
+fn all_gone(link: &mut deskd::Link, name: &str) -> bool {
+    let mut seen = Vec::new();
+    let gone = arrives(link, 5_000, name, &mut seen, |_| {
+        sched::live_named(name).is_empty()
+    });
+    for (id, _) in sched::live_named(name) {
+        sched::kill(id);
+    }
+    gone
+}
+
+#[cfg(feature = "dev-accounts")]
+/// Starts `spin` from the session's shell and waits until it exists.
+fn leave_a_program_running(link: &mut deskd::Link) {
+    command(link, "bg spin");
+    let mut seen = Vec::new();
+    until(link, 10_000, "the background program", &mut seen, |_| {
+        !sched::live_named("spin").is_empty()
+    });
+}
+
+#[cfg(feature = "dev-accounts")]
+/// Failures of the lifecycle checks, reported together at the end.
+struct Checks(Vec<&'static str>);
+
+#[cfg(feature = "dev-accounts")]
+impl Checks {
+    fn expect(&mut self, ok: bool, what: &'static str) {
+        if !ok {
+            crate::println!("selftest: desktop session: FAILED: {what}");
+            self.0.push(what);
+        }
+    }
+}
+
+#[cfg(feature = "dev-accounts")]
+/// A shell that prints far more than fits in the pipes (built-ins, so nothing slows it down), read
+/// slowly: a file request sent after the first of it must be answered long before the output ends.
+fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks) {
+    // what one `help` prints: the answer to a typed one, less the echoed line and the prompt
+    let help = command(link, "help").len() - "help\n$ ".len();
+    const PER_LINE: usize = 36;
+    const LINES: usize = 10;
+    let mut line = "help;".repeat(PER_LINE - 1);
+    line.push_str("help\n");
+    let total = help * PER_LINE * LINES;
+    assert!(
+        total > 64 * 1024,
+        "desktop session: too little output to tell"
+    );
+    for _ in 0..LINES {
+        send(link, &ToDeskd::Input(line.clone().into_bytes()));
+    }
+    let printed = |s: &[FromDeskd]| -> usize {
+        s.iter()
+            .map(|m| match m {
+                FromDeskd::Output { data, .. } => data.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let mut seen = Vec::new();
+    let slowly = |link: &mut deskd::Link, seen: &mut Vec<FromDeskd>| {
+        // slower than the shell prints, as a desktop that has to repaint is
+        sched::sleep_ms(10);
+        link.poll_at_most(1024, seen)
+            .unwrap_or_else(|e| panic!("desktop session: {e}"));
+    };
+    until(link, 20_000, "the first output", &mut seen, |s| {
+        printed(s) > 4096
+    });
+    // by now the daemon waits for room in its pipe and the shell's pipe has filled up behind it
+    for _ in 0..15 {
+        slowly(link, &mut seen);
+    }
+    send(
+        link,
+        &ToDeskd::Fs {
+            id: 21,
+            req: FsReq::Stat {
+                path: "/home/alice".into(),
+            },
+        },
+    );
+    let t0 = desktop::uptime_ms();
+    let answered = |s: &[FromDeskd]| {
+        s.iter()
+            .position(|m| matches!(m, FromDeskd::Fs { id: 21, .. }))
+    };
+    let at = loop {
+        if let Some(at) = answered(&seen) {
+            break at;
+        }
+        assert!(
+            desktop::uptime_ms() < t0 + 120_000,
+            "desktop session: no answer to a file request during output"
+        );
+        slowly(link, &mut seen);
+    };
+    checks.expect(
+        printed(&seen[..at]) < total / 2,
+        "commands are served while the shell prints",
+    );
+    until(link, 120_000, "the end of the output", &mut seen, |s| {
+        printed(s) >= total && text(&s[s.len().saturating_sub(2)..]).ends_with("$ ")
+    });
+}
+
+/// Starts the daemon and waits until it says what it found.
+fn open_link(disk: bool) -> (deskd::Link, FromDeskd) {
+    let mut link = deskd::spawn(disk).unwrap_or_else(|e| panic!("desktop session: {e}"));
+    let mut seen = Vec::new();
+    until(&mut link, 90_000, "the services", &mut seen, |s| {
+        s.iter().any(|m| matches!(m, FromDeskd::Accounts { .. }))
+    });
+    assert_eq!(
+        seen.first(),
+        Some(&FromDeskd::Ready { persistent: disk }),
+        "where the file service keeps its files"
+    );
+    let accounts = seen
+        .into_iter()
+        .find(|m| matches!(m, FromDeskd::Accounts { .. }))
+        .expect("accounts present");
+    (link, accounts)
+}
+
+/// Closing the link stops the daemon and its services.
+fn close(link: deskd::Link) {
+    let pid = link.pid;
+    drop(link);
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot().iter().any(|t| t.0 == pid) {
+        assert!(
+            desktop::uptime_ms() < t0 + 10_000,
+            "deskd did not exit when the link closed"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
 }
 
 pub fn run() {
-    let mut link = deskd::spawn().unwrap_or_else(|e| panic!("desktop session: {e}"));
-    let pid = link.pid;
-    let mut seen = Vec::new();
-    until(&mut link, 90_000, "the file service", &mut seen, |s| {
-        s.contains(&FromDeskd::Ready)
-    });
+    let (mut link, accounts) = open_link(false);
+    let summary = scenario(&mut link, accounts);
+    close(link);
+    crate::println!("selftest: desktop session OK ({summary})");
+}
 
-    start(&mut link);
-    until(&mut link, 20_000, "the shell prompt", &mut seen, |s| {
-        s.contains(&FromDeskd::Started) && text(s).ends_with("$ ")
-    });
+/// The desktop's files are on the disk: the first boot of the persistence test (`reboot` false)
+/// saves a file through the daemon, the second boot reads it back.
+#[cfg(feature = "dev-accounts")]
+pub fn persistence(reboot: bool) {
+    if !crate::virtio_blk::present() {
+        crate::println!("selftest: desktop persistence SKIPPED: no disk");
+        return;
+    }
+    let (mut link, _) = open_link(true);
+    let granted = sign_in(&mut link, 1, false, "alice", "wonderland");
+    assert!(matches!(granted, AuthReply::Granted { uid: 1000, .. }));
+    start(&mut link, 1);
+    let path = String::from("/home/alice/desk-kept.txt");
+    let text = b"saved at the desktop before a reboot".to_vec();
+    if reboot {
+        let len = 100;
+        let read = FsReq::Read {
+            path,
+            offset: 0,
+            len,
+        };
+        assert_eq!(
+            fs(&mut link, 1, read),
+            FsRep::Data(text),
+            "a file saved at the desktop before the reboot"
+        );
+    } else {
+        let wrote = FsRep::Wrote(text.len() as u32);
+        let write = FsReq::Write {
+            path,
+            offset: 0,
+            truncate: true,
+            data: text,
+        };
+        assert_eq!(fs(&mut link, 1, write), wrote);
+    }
+    send(&mut link, &ToDeskd::Stop);
+    close(link);
+    if reboot {
+        crate::println!(
+            "selftest: desktop persistence OK (a file saved before the reboot is there)"
+        );
+    } else {
+        crate::println!("selftest: desktop persistence: saved a file for the next boot");
+    }
+}
+
+/// An image without the development accounts: nobody gets in until a first password is chosen.
+#[cfg(not(feature = "dev-accounts"))]
+fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
+    assert_eq!(
+        accounts,
+        FromDeskd::Accounts {
+            setup: true,
+            users: Vec::new()
+        },
+        "a fresh system without development accounts must ask for a password"
+    );
+    let attempts = [("root", "ferrite"), ("alice", "guess"), ("root", "")];
+    for (id, (name, password)) in (100u32..).zip(attempts) {
+        assert!(
+            !matches!(
+                sign_in(link, id, false, name, password),
+                AuthReply::Granted { .. }
+            ),
+            "{name} signed in to an image without built-in passwords"
+        );
+    }
+    "no built-in password"
+}
+
+/// The first password of an image without the development accounts, chosen through the daemon as
+/// the login screen does. Runs once the kernel has its entropy source (the salt is random), on a
+/// daemon of its own whose files are in memory: the password is gone with it.
+#[cfg(not(feature = "dev-accounts"))]
+pub fn first_password() {
+    use deskproto::SetupReply;
+    let (mut link, _) = open_link(false);
+    let link_ref = &mut link;
+    let setup = |link: &mut deskd::Link, id: u32, password: &str| {
+        send(
+            link,
+            &ToDeskd::Setup {
+                id,
+                password: password.as_bytes().to_vec(),
+            },
+        );
+        let mut seen = Vec::new();
+        let answer = |m: &FromDeskd| match m {
+            FromDeskd::Setup { id: i, reply } if *i == id => Some(*reply),
+            _ => None,
+        };
+        until(
+            link,
+            90_000,
+            "the answer to a first password",
+            &mut seen,
+            |s| s.iter().any(|m| answer(m).is_some()),
+        );
+        seen.iter().find_map(answer).expect("answer present")
+    };
+    assert_eq!(setup(link_ref, 1, "short"), SetupReply::TooShort);
+    let chosen = "selftest only";
+    match setup(link_ref, 2, chosen) {
+        SetupReply::Done => {
+            assert_eq!(setup(link_ref, 3, "somebody else"), SetupReply::AlreadySet);
+            assert_eq!(
+                sign_in(link_ref, 4, false, "root", "somebody else"),
+                AuthReply::Denied
+            );
+            assert_eq!(
+                sign_in(link_ref, 5, false, "root", chosen),
+                AuthReply::Granted {
+                    uid: 0,
+                    gid: 0,
+                    home: "/root".into()
+                }
+            );
+            start(link_ref, 5);
+            let out = command(link_ref, "echo hi from the desktop shell");
+            assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
+            send(link_ref, &ToDeskd::Stop);
+            close(link);
+            crate::println!(
+                "selftest: first password OK (set once through authd, then signs root in at the desktop)"
+            );
+        }
+        SetupReply::NoEntropy => {
+            close(link);
+            crate::println!("selftest: first password SKIPPED: no random number source");
+        }
+        other => panic!("desktop session: setting the first password: {other:?}"),
+    }
+}
+
+#[cfg(feature = "dev-accounts")]
+fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
+    assert_eq!(
+        accounts,
+        FromDeskd::Accounts {
+            setup: false,
+            users: ["root", "alice", "bob"].map(String::from).to_vec()
+        }
+    );
+    let mut checks = Checks(Vec::new());
+    let alice = AuthReply::Granted {
+        uid: 1000,
+        gid: 100,
+        home: "/home/alice".into(),
+    };
+    let open = |link: &mut deskd::Link, session: u32| {
+        assert_eq!(sign_in(link, session, false, "alice", "wonderland"), alice);
+        start(link, session);
+    };
+    // the password is checked, by the login service
+    assert_eq!(
+        sign_in(link, 100, false, "alice", "not it"),
+        AuthReply::Denied
+    );
+    // and without a sign-in there is no session, also not after a mere unlock
+    assert_eq!(sign_in(link, 101, true, "alice", "wonderland"), alice);
+    send(link, &ToDeskd::Start { session: 101 });
     let mut seen = Vec::new();
-    link.send(&ToDeskd::Input(
-        b"echo hi from the desktop shell\n".to_vec(),
-    ))
-    .unwrap_or_else(|e| panic!("desktop session: {e}"));
-    until(&mut link, 20_000, "the echo output", &mut seen, |s| {
-        text(s).contains("\nhi from the desktop shell\n") && text(s).ends_with("$ ")
+    until(link, 20_000, "the refusal to start", &mut seen, |s| {
+        s.iter()
+            .any(|m| matches!(m, FromDeskd::Fail { session: 101, .. }))
     });
+    assert!(
+        sched::live_named("sh").is_empty(),
+        "a shell runs without a sign-in"
+    );
+
+    open(link, 1);
+    let shells = sched::live_named("sh");
+    checks.expect(
+        shells.len() == 1 && shells[0].1 == 1000,
+        "the shell runs as the signed-in uid",
+    );
+    let out = command(link, "echo hi from the desktop shell");
+    assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
 
     // the file requests of the file manager and the editor, as alice
     let path = || String::from("/home/alice/desk-note.txt");
     let w = fs(
-        &mut link,
+        link,
         1,
         FsReq::Write {
             path: path(),
@@ -102,7 +477,7 @@ pub fn run() {
     );
     assert_eq!(w, FsRep::Wrote(22), "write through the daemon");
     let r = fs(
-        &mut link,
+        link,
         2,
         FsReq::Read {
             path: path(),
@@ -112,7 +487,7 @@ pub fn run() {
     );
     assert_eq!(r, FsRep::Data(b"written by the desktop".to_vec()));
     assert!(matches!(
-        fs(&mut link, 3, FsReq::Stat { path: path() }),
+        fs(link, 3, FsReq::Stat { path: path() }),
         FsRep::Stat {
             size: 22,
             dir: false,
@@ -121,7 +496,7 @@ pub fn run() {
     ));
     assert!(matches!(
         fs(
-            &mut link,
+            link,
             4,
             FsReq::Entry {
                 path: "/home/alice".into(),
@@ -131,16 +506,12 @@ pub fn run() {
         FsRep::Entry(Some(_))
     ));
     // and the shell sees the same file
-    let mut seen = Vec::new();
-    link.send(&ToDeskd::Input(b"cat desk-note.txt\n".to_vec()))
-        .unwrap_or_else(|e| panic!("desktop session: {e}"));
-    until(&mut link, 20_000, "cat output", &mut seen, |s| {
-        text(s).contains("written by the desktop") && text(s).ends_with("$ ")
-    });
+    let out = command(link, "cat desk-note.txt");
+    assert!(out.contains("written by the desktop"), "{out:?}");
     // her identity is enforced: no reading the password hashes, no writing in /etc
     assert_eq!(
         fs(
-            &mut link,
+            link,
             5,
             FsReq::Read {
                 path: "/etc/shadow".into(),
@@ -152,7 +523,7 @@ pub fn run() {
     );
     assert_eq!(
         fs(
-            &mut link,
+            link,
             6,
             FsReq::Write {
                 path: "/etc/evil".into(),
@@ -164,24 +535,29 @@ pub fn run() {
         FsRep::Err(fsproto::wire::EACCES)
     );
 
-    // exit ends the session; the shell's status comes back
+    printing_does_not_block_commands(link, &mut checks);
+
+    // exit ends the session; the shell's status comes back, and what it left running is ended
+    leave_a_program_running(link);
+    send(link, &ToDeskd::Input(b"exit\n".to_vec()));
     let mut seen = Vec::new();
-    link.send(&ToDeskd::Input(b"exit\n".to_vec()))
-        .unwrap_or_else(|e| panic!("desktop session: {e}"));
-    until(&mut link, 20_000, "the shell to exit", &mut seen, |s| {
-        s.contains(&FromDeskd::Exited(0))
+    until(link, 20_000, "the shell to exit", &mut seen, |s| {
+        s.contains(&FromDeskd::Exited {
+            session: 1,
+            code: 0,
+        })
     });
+    checks.expect(
+        all_gone(link, "spin"),
+        "a background program dies when its shell exits",
+    );
 
     // a second session sees the files of the first (the file service lives for the whole boot),
-    // and Stop ends it without the shell's help
-    start(&mut link);
-    let mut seen = Vec::new();
-    until(&mut link, 20_000, "the second shell", &mut seen, |s| {
-        s.contains(&FromDeskd::Started) && text(s).ends_with("$ ")
-    });
+    // and Stop ends it, with what it started, without the shell's help
+    open(link, 2);
     assert_eq!(
         fs(
-            &mut link,
+            link,
             7,
             FsReq::Read {
                 path: path(),
@@ -191,26 +567,43 @@ pub fn run() {
         ),
         FsRep::Data(b"written by the desktop".to_vec())
     );
-    link.send(&ToDeskd::Stop)
-        .unwrap_or_else(|e| panic!("desktop session: {e}"));
+    leave_a_program_running(link);
+    send(link, &ToDeskd::Stop);
     assert_eq!(
-        fs(&mut link, 8, FsReq::Stat { path: path() }),
+        fs(link, 8, FsReq::Stat { path: path() }),
         FsRep::Err(fsproto::wire::EACCES),
         "after Stop nobody may use the user's identity"
     );
-
-    // closing the link stops the daemon and its file service
-    drop(link);
-    let t0 = desktop::uptime_ms();
-    while sched::snapshot().iter().any(|t| t.0 == pid) {
-        assert!(
-            desktop::uptime_ms() < t0 + 10_000,
-            "deskd did not exit when the link closed"
-        );
-        sched::yield_now();
-        irq::wait();
-    }
-    crate::println!(
-        "selftest: desktop session OK (EL0 shell on pipes as alice, file requests, identity, restart, stop)"
+    checks.expect(
+        all_gone(link, "spin"),
+        "a background program dies when its user signs out",
     );
+
+    // a Start while a session is still open ends that session and runs the new one
+    open(link, 3);
+    let old = sched::live_named("sh");
+    assert_eq!(sign_in(link, 4, false, "alice", "wonderland"), alice);
+    send(link, &ToDeskd::Start { session: 4 });
+    let mut seen = Vec::new();
+    let replaced = arrives(link, 20_000, "the replacing shell", &mut seen, |s| {
+        s.contains(&FromDeskd::Started { session: 4 }) && text(s).ends_with("$ ")
+    });
+    checks.expect(replaced, "a new session replaces one that was not stopped");
+    if replaced {
+        let now = sched::live_named("sh");
+        checks.expect(
+            now.len() == 1 && !old.contains(&now[0]),
+            "the replaced session's shell is gone",
+        );
+    }
+    send(link, &ToDeskd::Stop);
+    checks.expect(all_gone(link, "sh"), "no shell is left after Stop");
+
+    assert!(
+        checks.0.is_empty(),
+        "desktop session: {} check(s) failed: {:?}",
+        checks.0.len(),
+        checks.0
+    );
+    "sign-in through authd, EL0 shell on pipes as alice, file requests, identity, output flood, logout and exit kill the job, restart, stop"
 }

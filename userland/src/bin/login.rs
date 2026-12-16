@@ -5,7 +5,9 @@
 //! Handle 0 is a send capability for authd's request endpoint. Options: `--sessions N` leaves
 //! after N completed sessions (used by the boot test); without it login runs forever.
 //!
-//! Every failure to authenticate prints the same line, whether the name exists or not.
+//! Every failure to authenticate prints the same line, whether the name exists or not. While no
+//! account has a password at all (a system without the development accounts, on its first boot),
+//! login asks for root's password twice and has authd store it before it shows the prompt.
 #![no_std]
 #![no_main]
 
@@ -16,6 +18,8 @@ use userland::*;
 
 /// How long a prompt waits for the next key before it gives up (the kernel allows at most 60 s).
 const IDLE_MS: u64 = 60_000;
+/// How long the processes of a finished session get to die before login says they have not.
+const JOB_END_MS: u64 = 2000;
 /// How long to wait for authd to take a request, and for its answer (one Argon2 hash and more).
 const SEND_MS: u64 = 10_000;
 const ANSWER_MS: u64 = 60_000;
@@ -30,6 +34,10 @@ enum Answer {
     },
     Denied,
     LoggedOut,
+    SetupNeeded,
+    SetupDone,
+    TooShort,
+    NoEntropy,
     Locked(u64),
     Busy,
     Failed,
@@ -89,6 +97,10 @@ fn ask(req: &Request) -> Answer {
             Status::Busy => Answer::Busy,
             Status::Failed | Status::BadRequest => Answer::Failed,
             Status::LoggedOut => Answer::LoggedOut,
+            Status::SetupNeeded => Answer::SetupNeeded,
+            Status::SetupDone => Answer::SetupDone,
+            Status::TooShort => Answer::TooShort,
+            Status::NoEntropy => Answer::NoEntropy,
         },
         Err(_) => Answer::Garbled,
     };
@@ -96,6 +108,68 @@ fn ask(req: &Request) -> Answer {
         cap_close(cap as u64); // a capability that came with a refusal is not wanted
     }
     a
+}
+
+/// Asks for the system's first password and has authd store it. Returns when there is nothing
+/// (more) to ask for: a password is set, or authd could not be asked (the login prompt says so).
+fn first_password(con: &mut SysConsole, rd: &mut LineReader) {
+    while matches!(ask(&Request::Setup), Answer::SetupNeeded) {
+        print("This system has no password yet. Choose one for root.\nNew password: ");
+        let mut first = [0u8; MAX_PASSWORD];
+        let len = match rd.read_line(con, false, IDLE_MS) {
+            Ok(Done::Line) => {
+                first[..rd.line().len()].copy_from_slice(rd.line().as_bytes());
+                rd.line().len()
+            }
+            Ok(Done::Rejected(_)) => {
+                print("login: that cannot be typed as a password\n");
+                continue;
+            }
+            Ok(Done::Interrupted) | Ok(Done::Eof) | Err(IoError::Timeout) => {
+                print("\n");
+                continue;
+            }
+            Err(IoError::Lost) => {
+                print("\nlogin: console input was lost; start again\n");
+                continue;
+            }
+            Err(IoError::Other(e)) => {
+                uprintln!("login: console read failed ({e})");
+                exit(1)
+            }
+        };
+        rd.wipe();
+        print("Again: ");
+        let same = matches!(rd.read_line(con, false, IDLE_MS), Ok(Done::Line))
+            && rd.line().as_bytes() == &first[..len];
+        rd.wipe();
+        let answer = if same {
+            Some(ask(&Request::SetFirst {
+                password: &first[..len],
+            }))
+        } else {
+            None
+        };
+        first.fill(0);
+        core::hint::black_box(&first);
+        match answer {
+            None => print("login: the passwords do not match\n"),
+            Some(Answer::SetupDone) => print("login: password set; sign in as root\n"),
+            Some(Answer::TooShort) => print("login: use at least 8 characters\n"),
+            // somebody set it at the desktop in the meantime
+            Some(Answer::Denied) => {}
+            Some(Answer::NoEntropy) => {
+                print(
+                    "login: a password cannot be stored safely: this machine has no random number source (add -device virtio-rng-device)\n",
+                );
+                sleep_ms(5000);
+            }
+            Some(_) => {
+                print("login: the password could not be stored\n");
+                sleep_ms(5000);
+            }
+        }
+    }
 }
 
 fn usage() -> ! {
@@ -116,6 +190,25 @@ fn parse_args(ptr: usize, len: usize) -> u64 {
     }
 }
 
+/// Ends what the shell `pid` left running: it headed the session's job, which still holds its
+/// background programs and whatever they started.
+fn end_job(pid: i64) {
+    let n = kill_job(pid);
+    if n <= 0 {
+        return; // nothing was left
+    }
+    // a kill only marks a process: wait until the job is empty
+    let t0 = uptime_ms();
+    while kill_job(pid) >= 0 {
+        if uptime_ms() - t0 >= JOB_END_MS {
+            uprintln!("login: programs of the session are still running");
+            return;
+        }
+        sleep_ms(10);
+    }
+    uprintln!("login: stopped {n} program(s) the session left running");
+}
+
 fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool {
     uprintln!("login: starting a session for {user} (uid {uid})");
     // the shell runs as the account's uid through the kernel's checked path: only a system process
@@ -129,6 +222,7 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
             let (p, code) = wait();
             if p == pid {
                 uprintln!("login: session ended (status {code})");
+                end_job(pid);
                 break;
             }
             if p < 0 {
@@ -157,6 +251,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     loop {
         // a password line that was abandoned or refused does not wait for the next read to go
         rd.wipe();
+        first_password(&mut con, &mut rd);
         print("login: ");
         let mut user = [0u8; MAX_USER];
         let user_len = match rd.read_line(&mut con, true, IDLE_MS) {
@@ -237,9 +332,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             Answer::Unavailable(e) => {
                 uprintln!("login: the login service did not answer (error {e})")
             }
-            Answer::Garbled | Answer::LoggedOut => {
-                print("login: unintelligible answer from the login service\n")
-            }
+            Answer::Garbled
+            | Answer::LoggedOut
+            | Answer::SetupNeeded
+            | Answer::SetupDone
+            | Answer::TooShort
+            | Answer::NoEntropy => print("login: unintelligible answer from the login service\n"),
         }
     }
 }

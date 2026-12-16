@@ -8,11 +8,16 @@
 //! The same channel carries the terminal's bytes (what the shell reads and prints) and the file
 //! requests of the desktop's file manager and text editor, so both see the file service as the
 //! signed-in user.
+//!
+//! Sessions have an identity: every message about one names it, and the desktop acts only on the
+//! messages of the session it started last (see [session::Gate]).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 use alloc::{string::String, vec::Vec};
+
+pub mod session;
 
 /// Longest payload of one frame.
 pub const MAX_PAYLOAD: usize = 1000;
@@ -22,8 +27,11 @@ pub const HEADER: usize = 3;
 pub const MAX_DATA: usize = 800;
 /// Longest path a request may name (the file service's limit).
 pub const MAX_PATH: usize = 120;
-/// Most supplementary groups of a session.
-pub const MAX_GROUPS: usize = 16;
+/// Longest user name and password a sign-in request carries (the login service's limits).
+pub const MAX_NAME: usize = 32;
+pub const MAX_PASSWORD: usize = 128;
+/// Most accounts the daemon names for the login screen.
+pub const MAX_USERS: usize = 16;
 
 /// Why bytes are not a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,12 +107,10 @@ pub enum FsRep {
 /// Kernel to daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToDeskd {
-    /// Starts the signed-in user's shell.
+    /// Starts the shell of the session that the sign-in request `session` was granted. A session
+    /// that is still open is ended first.
     Start {
-        uid: u32,
-        gid: u32,
-        groups: Vec<u32>,
-        home: String,
+        session: u32,
     },
     /// Keystrokes for the shell.
     Input(Vec<u8>),
@@ -114,21 +120,94 @@ pub enum ToDeskd {
         id: u32,
         req: FsReq,
     },
+    /// Checks a name and password with the login service; answered with [FromDeskd::Auth]. When the
+    /// answer is [AuthReply::Granted] the daemon holds the sign-in for a `Start { session: id }`,
+    /// unless `unlock` asked for the check alone.
+    Auth {
+        id: u32,
+        unlock: bool,
+        name: String,
+        password: Vec<u8>,
+    },
+    /// Sets the system's first password; answered with [FromDeskd::Setup].
+    Setup {
+        id: u32,
+        password: Vec<u8>,
+    },
+}
+
+/// What a sign-in request came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthReply {
+    Granted {
+        uid: u32,
+        gid: u32,
+        home: String,
+    },
+    /// Wrong name or password (the two are not told apart).
+    Denied,
+    /// Too many recent failures: retry after this many milliseconds.
+    Locked {
+        retry_after_ms: u64,
+    },
+    /// Too many names are locked to take another attempt now.
+    Busy,
+    /// The login service could not be asked, or could not finish.
+    Failed,
+}
+
+/// What a request to set the first password came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupReply {
+    Done,
+    /// Some account has a password already.
+    AlreadySet,
+    TooShort,
+    /// The machine has no random number source to salt a hash with.
+    NoEntropy,
+    Failed,
 }
 
 /// Daemon to kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromDeskd {
-    /// The file service is up and the system files are installed.
-    Ready,
+    /// The file service and the login service are up and the system files are installed. Without
+    /// `persistent` the files are in memory and gone after a restart.
+    Ready {
+        persistent: bool,
+    },
+    /// Who can sign in: the accounts with a password, or nobody yet and a first password to set.
+    Accounts {
+        setup: bool,
+        users: Vec<String>,
+    },
+    Auth {
+        id: u32,
+        reply: AuthReply,
+    },
+    Setup {
+        id: u32,
+        reply: SetupReply,
+    },
     /// The shell of the session is running.
-    Started,
-    /// What the shell printed.
-    Output(Vec<u8>),
-    /// The shell ended (with its exit status); the session is closed.
-    Exited(i64),
-    /// A request could not be carried out.
-    Fail(String),
+    Started {
+        session: u32,
+    },
+    /// What the session's shell printed.
+    Output {
+        session: u32,
+        data: Vec<u8>,
+    },
+    /// The session's shell ended (with its exit status); the session is closed.
+    Exited {
+        session: u32,
+        code: i64,
+    },
+    /// A request of the session could not be carried out.
+    Fail {
+        session: u32,
+        why: String,
+    },
     Fs {
         id: u32,
         rep: FsRep,
@@ -407,22 +486,8 @@ impl Message for ToDeskd {
     fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = W(Vec::new());
         let ty = match self {
-            ToDeskd::Start {
-                uid,
-                gid,
-                groups,
-                home,
-            } => {
-                if groups.len() > MAX_GROUPS {
-                    return Err(ProtoError::Malformed);
-                }
-                w.u32(*uid);
-                w.u32(*gid);
-                w.u8(groups.len() as u8);
-                for g in groups {
-                    w.u32(*g);
-                }
-                w.str(home);
+            ToDeskd::Start { session } => {
+                w.u32(*session);
                 1
             }
             ToDeskd::Input(b) => {
@@ -435,6 +500,29 @@ impl Message for ToDeskd {
                 req.put(&mut w);
                 4
             }
+            ToDeskd::Auth {
+                id,
+                unlock,
+                name,
+                password,
+            } => {
+                if name.len() > MAX_NAME || password.len() > MAX_PASSWORD {
+                    return Err(ProtoError::Malformed);
+                }
+                w.u32(*id);
+                w.u8(u8::from(*unlock));
+                w.str(name);
+                w.bytes(password);
+                5
+            }
+            ToDeskd::Setup { id, password } => {
+                if password.len() > MAX_PASSWORD {
+                    return Err(ProtoError::Malformed);
+                }
+                w.u32(*id);
+                w.bytes(password);
+                6
+            }
         };
         frame(ty, w)
     }
@@ -442,23 +530,7 @@ impl Message for ToDeskd {
     fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
         let mut r = R(payload);
         let m = match ty {
-            1 => {
-                let (uid, gid, n) = (r.u32()?, r.u32()?, r.u8()? as usize);
-                if n > MAX_GROUPS {
-                    return Err(ProtoError::Malformed);
-                }
-                let mut groups = Vec::new();
-                for _ in 0..n {
-                    groups.push(r.u32()?);
-                }
-                let home = r.path()?;
-                ToDeskd::Start {
-                    uid,
-                    gid,
-                    groups,
-                    home,
-                }
-            }
+            1 => ToDeskd::Start { session: r.u32()? },
             2 => {
                 let b = r.0.to_vec();
                 r.0 = &[];
@@ -469,6 +541,33 @@ impl Message for ToDeskd {
                 id: r.u32()?,
                 req: FsReq::get(&mut r)?,
             },
+            5 => {
+                let id = r.u32()?;
+                let unlock = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                };
+                let name = r.str()?;
+                let password = r.bytes()?;
+                if name.len() > MAX_NAME || password.len() > MAX_PASSWORD {
+                    return Err(ProtoError::Malformed);
+                }
+                ToDeskd::Auth {
+                    id,
+                    unlock,
+                    name,
+                    password,
+                }
+            }
+            6 => {
+                let id = r.u32()?;
+                let password = r.bytes()?;
+                if password.len() > MAX_PASSWORD {
+                    return Err(ProtoError::Malformed);
+                }
+                ToDeskd::Setup { id, password }
+            }
             t => return Err(ProtoError::UnknownType(t)),
         };
         r.finish()?;
@@ -480,18 +579,68 @@ impl Message for FromDeskd {
     fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = W(Vec::new());
         let ty = match self {
-            FromDeskd::Ready => 1,
-            FromDeskd::Started => 2,
-            FromDeskd::Output(b) => {
-                w.0.extend_from_slice(b);
+            FromDeskd::Ready { persistent } => {
+                w.u8(u8::from(*persistent));
+                1
+            }
+            FromDeskd::Accounts { setup, users } => {
+                if users.len() > MAX_USERS || users.iter().any(|u| u.len() > MAX_NAME) {
+                    return Err(ProtoError::Malformed);
+                }
+                w.u8(u8::from(*setup));
+                w.u8(users.len() as u8);
+                for u in users {
+                    w.str(u);
+                }
+                7
+            }
+            FromDeskd::Auth { id, reply } => {
+                w.u32(*id);
+                match reply {
+                    AuthReply::Granted { uid, gid, home } => {
+                        w.u8(0);
+                        w.u32(*uid);
+                        w.u32(*gid);
+                        w.str(home);
+                    }
+                    AuthReply::Denied => w.u8(1),
+                    AuthReply::Locked { retry_after_ms } => {
+                        w.u8(2);
+                        w.u64(*retry_after_ms);
+                    }
+                    AuthReply::Busy => w.u8(3),
+                    AuthReply::Failed => w.u8(4),
+                }
+                8
+            }
+            FromDeskd::Setup { id, reply } => {
+                w.u32(*id);
+                w.u8(match reply {
+                    SetupReply::Done => 0,
+                    SetupReply::AlreadySet => 1,
+                    SetupReply::TooShort => 2,
+                    SetupReply::NoEntropy => 3,
+                    SetupReply::Failed => 4,
+                });
+                9
+            }
+            FromDeskd::Started { session } => {
+                w.u32(*session);
+                2
+            }
+            FromDeskd::Output { session, data } => {
+                w.u32(*session);
+                w.0.extend_from_slice(data);
                 3
             }
-            FromDeskd::Exited(c) => {
-                w.i64(*c);
+            FromDeskd::Exited { session, code } => {
+                w.u32(*session);
+                w.i64(*code);
                 4
             }
-            FromDeskd::Fail(s) => {
-                w.str(s);
+            FromDeskd::Fail { session, why } => {
+                w.u32(*session);
+                w.str(why);
                 5
             }
             FromDeskd::Fs { id, rep } => {
@@ -506,15 +655,76 @@ impl Message for FromDeskd {
     fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
         let mut r = R(payload);
         let m = match ty {
-            1 => FromDeskd::Ready,
-            2 => FromDeskd::Started,
-            3 => {
-                let b = r.0.to_vec();
-                r.0 = &[];
-                FromDeskd::Output(b)
+            1 => FromDeskd::Ready {
+                persistent: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                },
+            },
+            7 => {
+                let setup = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                };
+                let n = r.u8()? as usize;
+                if n > MAX_USERS {
+                    return Err(ProtoError::Malformed);
+                }
+                let mut users = Vec::new();
+                for _ in 0..n {
+                    let u = r.str()?;
+                    if u.len() > MAX_NAME {
+                        return Err(ProtoError::Malformed);
+                    }
+                    users.push(u);
+                }
+                FromDeskd::Accounts { setup, users }
             }
-            4 => FromDeskd::Exited(r.i64()?),
-            5 => FromDeskd::Fail(r.str()?),
+            8 => FromDeskd::Auth {
+                id: r.u32()?,
+                reply: match r.u8()? {
+                    0 => AuthReply::Granted {
+                        uid: r.u32()?,
+                        gid: r.u32()?,
+                        home: r.path()?,
+                    },
+                    1 => AuthReply::Denied,
+                    2 => AuthReply::Locked {
+                        retry_after_ms: r.u64()?,
+                    },
+                    3 => AuthReply::Busy,
+                    4 => AuthReply::Failed,
+                    _ => return Err(ProtoError::Malformed),
+                },
+            },
+            9 => FromDeskd::Setup {
+                id: r.u32()?,
+                reply: match r.u8()? {
+                    0 => SetupReply::Done,
+                    1 => SetupReply::AlreadySet,
+                    2 => SetupReply::TooShort,
+                    3 => SetupReply::NoEntropy,
+                    4 => SetupReply::Failed,
+                    _ => return Err(ProtoError::Malformed),
+                },
+            },
+            2 => FromDeskd::Started { session: r.u32()? },
+            3 => {
+                let session = r.u32()?;
+                let data = r.0.to_vec();
+                r.0 = &[];
+                FromDeskd::Output { session, data }
+            }
+            4 => FromDeskd::Exited {
+                session: r.u32()?,
+                code: r.i64()?,
+            },
+            5 => FromDeskd::Fail {
+                session: r.u32()?,
+                why: r.str()?,
+            },
             6 => FromDeskd::Fs {
                 id: r.u32()?,
                 rep: FsRep::get(&mut r)?,
@@ -566,9 +776,9 @@ impl Framer {
     }
 }
 
-/// Splits shell output or keystrokes into messages that fit a frame.
+/// Splits shell output or keystrokes into messages that fit a frame (next to a session identity).
 pub fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    data.chunks(MAX_PAYLOAD)
+    data.chunks(MAX_PAYLOAD - 4)
 }
 
 #[cfg(test)]
@@ -579,11 +789,22 @@ mod tests {
     fn to_all() -> Vec<ToDeskd> {
         let p = || "/home/alice/a.txt".to_string();
         vec![
-            ToDeskd::Start {
-                uid: 1000,
-                gid: 100,
-                groups: vec![10, 20],
-                home: "/home/alice".into(),
+            ToDeskd::Start { session: 3 },
+            ToDeskd::Auth {
+                id: 4,
+                unlock: false,
+                name: "alice".into(),
+                password: b"pass word".to_vec(),
+            },
+            ToDeskd::Auth {
+                id: 5,
+                unlock: true,
+                name: "u".repeat(MAX_NAME),
+                password: vec![0xff; MAX_PASSWORD],
+            },
+            ToDeskd::Setup {
+                id: 6,
+                password: b"correct horse".to_vec(),
             },
             ToDeskd::Input(b"ls\n".to_vec()),
             ToDeskd::Stop,
@@ -648,11 +869,63 @@ mod tests {
 
     fn from_all() -> Vec<FromDeskd> {
         vec![
-            FromDeskd::Ready,
-            FromDeskd::Started,
-            FromDeskd::Output(b"hi \xe6\x97\xa5".to_vec()),
-            FromDeskd::Exited(-3),
-            FromDeskd::Fail("no".into()),
+            FromDeskd::Ready { persistent: true },
+            FromDeskd::Ready { persistent: false },
+            FromDeskd::Accounts {
+                setup: true,
+                users: vec![],
+            },
+            FromDeskd::Accounts {
+                setup: false,
+                users: vec!["alice".into(), "root".into()],
+            },
+            FromDeskd::Auth {
+                id: 1,
+                reply: AuthReply::Granted {
+                    uid: 1000,
+                    gid: 100,
+                    home: "/home/alice".into(),
+                },
+            },
+            FromDeskd::Auth {
+                id: 2,
+                reply: AuthReply::Denied,
+            },
+            FromDeskd::Auth {
+                id: 3,
+                reply: AuthReply::Locked {
+                    retry_after_ms: 3000,
+                },
+            },
+            FromDeskd::Auth {
+                id: 4,
+                reply: AuthReply::Busy,
+            },
+            FromDeskd::Auth {
+                id: 5,
+                reply: AuthReply::Failed,
+            },
+            FromDeskd::Setup {
+                id: 6,
+                reply: SetupReply::Done,
+            },
+            FromDeskd::Setup {
+                id: 7,
+                reply: SetupReply::NoEntropy,
+            },
+            FromDeskd::Started { session: 7 },
+            FromDeskd::Output {
+                session: 7,
+                data: b"hi \xe6\x97\xa5".to_vec(),
+            },
+            FromDeskd::Exited {
+                session: u32::MAX,
+                code: -3,
+            },
+            FromDeskd::Fail {
+                session: 0,
+                why: "no".into(),
+            },
             FromDeskd::Fs {
                 id: 1,
                 rep: FsRep::Err(-2),
@@ -744,6 +1017,10 @@ mod tests {
         let mut f = Framer::new();
         f.push(&[1, 2, 0, 1, 0]);
         assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+        // a bad flag in a sign-in request
+        let mut f = Framer::new();
+        f.push(&[5, 9, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0]);
+        assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
         // a bad bool in a write request
         let mut m = ToDeskd::Fs {
             id: 1,
@@ -789,11 +1066,19 @@ mod tests {
         f.push(&m);
         assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
         assert!(
-            ToDeskd::Start {
-                uid: 0,
-                gid: 0,
-                groups: vec![0; MAX_GROUPS + 1],
-                home: "/".into()
+            ToDeskd::Auth {
+                id: 0,
+                unlock: false,
+                name: "a".into(),
+                password: vec![0; MAX_PASSWORD + 1],
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FromDeskd::Accounts {
+                setup: false,
+                users: vec!["u".into(); MAX_USERS + 1],
             }
             .encode()
             .is_err()
@@ -807,7 +1092,14 @@ mod tests {
         let mut f = Framer::new();
         f.push(&big);
         assert_eq!(f.pop::<FromDeskd>(), Err(ProtoError::Malformed));
-        assert!(chunks(&[0; 2500]).all(|c| c.len() <= MAX_PAYLOAD));
+        assert!(chunks(&[0; 2500]).all(|c| {
+            let data = c.to_vec();
+            FromDeskd::Output { session: 1, data }
+                .encode()
+                .unwrap()
+                .len()
+                <= HEADER + MAX_PAYLOAD
+        }));
         assert_eq!(chunks(&[0; 2500]).count(), 3);
     }
 }

@@ -175,6 +175,8 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  # left running on purpose: the end of the session must end it
+  await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
@@ -325,6 +327,7 @@ login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
 login_text "login: session ended (status 0)"
+login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
@@ -480,6 +483,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
   p2 "^selftest: login OK "
+  p2 "^selftest: desktop persistence OK "
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
   echo "second boot passed: files, accounts and password hashes survived a reboot"
@@ -500,5 +504,67 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ "$(cksum <"$ro")" = "$sum" ] || { echo "third boot FAILED: a boot without arguments changed the disk"; exit 1; }
   [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
   echo "third boot passed: a boot without arguments did not write to the disk"
+
+  # Fourth and fifth boot: an image as it is released, built without the development accounts. It
+  # contains no password; the console asks for root's first one, stores it on a fresh disk, and the
+  # next boot of that disk signs in with it.
+  cargo build -p kernel --target aarch64-unknown-none-softfloat --target-dir target/ktest-release-accounts
+  image=target/ktest-release-accounts/aarch64-unknown-none-softfloat/debug/kernel
+  ! grep -a -q -F wonderland "$image" || { echo "fourth boot FAILED: a development password is in an image built without them"; exit 1; }
+  fresh=$dir/fresh.img
+  dd if=/dev/zero of="$fresh" bs=1048576 count=8 2>/dev/null
+  root_session() {
+    await "Password: " && feed 'correct horse\n'
+    await "login: starting a session for root (uid 0)" 90
+    await '# ' && feed 'exit 0\n'
+    await "login: session ended (status 0)" 30
+  }
+  feeder4() {
+    await "New password: " 180 && feed 'correct horse\n'
+    await "Again: " && feed 'correct house\n'
+    await "login: the passwords do not match"
+    await "New password: " && feed 'correct horse\n'
+    await "Again: " && feed 'correct horse\n'
+    await "login: password set; sign in as root" 90
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'ferrite\n'
+    await "Login incorrect" 90
+    await "login: " && feed 'root\n'
+    root_session
+  }
+  feeder5() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    root_session
+  }
+  console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
+    log=$2
+    : >"$log"
+    fifo4=$dir/in-$1
+    mkfifo "$fifo4"
+    exec 3<>"$fifo4"
+    pos=0
+    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
+      -drive if=none,id=d0,file="$fresh",format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device \
+      -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
+    qpid=$!
+    ( $1 ) || true
+    kill "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
+    exec 3>&-
+    cat "$log"
+    if [ -s "$dir/feeder.err" ]; then
+      cat "$dir/feeder.err"
+      echo "$1 FAILED: the scripted console session stopped"
+      exit 1
+    fi
+  }
+  console_boot feeder4 "$dir/log4"
+  grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
+  grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
+  echo "fourth boot passed: an image without development accounts has no password until one is chosen"
+  console_boot feeder5 "$dir/log5"
+  ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
+  echo "fifth boot passed: the chosen password survived a reboot"
 fi
 echo "boot test passed"

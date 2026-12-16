@@ -112,6 +112,10 @@ impl PasswordHash {
         })
     }
 
+    pub fn salt(&self) -> &[u8] {
+        &self.salt
+    }
+
     pub fn params(&self) -> &Params {
         &self.params
     }

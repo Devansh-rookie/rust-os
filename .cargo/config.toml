@@ -1,7 +1,9 @@
 [alias]
-kbuild = "build -p kernel --target aarch64-unknown-none-softfloat"
+# kbuild and krun are for development: they include the accounts documented in the README.
+# A release image is built without the feature (scripts/release.sh).
+kbuild = "build -p kernel --target aarch64-unknown-none-softfloat --features dev-accounts"
 # Boots the OS with a window (display + keyboard + tablet). Serial log goes to your terminal.
-krun = "run -p kernel --target aarch64-unknown-none-softfloat"
+krun = "run -p kernel --target aarch64-unknown-none-softfloat --features dev-accounts"
 hosttest = "test --workspace --exclude kernel"
 
 [target.aarch64-unknown-none-softfloat]
