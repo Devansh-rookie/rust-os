@@ -194,10 +194,15 @@ pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
 
 /// Like recv_timeout, but also returns the badge of the capability the sender used (0 = unbadged).
 pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
+    recv_call(SYS_RECV, ep, buf, timeout_ms)
+}
+
+/// The two receive calls: same arguments, same three results.
+fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
     unsafe {
-        asm!("svc #0", in("x8") SYS_RECV, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
+        asm!("svc #0", in("x8") n, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
              inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
     }
     (r0 as i64, r1 as i64, r2)
@@ -208,13 +213,8 @@ pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
 /// answering). Give the server a derived send capability and close your copy of it first; the
 /// capability for `ep` itself may keep its send right.
 pub fn recv_reply(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
-    let (r0, r1): (u64, u64);
-    // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_RECV_REPLY, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
-             inlateout("x2") buf.len() as u64 => _, in("x3") timeout_ms, options(nostack));
-    }
-    (r0 as i64, r1 as i64)
+    let (n, h, _) = recv_call(SYS_RECV_REPLY, ep, buf, timeout_ms);
+    (n, h)
 }
 
 /// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no
