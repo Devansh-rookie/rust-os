@@ -149,6 +149,11 @@ pub enum Request<'a> {
     Ident {
         path: &'a str,
     },
+    /// [Request::Ident] of the file behind `handle`: the file that reads through the handle see,
+    /// whatever its name stands for by now.
+    Fident {
+        handle: u32,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -239,6 +244,7 @@ impl Request<'_> {
             | Request::Fstat { .. }
             | Request::Stat { .. }
             | Request::Ident { .. }
+            | Request::Fident { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
             | Request::Owner { .. }
@@ -279,6 +285,7 @@ const OP_REPLACE: u8 = 25;
 const OP_REPLACE_FROM: u8 = 26;
 const OP_REPLACE_FROM_IF: u8 = 27;
 const OP_IDENT: u8 = 28;
+const OP_FIDENT: u8 = 29;
 // the largest request: two paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + MAX_PATH) <= MAX_MSG);
 
@@ -492,6 +499,10 @@ impl<'a> Request<'a> {
                 o.put(&[OP_IDENT])?;
                 o.str(path)?;
             }
+            Request::Fident { handle } => {
+                o.put(&[OP_FIDENT])?;
+                o.put(&handle.to_le_bytes())?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -609,6 +620,7 @@ impl<'a> Request<'a> {
                 }
             }
             OP_IDENT => Request::Ident { path: i.str()? },
+            OP_FIDENT => Request::Fident { handle: i.u32()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -783,7 +795,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 35] {
+    fn all() -> [Request<'static>; 36] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -792,6 +804,7 @@ mod tests {
                 uid: 1000,
             },
             Request::Ident { path: "/a" },
+            Request::Fident { handle: 3 },
             Request::RenameNew {
                 from: "/a",
                 to: "/b",

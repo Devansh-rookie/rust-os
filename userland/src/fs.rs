@@ -17,6 +17,8 @@ const E_ENCODE: i32 = EINVAL;
 pub struct Fs {
     ep: u64,
     reply: u64,
+    /// The transfer buffer, kept to attach it again should the service drop the session.
+    shm: u64,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -31,9 +33,10 @@ impl Fs {
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
-        let fs = Fs {
+        let mut fs = Fs {
             ep,
             reply: reply as u64,
+            shm: NO_CAP,
         };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
@@ -52,26 +55,33 @@ impl Fs {
         if m < 0 {
             return Err(FsError(m as i32));
         }
-        let tx = cap_derive(shm as u64, R_MAP | R_WRITE | R_GRANT);
+        fs.shm = shm as u64;
+        fs.attach_buffer()?;
+        Ok(fs)
+    }
+
+    fn attach_buffer(&self) -> Res<()> {
+        let tx = cap_derive(self.shm, R_MAP | R_WRITE | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
         }
-        let r = fs.call_with(
+        let r = self.call_with(
             Request::AttachShm {
                 pages: BUF_PAGES as u32,
             },
             tx as u64,
         );
         cap_close(tx as u64);
-        cap_close(shm as u64);
-        r?;
-        Ok(fs)
+        r.map(|_| ())
     }
 
     /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
     /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
-    /// The session, its identity and its buffer stay. The service takes requests in order, so once
-    /// this has succeeded it is done with the earlier call.
+    /// The service takes requests in order, so once this has succeeded it is done with the earlier
+    /// call. The identity and the buffer stay. The session may not have: the service drops one that
+    /// sends anything else while an answer is owed (the Close of a [File] dropped on the timeout,
+    /// say), and makes a new one here, which is given the buffer again. Files that were open in the
+    /// old one are closed then.
     pub fn reattach(&mut self) -> Res<()> {
         let reply = ep_create();
         if reply < 0 {
@@ -85,7 +95,12 @@ impl Fs {
         }
         let r = self.call_with(Request::AttachReply, tx as u64);
         cap_close(tx as u64);
-        r.map(|_| ())
+        r?;
+        match self.attach_buffer() {
+            // EBUSY: the session is the old one and still has it
+            Ok(()) | Err(FsError(EBUSY)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Ends the client side of the session: the transfer buffer is unmapped (so another session
@@ -93,6 +108,7 @@ impl Fs {
     /// at the service (unbind or revoke) and closes the capability it connected with.
     pub fn close(self) {
         shm_unmap(SHM_BASE);
+        cap_close(self.shm);
         cap_close(self.reply);
     }
 
@@ -118,6 +134,14 @@ impl Fs {
     /// Ends a session made by [Fs::delegate]; the service closes its files and frees its buffer.
     pub fn revoke(&self, badge: u64) -> Res<()> {
         self.call(Request::Revoke { badge }).map(|_| ())
+    }
+
+    /// Takes back an open file that was given up with [File::into_handle].
+    pub fn file(&self, handle: u32) -> File<'_> {
+        File {
+            fs: self,
+            h: handle,
+        }
     }
 
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
@@ -272,6 +296,20 @@ fn shm_slice() -> *mut u8 {
 impl File<'_> {
     pub fn handle(&self) -> u32 {
         self.h
+    }
+
+    /// Keeps the file open beyond this value, for a caller that holds it across other uses of the
+    /// session. [Fs::file] takes it back.
+    pub fn into_handle(self) -> u32 {
+        let h = self.h;
+        core::mem::forget(self);
+        h
+    }
+
+    /// [Fs::ident] of the file that is open, whatever its name stands for by now.
+    pub fn ident(&self) -> Res<(u64, u32)> {
+        let r = self.fs.call(Request::Fident { handle: self.h })?;
+        Ok((r.a, r.b as u32))
     }
 
     /// Reads at offset; returns the number of bytes (0 at end of file). Large reads are chunked

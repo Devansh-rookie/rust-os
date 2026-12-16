@@ -2,28 +2,22 @@
 //! file-service session: what the session daemon does with an [FsReq]. Over a trait, so host tests
 //! run it against the real file service.
 //!
-//! The Editor saves in three steps: `Create` a temporary file beside the target, `Write` the text
-//! to it, `Commit` it under the target's name. Whether the user may save is a question about the
-//! target alone, and the commit keeps it that way: an existing file takes the temporary file's
-//! contents and stays the same file, with its owner, group and mode, and a temporary file for which
-//! the target's directory has no room is put in the user's home instead.
+//! The Editor loads a document with `Load`, which also tells it which file it got, and saves in
+//! three steps: `Create` a temporary file, `Write` the text to it, `Commit` it under the target's
+//! name. Whether the user may save is a question about the target alone, and the commit keeps it
+//! that way: an existing file takes the temporary file's contents and stays the same file, with
+//! its owner, group and mode.
 //!
-//! Other users may be able to change what a name stands for between the requests. So the temporary
-//! file is only put beside the target in a directory that is the user's alone (anywhere else it
-//! goes to the home, where nobody can swap it for a file of theirs before the text is written), and
-//! a commit to a file the Editor loaded happens only while the name still stands for that file,
-//! with that owner.
+//! Other users may be able to change what a name stands for, between any two requests and while
+//! the user is signed out. So the temporary file is kept in the user's home, whose path only the
+//! user (or root) can change, whatever directory the Editor asked for it in; and a commit over an
+//! existing file names the file the document was loaded from or saved as, and happens only while
+//! the target's name still stands for that file, with that owner. Nothing about that is remembered
+//! here: it travels with the document, which can outlive this session.
+pub use crate::Ident;
 use crate::{FsRep, FsReq};
 use alloc::{format, string::String, vec::Vec};
 use fsproto::wire::{EACCES, EEXIST, EISDIR, ENOENT, ESTALE};
-
-/// Which file a name stands for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Ident {
-    pub ino: u64,
-    /// The owner: inode numbers are used again.
-    pub uid: u32,
-}
 
 /// A file-service session of the user. Error values are the file service's error numbers.
 pub trait UserFs {
@@ -32,6 +26,10 @@ pub trait UserFs {
     fn ident(&mut self, path: &str) -> Result<Ident, i32>;
     fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32>;
     fn read(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, i32>;
+    /// Opens a file for reading: a handle for [UserFs::read_open], and which file it is.
+    fn open(&mut self, path: &str) -> Result<(u32, Ident), i32>;
+    fn read_open(&mut self, handle: u32, offset: u64, len: usize) -> Result<Vec<u8>, i32>;
+    fn close(&mut self, handle: u32);
     /// Writes at `offset`; `truncate` first creates or empties the file.
     fn write(&mut self, path: &str, offset: u64, truncate: bool, data: &[u8])
     -> Result<usize, i32>;
@@ -51,18 +49,22 @@ pub trait UserFs {
 
 /// How many names are tried for a temporary file in the home directory.
 const MAX_ASIDE: u32 = 100;
-/// How many opened files are remembered for their next save; the oldest is forgotten first.
-const MAX_REMEMBERED: usize = 32;
+
+/// The document that is being loaded.
+struct Loading {
+    path: String,
+    handle: u32,
+    file: Ident,
+}
 
 /// One session's file requests.
 pub struct Files {
     home: String,
     /// The user the session acts as.
     uid: u32,
-    /// The files that were opened or saved, by path, as they were then; the newest last.
-    seen: Vec<(String, Ident)>,
-    /// A temporary file that was asked for in a directory the user cannot create files in: the
-    /// name it was asked for under, and the name it really has.
+    loading: Option<Loading>,
+    /// The temporary file of the save in progress: the name it was asked for under, and the name
+    /// it really has.
     aside: Option<(String, String)>,
 }
 
@@ -71,36 +73,33 @@ impl Files {
         Files {
             home: home.into(),
             uid,
-            seen: Vec::new(),
+            loading: None,
             aside: None,
         }
     }
 
-    fn remember(&mut self, path: &str, id: Ident) {
-        self.forget(path);
-        if self.seen.len() >= MAX_REMEMBERED {
-            self.seen.remove(0);
-        }
-        self.seen.push((path.into(), id));
-    }
-
-    fn forget(&mut self, path: &str) {
-        self.seen.retain(|(p, _)| p != path);
-    }
-
-    fn remembered(&self, path: &str) -> Option<Ident> {
-        let found = self.seen.iter().find(|(p, _)| p == path);
-        found.map(|(_, id)| *id)
-    }
-
-    /// Whether only this user can change what the names in the directory of `path` stand for.
-    fn private<F: UserFs>(&self, fs: &mut F, path: &str) -> bool {
-        let dir = match path.rfind('/') {
-            Some(0) | None => "/",
-            Some(i) => &path[..i],
+    /// Whether only this user (and root) can change what `dir` names and what the names in it
+    /// stand for: every directory on the way to it is theirs or root's, and closed to others.
+    fn private<F: UserFs>(&self, fs: &mut F, dir: &str) -> bool {
+        let mut ok = |at: &str| {
+            matches!(fs.stat(at), Ok((_, true, mode)) if mode & 0o022 == 0)
+                && fs.ident(at).is_ok_and(|d| d.uid == self.uid || d.uid == 0)
         };
-        matches!(fs.stat(dir), Ok((_, true, mode)) if mode & 0o022 == 0)
-            && fs.ident(dir).is_ok_and(|d| d.uid == self.uid)
+        let mut at = String::new();
+        if !dir.starts_with('/') || !ok("/") {
+            return false;
+        }
+        for name in dir.split('/').filter(|n| !n.is_empty()) {
+            if name == "." || name == ".." {
+                return false;
+            }
+            at.push('/');
+            at.push_str(name);
+            if !ok(&at) {
+                return false;
+            }
+        }
+        true
     }
 
     fn real<'a>(&'a self, path: &'a str) -> &'a str {
@@ -122,17 +121,9 @@ impl Files {
             }
             FsReq::Entry { path, index } => FsRep::Entry(fs.entry(&path, index)?),
             FsReq::Read { path, offset, len } => {
-                // a file is opened with a read from its start; which file it is, is asked first
-                let id = match offset {
-                    0 => Some(fs.ident(&path)?),
-                    _ => None,
-                };
-                let data = fs.read(&path, offset, len as usize)?;
-                if let Some(id) = id {
-                    self.remember(&path, id);
-                }
-                FsRep::Data(data)
+                FsRep::Data(fs.read(&path, offset, len as usize)?)
             }
+            FsReq::Load { path, offset, len } => self.load(fs, path, offset, len as usize)?,
             FsReq::Write {
                 path,
                 offset,
@@ -150,37 +141,72 @@ impl Files {
                 } else {
                     fs.unlink(&real)?;
                 }
-                if real != path {
-                    self.aside = None;
-                }
-                self.forget(&path);
+                self.finished(&path);
                 FsRep::Done
             }
             FsReq::Create { path } => {
                 self.create(fs, path)?;
                 FsRep::Done
             }
-            FsReq::Commit { from, to, replace } => {
+            FsReq::Commit { from, to, over } => {
                 let real = String::from(self.real(&from));
-                self.commit(fs, &real, &to, replace)?;
-                if real != from {
-                    self.aside = None;
-                }
-                FsRep::Done
+                let file = self.commit(fs, &real, &to, over)?;
+                self.finished(&from);
+                FsRep::Saved(file)
             }
         })
     }
 
-    fn create<F: UserFs>(&mut self, fs: &mut F, path: String) -> Result<(), i32> {
-        if self.private(fs, &path) {
-            match fs.create(&path) {
-                Err(EACCES) => {}
-                other => return other,
-            }
+    /// The temporary file asked for as `path` is gone.
+    fn finished(&mut self, path: &str) {
+        if matches!(&self.aside, Some((asked, _)) if asked == path) {
+            self.aside = None;
         }
-        // a save that was given up without removing its temporary file
-        if let Some((_, old)) = self.aside.take() {
-            let _ = fs.unlink(&old);
+    }
+
+    fn load<F: UserFs>(
+        &mut self,
+        fs: &mut F,
+        path: String,
+        offset: u64,
+        len: usize,
+    ) -> Result<FsRep, i32> {
+        if offset == 0 {
+            if let Some(old) = self.loading.take() {
+                fs.close(old.handle);
+            }
+            let (handle, file) = fs.open(&path)?;
+            self.loading = Some(Loading { path, handle, file });
+        } else if !matches!(&self.loading, Some(l) if l.path == path) {
+            // never from a second open: the name may stand for another file by now
+            return Err(ESTALE);
+        }
+        let Some(&Loading { handle, file, .. }) = self.loading.as_ref() else {
+            return Err(ESTALE);
+        };
+        let data = fs.read_open(handle, offset, len);
+        if !matches!(&data, Ok(d) if d.len() == len) {
+            fs.close(handle);
+            self.loading = None;
+        }
+        Ok(FsRep::Loaded { file, data: data? })
+    }
+
+    fn create<F: UserFs>(&mut self, fs: &mut F, path: String) -> Result<(), i32> {
+        match self.aside.take() {
+            Some((asked, real)) if asked == path => {
+                self.aside = Some((asked, real));
+                return Err(EEXIST);
+            }
+            // a save that was given up without removing its temporary file
+            Some((_, old)) => {
+                let _ = fs.unlink(&old);
+            }
+            None => {}
+        }
+        // a home that others can rearrange is no place for text that is nobody else's business
+        if !self.private(fs, &self.home) {
+            return Err(EACCES);
         }
         for n in 0..MAX_ASIDE {
             let real = format!("{}/.save~{n:02}", self.home.trim_end_matches('/'));
@@ -190,52 +216,48 @@ impl Files {
                     return Ok(());
                 }
                 Err(EEXIST) => {}
-                // nowhere to put it: the answer is about the directory that was asked for
-                Err(_) => break,
-            }
-        }
-        Err(EACCES)
-    }
-
-    /// Gives the finished file `from` the name `to`. Until the one request that does it succeeds,
-    /// what `to` names is untouched. A file that is there takes the contents and stays the same
-    /// file, so nothing about its owner, group or mode has to be reproduced (which the user often
-    /// could not).
-    fn commit<F: UserFs>(
-        &mut self,
-        fs: &mut F,
-        from: &str,
-        to: &str,
-        replace: bool,
-    ) -> Result<(), i32> {
-        if replace {
-            let seen = self.remembered(to);
-            match fs.stat(to) {
-                Ok((_, true, _)) => return Err(EISDIR),
-                Ok((_, false, _)) => {
-                    let id = match seen {
-                        Some(id) => id,
-                        None => fs.ident(to)?,
-                    };
-                    fs.replace_from(from, to, id)?;
-                    self.remember(to, id);
-                    return Ok(());
-                }
-                // gone since it was opened: only the user can have done that in a directory of
-                // their own. Elsewhere a new file would be one for others to read.
-                Err(ENOENT) if seen.is_some() && !self.private(fs, to) => return Err(ESTALE),
-                Err(ENOENT) => {}
                 Err(e) => return Err(e),
             }
         }
-        let id = fs.ident(from)?;
-        fs.chmod(from, 0o644)?;
-        if replace {
-            fs.rename(from, to)?;
-        } else {
-            fs.rename_new(from, to)?;
+        Err(EEXIST)
+    }
+
+    /// Gives the finished file `from` the name `to`, and says which file `to` is then. Until the
+    /// one request that does it succeeds, what `to` names is untouched. A file that is there takes
+    /// the contents and stays the same file, so nothing about its owner, group or mode has to be
+    /// reproduced (which the user often could not).
+    fn commit<F: UserFs>(
+        &self,
+        fs: &mut F,
+        from: &str,
+        to: &str,
+        over: Option<Ident>,
+    ) -> Result<Ident, i32> {
+        if let Some(file) = over {
+            match fs.stat(to) {
+                Ok((_, true, _)) => return Err(EISDIR),
+                Ok((_, false, _)) => {
+                    fs.replace_from(from, to, file)?;
+                    return Ok(file);
+                }
+                // gone since it was loaded: only the user can have done that in a directory of
+                // their own, and then it is made again. Elsewhere a new file would be one for
+                // others to read.
+                Err(ENOENT) => {
+                    let dir = match to.rfind('/') {
+                        Some(0) | None => "/",
+                        Some(i) => &to[..i],
+                    };
+                    if !self.private(fs, dir) {
+                        return Err(ESTALE);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        self.remember(to, id);
-        Ok(())
+        let file = fs.ident(from)?;
+        fs.chmod(from, 0o644)?;
+        fs.rename_new(from, to)?;
+        Ok(file)
     }
 }

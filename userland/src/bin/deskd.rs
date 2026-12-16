@@ -324,6 +324,22 @@ impl UserFs for UserSession<'_> {
         f.close().map_err(no)?;
         Ok(buf)
     }
+    fn open(&mut self, path: &str) -> Result<(u32, Ident), i32> {
+        let f = self.0.open(path, O_READ).map_err(no)?;
+        let (ino, uid) = f.ident().map_err(no)?;
+        Ok((f.into_handle(), Ident { ino, uid }))
+    }
+    fn read_open(&mut self, handle: u32, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+        let f = self.0.file(handle);
+        let mut buf = vec![0u8; len];
+        let n = f.read(offset, &mut buf);
+        f.into_handle(); // stays open until close()
+        buf.truncate(n.map_err(no)?);
+        Ok(buf)
+    }
+    fn close(&mut self, handle: u32) {
+        let _ = self.0.file(handle).close();
+    }
     fn write(
         &mut self,
         path: &str,

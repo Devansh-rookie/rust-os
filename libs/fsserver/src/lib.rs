@@ -545,6 +545,16 @@ impl Server {
         if confined { Ok(path) } else { abs(path) }
     }
 
+    /// Inode numbers are handed out from one counter for the whole tree, so a confined session
+    /// that could see one (or test a guess at one) could watch what other confined sessions
+    /// create. Requests that show or compare them are not for confined sessions.
+    fn unconfined(&self, slot: usize) -> Result<(), Reply> {
+        match self.sessions.get(slot).and_then(|s| s.as_ref()) {
+            Some(s) if s.root.is_some() => Err(Reply::err(EPERM)),
+            _ => Ok(()),
+        }
+    }
+
     /// ReplaceFrom, and with `expect` (inode number, owner) ReplaceFromIf.
     fn replace_from(
         &mut self,
@@ -574,12 +584,14 @@ impl Server {
         if matches!(node.kind, Kind::Dir { .. }) {
             return Err(Reply::err(EISDIR));
         }
-        if expect.is_some_and(|want| want != (target as u64, node.uid)) {
-            return Err(Reply::err(ESTALE));
-        }
+        let found = (target as u64, node.uid);
+        // before the comparison: who may not write the file learns nothing about which it is
         self.vfs
             .check_access(&cred, target, Access::W)
             .map_err(fail)?;
+        if expect.is_some_and(|want| want != found) {
+            return Err(Reply::err(ESTALE));
+        }
         self.vfs
             .replace_from("/", self.path_arg(slot, from)?, target)
             .map_err(fail)?;
@@ -689,9 +701,17 @@ impl Server {
             }
             Request::ReplaceFrom { from, to } => self.replace_from(slot, from, to, None),
             Request::ReplaceFromIf { from, to, ino, uid } => {
+                self.unconfined(slot)?;
                 self.replace_from(slot, from, to, Some((ino, uid)))
             }
+            Request::Fident { handle } => {
+                self.unconfined(slot)?;
+                let h = self.handle_of(slot, handle, 0)?;
+                let st = self.vfs.stat_ino(h.ino).map_err(fail)?;
+                Ok(Reply::new(OK, h.ino as u64, st.uid as u64))
+            }
             Request::Ident { path } => {
+                self.unconfined(slot)?;
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs

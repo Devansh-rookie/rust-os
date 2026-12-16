@@ -1172,3 +1172,61 @@ fn a_save_that_has_not_finished_counts_as_unsaved() {
     d.session_started("/home/alice");
     assert!(d.editor().dirty && !d.editor().busy());
 }
+
+/// Text that outlives its session is still the text of one file: the save after the next sign-in
+/// names the file that was loaded, so the daemon can refuse it if the name was given to another.
+#[test]
+fn kept_text_is_saved_over_the_file_it_was_loaded_from() {
+    use deskproto::{FsRep, FsReq, Ident};
+    let file = Ident { ino: 42, uid: 1000 };
+    let next = |d: &mut Desk| {
+        let mut reqs = d.take_fs_requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        reqs.pop().unwrap()
+    };
+    let (mut d, mut c) = login_desk();
+    let mut now = T0;
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    d.open(Kind::Files);
+    // the folder holds one file, which is opened from there
+    let (id, _) = next(&mut d);
+    d.fs_reply(id, FsRep::Entry(Some("notes".into())));
+    let (id, _) = next(&mut d);
+    d.fs_reply(id, FsRep::Entry(None));
+    let (id, _) = next(&mut d);
+    let (size, dir, mode) = (4, false, 0o600);
+    d.fs_reply(id, FsRep::Stat { size, dir, mode });
+    d.key(Key::Enter, NOMODS);
+    let (id, req) = next(&mut d);
+    assert!(
+        matches!(&req, FsReq::Load { path, .. } if path == "/home/alice/notes"),
+        "{req:?}"
+    );
+    let data = b"text".to_vec();
+    d.fs_reply(id, FsRep::Loaded { file, data });
+    assert_eq!(d.editor().text(), "text");
+    d.key(Key::Char('!'), NOMODS);
+    assert!(d.editor().dirty);
+    d.logout();
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    assert_eq!(d.editor().text(), "!text");
+    d.take_fs_requests();
+    let ctrl = Mods {
+        ctrl: true,
+        ..NOMODS
+    };
+    d.key(Key::Char('s'), ctrl);
+    let (id, req) = next(&mut d);
+    assert!(matches!(req, FsReq::Create { .. }), "{req:?}");
+    d.fs_reply(id, FsRep::Done);
+    let (id, req) = next(&mut d);
+    assert!(matches!(req, FsReq::Write { .. }), "{req:?}");
+    d.fs_reply(id, FsRep::Wrote(5));
+    let (_, req) = next(&mut d);
+    let FsReq::Commit { to, over, .. } = req else {
+        panic!("{req:?}")
+    };
+    assert_eq!((to.as_str(), over), ("/home/alice/notes", Some(file)));
+}

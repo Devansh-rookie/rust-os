@@ -119,7 +119,9 @@ pub struct Endpoint {
     receivers: VecDeque<u32>,
     /// Live threads that have received on this endpoint.
     servers: Vec<u32>,
-    /// The thread that last came to receive on this endpoint, with or without getting a message.
+    /// Live threads that have come to receive on this endpoint, with or without getting a message.
+    lookers: Vec<u32>,
+    /// The thread that last came to receive on this endpoint.
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
@@ -145,10 +147,13 @@ pub fn receiver_gone(ep: &Arc<Ep>, id: u32) {
     let d = sched::irq_save();
     let waiting: Vec<u32> = {
         let mut e = ep.lock();
+        e.lookers.retain(|&l| l != id);
         // a receiver that only looked and gave up is not registered any more and changes nothing,
-        // unless it was the last to look and senders have queued since: they would wait for ever.
-        // After somebody else has looked, they wait for that one.
-        if e.servers.contains(&id) || (!e.senders.is_empty() && e.last_looker == Some(id)) {
+        // unless senders have queued and they would wait for it: it was the last to look, or
+        // everybody else who looked is gone too (the last one possibly before they queued). While
+        // somebody who looked later is alive, they wait for that one.
+        let waited_for = e.last_looker == Some(id) || e.lookers.is_empty();
+        if e.servers.contains(&id) || (!e.senders.is_empty() && waited_for) {
             e.served = true;
         }
         e.servers.retain(|&s| s != id);
@@ -172,6 +177,7 @@ impl Endpoint {
             senders: VecDeque::new(),
             receivers: VecDeque::new(),
             servers: Vec::new(),
+            lookers: Vec::new(),
             last_looker: None,
             served: false,
         }
@@ -419,6 +425,9 @@ fn recv_masked(
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
     e.last_looker = Some(me);
+    if !e.lookers.contains(&me) {
+        e.lookers.push(me);
+    }
     if !e.servers.contains(&me) {
         e.servers.push(me);
         sched::note_serving(ep);
