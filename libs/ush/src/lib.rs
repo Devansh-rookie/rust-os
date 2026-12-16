@@ -20,7 +20,8 @@
 //!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
 //! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
-//!   program of the kernel's built-in set (it talks to the console directly).
+//!   program of the kernel's built-in set (it talks to the console directly), and
+//!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.
 //! - Reading command lines from the console is the job of the `sh` program (line editing is in the
 //!   `lineedit` crate); this crate runs one line at a time, so scripts (`sh FILE`) and the
 //!   interactive shell behave the same.
@@ -126,6 +127,10 @@ pub trait Procs: Sys {
     /// Starts a program of the kernel's built-in set with these arguments (already checked against
     /// the limits of [spawnargs]); returns its pid.
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
+    /// Starts the executable `image` (the bytes of a program file) as a process of its own.
+    /// `argv[0]` is the file's absolute path; the program receives the arguments after it. Returns
+    /// its pid.
+    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64>;
     /// Waits for any child: (pid, exit status). ECHILD when there is none.
     fn wait_any(&mut self) -> Res<(u64, i64)>;
     /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).

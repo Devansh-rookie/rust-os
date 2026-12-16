@@ -1,9 +1,11 @@
 //! The built-ins: commands that change the shell itself or need its process table. They print to
 //! the console directly (a built-in has no redirects and cannot be part of a pipeline).
 use crate::path::resolve;
-use crate::{ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, say, status_of};
+use crate::{
+    E, ENOMEM, ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, say, status_of,
+};
 use alloc::{format, string::String, vec::Vec};
-use fsproto::wire::ENOTDIR;
+use fsproto::wire::{EACCES, EINVAL, EISDIR, ENOTDIR, O_READ};
 
 pub(crate) const BUILTINS: &[&str] = &[
     "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg", "set", "unset",
@@ -15,6 +17,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 
 const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch pwd stat wc head tail grep ps kill sleep uptime true false\n\
+    other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
     not supported: exported variables, ${NAME}, command substitution, job suspension\n";
 
@@ -283,6 +286,18 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
         Shell::err(sys, who, &why);
         return None;
     }
+    if name.contains('/') {
+        return match spawn_file(sh, sys, name, prog_args) {
+            Ok(pid) => {
+                sh.children.push(pid);
+                Some(pid)
+            }
+            Err(why) => {
+                Shell::err(sys, who, &format!("{name}: {why}"));
+                None
+            }
+        };
+    }
     match sys.spawn(name, prog_args) {
         Ok(pid) => {
             sh.children.push(pid);
@@ -296,6 +311,86 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
             Shell::err(sys, who, &format!("{name}: {}", errmsg(e)));
             None
         }
+    }
+}
+
+/// Starts the executable file `name`. Whether the file may be read is the file service's decision;
+/// the execute bit is checked here, against the owner and mode it reports (the service does not
+/// tell a session its supplementary groups, so only the primary group counts).
+fn spawn_file<P: Procs>(
+    sh: &Shell,
+    sys: &mut P,
+    name: &str,
+    prog_args: &[String],
+) -> Result<u64, String> {
+    let fail = |e: E| String::from(errmsg(e));
+    let path = resolve(&sh.cwd, name).map_err(fail)?;
+    let mut argv = Vec::with_capacity(prog_args.len() + 1);
+    argv.push(path.clone());
+    argv.extend_from_slice(prog_args);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(&refs, &mut blob)
+        .map_err(|_| String::from("arguments too long (the path counts as one)"))?;
+    if spawnargs::parse(&blob[..n])
+        .ok()
+        .and_then(|a| spawnargs::image_name(&a))
+        .is_none()
+    {
+        return Err(format!(
+            "a program's path can have at most {} bytes and no control characters",
+            spawnargs::MAX_PATH
+        ));
+    }
+    let st = sys.stat(&path).map_err(fail)?;
+    match st.kind {
+        b'-' => {}
+        b'd' => return Err(fail(EISDIR)),
+        _ => return Err("not a regular file".into()),
+    }
+    let (uid, gid) = sys.owner(&path).map_err(fail)?;
+    let (me, my_group) = sys.whoami().map_err(fail)?;
+    let cred = perm::Cred::new(me, my_group, &[]).map_err(|_| fail(EACCES))?;
+    let meta = perm::Meta {
+        uid,
+        gid,
+        mode: st.mode,
+        is_dir: false,
+    };
+    if perm::check(&cred, &meta, perm::Access::X).is_err() {
+        return Err("permission denied (not executable)".into());
+    }
+    let size = usize::try_from(st.size)
+        .ok()
+        .filter(|s| *s <= spawnargs::MAX_IMAGE)
+        .ok_or_else(|| {
+            format!(
+                "larger than the {}-byte limit for programs",
+                spawnargs::MAX_IMAGE
+            )
+        })?;
+    let mut image = Vec::new();
+    image.try_reserve_exact(size).map_err(|_| fail(ENOMEM))?;
+    image.resize(size, 0);
+    let f = sys.open(&path, O_READ).map_err(fail)?;
+    let mut done = 0;
+    let read = loop {
+        if done == size {
+            break Ok(());
+        }
+        match sys.read(&f, done as u64, &mut image[done..]) {
+            Ok(0) => break Err(String::from("the file changed while it was read")),
+            Ok(n) => done += n,
+            Err(e) => break Err(fail(e)),
+        }
+    };
+    let closed = sys.close(f);
+    read?;
+    closed.map_err(fail)?;
+    match sys.spawn_image(&image, &argv) {
+        Ok(pid) => Ok(pid),
+        Err(EINVAL) => Err("not a program this system can run".into()),
+        Err(e) => Err(fail(e)),
     }
 }
 

@@ -127,6 +127,15 @@ impl Endpoint {
     fn peer_dead(&self) -> bool {
         self.served && self.servers.is_empty()
     }
+    /// Takes the i-th waiting sender out of the queue. An empty queue gives its memory back:
+    /// endpoints are many, and each would otherwise stay as large as its busiest moment.
+    fn take_sender(&mut self, i: usize) -> Option<Sender> {
+        let s = self.senders.remove(i);
+        if self.senders.is_empty() && self.senders.capacity() > 4 {
+            self.senders.shrink_to(4);
+        }
+        s
+    }
 }
 
 /// Called by an exiting thread for every endpoint it received on.
@@ -348,19 +357,19 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
             Some(i) if sched::killed_user() => {
-                let undelivered = e.senders.remove(i);
+                let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
                 return Err(IpcError::Killed);
             }
             Some(i) if e.peer_dead() => {
-                let undelivered = e.senders.remove(i);
+                let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
                 return Err(IpcError::PeerDead);
             }
             Some(i) if sched::deadline_passed(deadline) => {
-                let undelivered = e.senders.remove(i);
+                let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
                 return Err(IpcError::Timeout);
@@ -402,7 +411,7 @@ fn recv_masked(
         sched::note_serving(ep);
     }
     loop {
-        if let Some(s) = e.senders.pop_front() {
+        if let Some(s) = e.take_sender(0) {
             e.receivers.retain(|&r| r != me);
             e.served = true;
             drop(e);

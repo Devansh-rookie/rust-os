@@ -5,6 +5,7 @@
 //! handed out as physical addresses; use [phys_to_virt] to touch one and [virt_to_phys] to give a
 //! kernel buffer to a device.
 pub mod frame;
+pub mod heap;
 pub mod kstack;
 pub mod mmu;
 pub mod uspace;

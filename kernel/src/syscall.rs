@@ -64,6 +64,13 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 /// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
 /// endpoint, because then no answer can come.
 pub const SYS_RECV_REPLY: u64 = 32;
+/// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
+/// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
+/// absolute path of the program (it becomes the process name) and whose remaining strings are the
+/// arguments the program receives, a4 = capability to give the child as
+/// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET]. The child is what
+/// SYS_SPAWN would start for the same caller: same policy, uid, quotas and confinement.
+pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -197,6 +204,47 @@ fn start_program(
         Err(crate::proc::SpawnError::Killed) => EINTR,
         Err(_) => EINVAL,
     }
+}
+
+/// SYS_SPAWN_IMAGE (see the constant). The image is copied before anything looks at it: the caller's
+/// memory can be shared with a process that changes it on another CPU.
+fn spawn_image(f: &Frame) -> u64 {
+    let (ptr, len, args_ptr, args_len, handle, a5) =
+        (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
+    if a5 & !(0xff | SPAWN_NO_NET) != 0 {
+        return EINVAL;
+    }
+    if len > spawnargs::MAX_IMAGE as u64 || args_len > spawnargs::MAX_BYTES as u64 {
+        return E2BIG;
+    }
+    let Some(args) = user_read(args_ptr, args_len) else {
+        return EFAULT;
+    };
+    let Some(name) = spawnargs::parse(&args)
+        .ok()
+        .and_then(|a| spawnargs::image_name(&a))
+    else {
+        return EINVAL;
+    };
+    let caps: alloc::vec::Vec<Cap> = if handle == NONE {
+        alloc::vec::Vec::new()
+    } else {
+        match cap_of(handle) {
+            Some(c) if c.rights & ipc::R_GRANT != 0 => match c.derive(a5 as u8, None) {
+                Ok(d) => alloc::vec![d],
+                Err(_) => return EPERM,
+            },
+            Some(_) => return EPERM,
+            None => return EBADF,
+        }
+    };
+    let Some(image) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let net = child_net_ok(name, a5 & SPAWN_NO_NET != 0);
+    // the program sees the arguments after its path, as an embedded program sees those after its name
+    let rest = &args[name.len() + 1..];
+    start_program(name, &image, caps, rest, net, sched::Origin::Process)
 }
 
 /// Like [deadline_arg], but 0 means "only look": the deadline has already passed, so a socket call
@@ -376,6 +424,9 @@ const STREAM_MAX: u64 = 64 * 1024;
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    if crate::mm::heap::refuses(f.x[8]) {
+        return f.x[0] = ENOMEM;
+    }
     f.x[0] = match f.x[8] {
         SYS_WRITE => {
             let (fd, ptr, len) = (a0, a1, a2);
@@ -727,6 +778,7 @@ fn dispatch(f: &mut Frame) {
                 origin,
             )
         }
+        SYS_SPAWN_IMAGE => spawn_image(f),
         SYS_PIPE => {
             // returns the read end in x0 and the write end in x1; both need a free slot
             if sched::with_current(|t| t.caps.free_slots()) < 2 {

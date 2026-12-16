@@ -26,6 +26,8 @@ struct TestSys {
     ident: Option<(u32, u32)>,
     /// every spawn: program and arguments
     spawned: Vec<(String, Vec<String>)>,
+    /// every start of a program file: its bytes and arguments
+    images: Vec<(Vec<u8>, Vec<String>)>,
     /// every utility start: name, arguments, stage header
     started: Vec<(String, Vec<String>, Stage)>,
     /// utilities that cannot be started (start_util fails with this error)
@@ -49,6 +51,7 @@ impl TestSys {
             fail_read_after: None,
             ident: Some((1000, 100)),
             spawned: Vec::new(),
+            images: Vec::new(),
             started: Vec::new(),
             refuse: None,
         }
@@ -213,6 +216,17 @@ impl Procs for TestSys {
             _ => return Err(ENOENT),
         }
         self.next_pid += 1;
+        Ok(pid)
+    }
+    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+        // what the kernel does with bytes that are not an executable
+        if !image.starts_with(b"\x7fELF") {
+            return Err(EINVAL);
+        }
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.images.push((image.to_vec(), argv.to_vec()));
+        self.exited.push_back((pid, 7));
         Ok(pid)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
@@ -938,6 +952,66 @@ fn text_utilities() {
     t.fails("grep a /nope", 2, "no such file");
     t.fails("grep 'a.*' /t", 1, ""); // a pattern is a fixed string
     t.fails("echo -n | grep a", 1, "");
+}
+
+#[test]
+fn run_starts_an_executable_file() {
+    let mut t = T::new();
+    // room for a file over the size limit for programs
+    t.sys.server = Server::new(4 << 20);
+    t.sys.slot = t.sys.server.open_session(1, perm::Cred::ROOT).unwrap();
+    let elf = b"\x7fELF and the rest of a program";
+    t.out("mkdir /bin");
+    t.put("/bin/prog", elf);
+    // not executable: nothing is started
+    t.fails(
+        "run /bin/prog",
+        2,
+        "/bin/prog: permission denied (not executable)",
+    );
+    t.sys.chmod("/bin/prog", 0o755).unwrap();
+    assert_eq!(t.run("run /bin/prog a 'b c'").0, 7);
+    let (image, argv) = t.sys.images.pop().unwrap();
+    assert_eq!(image, elf);
+    assert_eq!(argv, ["/bin/prog", "a", "b c"]);
+    // a relative path is resolved against the working directory
+    t.out("cd /bin");
+    assert_eq!(t.run("run ./prog").0, 7);
+    assert_eq!(t.sys.images.pop().unwrap().1, ["/bin/prog"]);
+    assert!(t.sys.spawned.is_empty());
+
+    // the execute bit of the caller's class counts, not just any of them
+    t.sys.chmod("/bin/prog", 0o744).unwrap();
+    t.fails("run /bin/prog", 2, "not executable");
+    t.sys.chown("/bin/prog", 1000, 100).unwrap();
+    assert_eq!(t.run("run /bin/prog").0, 7);
+    t.sys.chown("/bin/prog", 0, 100).unwrap();
+    t.sys.chmod("/bin/prog", 0o754).unwrap();
+    assert_eq!(t.run("run /bin/prog").0, 7);
+    t.sys.images.clear();
+
+    t.put("/bin/junk", b"not a program");
+    t.sys.chmod("/bin/junk", 0o755).unwrap();
+    t.fails(
+        "run /bin/junk",
+        2,
+        "/bin/junk: not a program this system can run",
+    );
+    t.fails("run /bin/none", 2, "no such file or directory");
+    t.fails("run /bin", 2, "is a directory");
+    t.put("/bin/huge", &vec![0x7f; (1 << 20) + 1]);
+    t.sys.chmod("/bin/huge", 0o755).unwrap();
+    t.fails(
+        "run /bin/huge",
+        2,
+        "larger than the 1048576-byte limit for programs",
+    );
+    let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
+    t.fails(&long, 2, "file name too long");
+    t.fails("run '/bin/a\u{1}b'", 2, "no control characters");
+    t.sys.ident = None;
+    t.fails("run /bin/prog", 2, "permission denied");
+    assert!(t.sys.images.is_empty());
 }
 
 #[test]
