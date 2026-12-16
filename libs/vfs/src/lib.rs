@@ -64,6 +64,23 @@ const MAX_NAME: usize = 255;
 const MAX_LINKS: u32 = 8;
 const DEFAULT_CAPACITY: usize = 32 * 1024 * 1024;
 
+/// What a file or symbolic link costs on top of its contents: the node itself.
+const INODE_COST: usize = 192;
+/// What a directory costs: the node and the table its first entry allocates.
+const DIR_COST: usize = 512;
+/// What a name in a directory costs on top of the bytes of the name.
+const ENTRY_COST: usize = 64;
+
+fn inode_cost(kind: &Kind) -> usize {
+    match kind {
+        Kind::Dir { .. } => DIR_COST,
+        _ => INODE_COST,
+    }
+}
+fn entry_cost(name: &str) -> usize {
+    ENTRY_COST + name.len()
+}
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     File(Vec<u8>),
@@ -114,8 +131,16 @@ pub struct Vfs {
     free: Vec<Ino>,
     /// Current time (seconds), set by the caller; stamped on changes.
     pub now: u64,
+    /// Limit on the bytes of file contents and symlink targets together.
     pub capacity: usize,
     used: usize,
+    /// Limit on what nodes and names cost (see [Vfs::metadata_bytes]): empty files, directories
+    /// and hard links hold memory without holding contents.
+    pub metadata_capacity: usize,
+    metadata: usize,
+    /// Count of modifications to the tree, and of those the ones to directory entries.
+    changes: u64,
+    name_changes: u64,
     /// Open-handle counts: a pinned node survives losing its last name (POSIX unlink-while-open).
     pins: BTreeMap<Ino, u32>,
     /// Extra protected paths added with [Vfs::protect] (normalized, absolute), beside [SYSTEM_PATHS].
@@ -222,6 +247,10 @@ impl Vfs {
             now: 0,
             capacity: DEFAULT_CAPACITY,
             used: 0,
+            metadata_capacity: DEFAULT_CAPACITY,
+            metadata: 0,
+            changes: 0,
+            name_changes: 0,
             pins: BTreeMap::new(),
             extra_protected: Vec::new(),
             scope: None,
@@ -288,6 +317,7 @@ impl Vfs {
             cur.push_str(comp);
             if !SYSTEM_PATHS.contains(&cur.as_str()) && !self.extra_protected.contains(&cur) {
                 self.extra_protected.push(cur.clone());
+                self.changes += 1;
             }
         }
         Ok(())
@@ -363,6 +393,25 @@ impl Vfs {
         self.used
     }
 
+    /// What the nodes and names of the tree are charged: a fixed cost per node (the root is free)
+    /// and per directory entry, plus the length of each name. Limited by
+    /// [Vfs::metadata_capacity]; contents are counted separately by [Vfs::used_bytes].
+    pub fn metadata_bytes(&self) -> usize {
+        self.metadata
+    }
+
+    /// A number that moves whenever anything a saved tree contains may have changed: equal values
+    /// before and after a call mean there is nothing new to save.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Like [Vfs::changes], but moves only when directory entries may have changed (not for file
+    /// contents, owners or modes).
+    pub fn name_changes(&self) -> u64 {
+        self.name_changes
+    }
+
     /// The node table, slot by slot (inode number = index), for persisting the tree. A node that
     /// lost its last name but is still open (pinned) is reported as free: it is gone for good once
     /// the machine restarts, exactly as an unlinked-but-open file is after a crash.
@@ -392,7 +441,9 @@ impl Vfs {
     /// the parent it says, every entry names a live node, link counts equal the number of names
     /// (directories: 2 plus their subdirectories), every live node is reachable, names are valid,
     /// modes fit in 12 bits and the contents fit in `capacity`. Anything else is an error that
-    /// names the offending slot; there is no repair.
+    /// names the offending slot; there is no repair. `capacity` is also the limit for nodes and
+    /// names from now on, but a table that is already over that one is accepted (trees saved
+    /// before they were charged for may be): it cannot grow until enough is removed.
     pub fn restore(
         nodes: Vec<Option<Node>>,
         extra_protected: Vec<String>,
@@ -408,11 +459,28 @@ impl Vfs {
             _ => return bad(0, "slot 0 is not a root directory"),
         }
         let n = nodes.len();
-        let mut names = alloc::vec![0u32; n];
-        let mut subdirs = alloc::vec![0u32; n];
+        // the length of the table comes from a disk: running out of memory for it is an error
+        let oom = RestoreError {
+            ino: 0,
+            why: "not enough memory for a table of this size",
+        };
+        let (mut names, mut subdirs) = (Vec::new(), Vec::new());
+        let (mut seen, mut stack, mut free) = (Vec::new(), Vec::new(), Vec::new());
+        names.try_reserve_exact(n).map_err(|_| oom)?;
+        subdirs.try_reserve_exact(n).map_err(|_| oom)?;
+        seen.try_reserve_exact(n).map_err(|_| oom)?;
+        stack.try_reserve_exact(n).map_err(|_| oom)?;
+        free.try_reserve_exact(nodes.iter().filter(|s| s.is_none()).count())
+            .map_err(|_| oom)?;
+        names.resize(n, 0u32);
+        subdirs.resize(n, 0u32);
         let mut used = 0usize;
+        let mut metadata = 0usize;
         for (i, slot) in nodes.iter().enumerate() {
             let Some(node) = slot else { continue };
+            if i != 0 {
+                metadata = metadata.saturating_add(inode_cost(&node.kind));
+            }
             if node.mode > 0o7777 {
                 return bad(i, "mode has bits above 0o7777");
             }
@@ -432,6 +500,7 @@ impl Vfs {
                         return bad(i, "parent is not a directory");
                     }
                     for (name, &child) in entries {
+                        metadata = metadata.saturating_add(entry_cost(name));
                         if name.is_empty()
                             || name.len() > MAX_NAME
                             || name == "."
@@ -478,8 +547,8 @@ impl Vfs {
             }
         }
         // every live node must hang off the root (this rules out detached directory cycles)
-        let mut seen = alloc::vec![false; n];
-        let mut stack = alloc::vec![0usize];
+        seen.resize(n, false);
+        stack.push(0usize);
         seen[0] = true;
         while let Some(d) = stack.pop() {
             if let Some(Some(Node {
@@ -498,7 +567,7 @@ impl Vfs {
         if let Some(i) = (0..n).find(|&i| nodes[i].is_some() && !seen[i]) {
             return bad(i, "node is not reachable from the root");
         }
-        let free = (0..n).rev().filter(|&i| nodes[i].is_none()).collect();
+        free.extend((0..n).rev().filter(|&i| nodes[i].is_none()));
         let mut v = Vfs {
             cred: None,
             scope: None,
@@ -507,6 +576,10 @@ impl Vfs {
             now,
             capacity,
             used,
+            metadata_capacity: capacity,
+            metadata,
+            changes: 0,
+            name_changes: 0,
             pins: BTreeMap::new(),
             extra_protected: Vec::new(),
         };
@@ -519,6 +592,7 @@ impl Vfs {
                 why: "protected path rejected",
             })?;
         }
+        v.changes = 0; // nothing differs from what was saved
         Ok(v)
     }
 
@@ -529,10 +603,14 @@ impl Vfs {
             .ok_or(Errno::NoEnt)
     }
     fn node_mut(&mut self, ino: Ino) -> Res<&mut Node> {
-        self.nodes
+        let n = self
+            .nodes
             .get_mut(ino)
             .and_then(|n| n.as_mut())
-            .ok_or(Errno::NoEnt)
+            .ok_or(Errno::NoEnt)?;
+        // every change to a node goes through here
+        self.changes += 1;
+        Ok(n)
     }
 
     fn alloc(&mut self, kind: Kind, mode: u16) -> Ino {
@@ -541,6 +619,7 @@ impl Vfs {
         } else {
             1
         };
+        self.changes += 1;
         let node = Node {
             kind,
             mode,
@@ -566,6 +645,7 @@ impl Vfs {
         }
     }
     fn entries_mut(&mut self, ino: Ino) -> Res<&mut BTreeMap<String, Ino>> {
+        self.name_changes += 1;
         match &mut self.node_mut(ino)?.kind {
             Kind::Dir { entries, .. } => Ok(entries),
             _ => Err(Errno::NotDir),
@@ -759,6 +839,70 @@ impl Vfs {
             .collect())
     }
 
+    /// The inode `name` names in directory `dir`, if there is such an entry (not followed).
+    pub fn entry_ino(&self, dir: Ino, name: &str) -> Res<Option<Ino>> {
+        Ok(self.entries(dir)?.get(name).copied())
+    }
+
+    /// The index-th name in a directory, in the order [Vfs::readdir] lists them, without copying
+    /// the directory. None past the end.
+    pub fn entry_at(&self, ino: Ino, index: usize) -> Res<Option<&str>> {
+        self.entries(ino)?;
+        self.need(ino, Access::R)?;
+        Ok(self.entries(ino)?.keys().nth(index).map(String::as_str))
+    }
+
+    /// The first name in a directory that sorts after `name` (which need not exist): the next
+    /// step of a listing, in logarithmic time. None at the end.
+    pub fn entry_after(&self, ino: Ino, name: &str) -> Res<Option<&str>> {
+        use core::ops::Bound::{Excluded, Unbounded};
+        self.entries(ino)?;
+        self.need(ino, Access::R)?;
+        Ok(self
+            .entries(ino)?
+            .range::<str, _>((Excluded(name), Unbounded))
+            .next()
+            .map(|(k, _)| k.as_str()))
+    }
+
+    /// Length of the path of directory `dir` counted from directory `top`, a '/' before every
+    /// component: 0 for `top` itself, 4 for "/a/b". A directory that is not below `top` is
+    /// counted from the root.
+    pub fn dir_path_len(&self, dir: Ino, top: Ino) -> Res<usize> {
+        let mut len = 0;
+        let mut cur = dir;
+        while cur != top && cur != 0 {
+            let Kind::Dir { parent, .. } = &self.node(cur)?.kind else {
+                return Err(Errno::NotDir);
+            };
+            let (name, _) = self
+                .entries(*parent)?
+                .iter()
+                .find(|(_, i)| **i == cur)
+                .ok_or(Errno::NoEnt)?;
+            len += 1 + name.len();
+            cur = *parent;
+        }
+        Ok(len)
+    }
+
+    /// Length of the longest path to anything below directory `dir`, counted from it with a '/'
+    /// before every component: 0 for an empty directory.
+    pub fn longest_path_below(&self, dir: Ino) -> Res<usize> {
+        let mut longest = 0;
+        let mut stack = vec![(dir, 0usize)];
+        while let Some((d, len)) = stack.pop() {
+            for (name, &child) in self.entries(d)? {
+                let l = len + 1 + name.len();
+                longest = longest.max(l);
+                if matches!(self.node(child)?.kind, Kind::Dir { .. }) {
+                    stack.push((child, l));
+                }
+            }
+        }
+        Ok(longest)
+    }
+
     /// Checks `want` on an inode as [`Vfs::cred`] (always allowed without one).
     fn need(&self, ino: Ino, want: Access) -> Res<()> {
         match &self.cred {
@@ -801,7 +945,10 @@ impl Vfs {
             Kind::Symlink(t) => t.len(),
             _ => 0,
         };
+        let cost = inode_cost(&kind) + entry_cost(name);
+        self.check_metadata(cost)?;
         self.reserve(size)?;
+        self.metadata += cost;
         let kind = if is_dir {
             Kind::Dir {
                 entries: BTreeMap::new(),
@@ -837,6 +984,34 @@ impl Vfs {
     }
     fn release(&mut self, n: usize) {
         self.used = self.used.saturating_sub(n);
+    }
+
+    /// Whether `extra` more bytes of nodes and names fit. A restored tree may already be over the
+    /// limit: that refuses growth only.
+    fn check_metadata(&self, extra: usize) -> Res<()> {
+        match self.metadata.checked_add(extra) {
+            Some(total) if extra == 0 || total <= self.metadata_capacity => Ok(()),
+            _ => Err(Errno::NoSpace),
+        }
+    }
+    fn release_metadata(&mut self, n: usize) {
+        self.metadata = self.metadata.saturating_sub(n);
+    }
+
+    /// Makes room for a file of `new_len` bytes that is `old` bytes now: charges the quota for
+    /// growth and reserves the memory, so the change that follows cannot fail.
+    fn prepare_len(&mut self, ino: Ino, old: usize, new_len: usize) -> Res<()> {
+        if new_len <= old {
+            return Ok(());
+        }
+        self.reserve(new_len - old)?;
+        if let Kind::File(d) = &mut self.node_mut(ino)?.kind
+            && d.try_reserve(new_len - d.len()).is_err()
+        {
+            self.release(new_len - old);
+            return Err(Errno::NoSpace);
+        }
+        Ok(())
     }
 
     pub fn mkdir(&mut self, cwd: &str, path: &str, mode: u16) -> Res<Ino> {
@@ -899,7 +1074,7 @@ impl Vfs {
             Kind::Symlink(_) => return Err(Errno::Inval),
         };
         if new_len > old {
-            self.reserve(new_len - old)?;
+            self.prepare_len(ino, old, new_len)?;
         } else {
             self.release(old - new_len);
         }
@@ -909,6 +1084,9 @@ impl Vfs {
                 d.clear();
             }
             d.extend_from_slice(data);
+            if new_len < old {
+                d.shrink_to_fit();
+            }
         }
         n.mtime = now;
         Ok(())
@@ -933,7 +1111,7 @@ impl Vfs {
             _ => return Err(Errno::Inval),
         };
         if len > old {
-            self.reserve(len - old)?;
+            self.prepare_len(ino, old, len)?;
         } else {
             self.release(old - len);
         }
@@ -941,6 +1119,10 @@ impl Vfs {
         let n = self.node_mut(ino)?;
         if let Kind::File(d) = &mut n.kind {
             d.resize(len, 0);
+            // a shorter Vec keeps its allocation, but the quota for it was just given back
+            if len < old {
+                d.shrink_to_fit();
+            }
         }
         n.mtime = now;
         Ok(())
@@ -997,6 +1179,9 @@ impl Vfs {
             return Err(Errno::Exist);
         }
         self.need_dir_write(p)?;
+        let cost = entry_cost(&name);
+        self.check_metadata(cost)?;
+        self.metadata += cost;
         self.entries_mut(p)?.insert(name, src);
         self.node_mut(src)?.nlink += 1;
         Ok(())
@@ -1022,8 +1207,10 @@ impl Vfs {
             Kind::Symlink(t) => t.len(),
             _ => 0,
         };
+        self.changes += 1;
         self.free.push(ino);
         self.release(size);
+        self.release_metadata(inode_cost(&n.kind));
     }
 
     /// Marks an inode as open: it is not freed while pinned, even after its last name is removed.
@@ -1061,7 +1248,7 @@ impl Vfs {
             Kind::Symlink(_) => return Err(Errno::Inval),
         };
         if len > old {
-            self.reserve(len - old)?;
+            self.prepare_len(ino, old, len)?;
         } else {
             self.release(old - len);
         }
@@ -1069,6 +1256,9 @@ impl Vfs {
         let n = self.node_mut(ino)?;
         if let Kind::File(d) = &mut n.kind {
             d.resize(len, 0);
+            if len < old {
+                d.shrink_to_fit();
+            }
         }
         n.mtime = now;
         Ok(())
@@ -1102,7 +1292,7 @@ impl Vfs {
             Kind::Symlink(_) => return Err(Errno::Inval),
         };
         if end > old {
-            self.reserve(end - old)?;
+            self.prepare_len(ino, old, end)?;
         }
         let now = self.now;
         let n = self.node_mut(ino)?;
@@ -1125,6 +1315,7 @@ impl Vfs {
         }
         self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
+        self.release_metadata(entry_cost(&name));
         let now = self.now;
         self.node_mut(p)?.mtime = now;
         self.drop_node(ino);
@@ -1143,6 +1334,7 @@ impl Vfs {
         }
         self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
+        self.release_metadata(entry_cost(&name));
         let now = self.now;
         let pn = self.node_mut(p)?;
         pn.nlink = pn.nlink.saturating_sub(1);
@@ -1179,10 +1371,12 @@ impl Vfs {
                 }
             }
         }
+        let mut freed = entry_cost(&fname);
         if let Some(&existing) = self.entries(tp)?.get(&tname) {
             if existing == ino {
                 return Ok(());
             }
+            freed += entry_cost(&tname);
             let ex_dir = matches!(self.node(existing)?.kind, Kind::Dir { .. });
             if ex_dir && self.pins.contains_key(&existing) {
                 return Err(Errno::Perm); // the root of a confinement is not replaced
@@ -1194,12 +1388,19 @@ impl Vfs {
                 _ => {}
             }
             self.entries_mut(tp)?.remove(&tname);
+            self.release_metadata(entry_cost(&tname));
+            freed -= entry_cost(&tname);
             if ex_dir {
                 let t = self.node_mut(tp)?;
                 t.nlink = t.nlink.saturating_sub(1);
             }
             self.drop_node(existing);
+        } else {
+            // a longer name is growth; checked before anything has changed
+            self.check_metadata(entry_cost(&tname).saturating_sub(freed))?;
         }
+        self.release_metadata(freed);
+        self.metadata += entry_cost(&tname);
         self.entries_mut(fp)?.remove(&fname);
         self.entries_mut(tp)?.insert(tname, ino);
         if is_dir {

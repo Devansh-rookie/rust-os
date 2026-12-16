@@ -24,6 +24,7 @@ mod crc;
 mod disk;
 mod error;
 mod fs;
+mod interrupted;
 mod journal;
 
 pub use check::{Issue, Report, check};
@@ -31,6 +32,7 @@ pub use crc::{Crc32c, crc32c};
 pub use disk::{Block, FileKind, Layout, Payload, seal, verify};
 pub use error::{Error, IoError};
 pub use fs::{DirEntry, Fs, Handle, Stat};
+pub use interrupted::interrupted_format;
 
 /// Size of a device block in bytes.
 pub const BLOCK_SIZE: usize = 4096;
