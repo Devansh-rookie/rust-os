@@ -253,6 +253,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "/etc/shadow is not 0600 owned by authd",
     );
     uprintln!("login-demo: /etc/shadow is mode 0600 owned by uid {AUTHD_UID} gid {AUTHD_GID}");
+    for home in ["/home/alice", "/home/bob"] {
+        check(
+            fs.stat(home).is_ok_and(|st| st.mode == 0o700),
+            "a home directory is not mode 0700",
+        );
+    }
     check(
         fs.stat("/etc/evil").is_err(),
         "the user created a file in /etc",
