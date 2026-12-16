@@ -380,3 +380,43 @@ fn who_may_not_write_the_target_is_not_told_whether_a_guess_at_it_is_right() {
         assert_eq!(r.status, EACCES);
     }
 }
+
+#[test]
+fn replace_from_if_does_not_take_a_new_file_that_got_the_old_ones_inode() {
+    let mut t = T::new(1 << 20);
+    t.make(ALICE, "/home/f", b"old");
+    let slot = t.s.vfs().resolve("/", "/home/f", true).unwrap();
+    let was = t.ok(ALICE, Request::Ident { path: "/home/f" });
+    // nothing holds the file open, so its inode is free for the next one
+    t.ok(ALICE, Request::Unlink { path: "/home/f" });
+    t.make(ALICE, "/home/f", b"new");
+    assert_eq!(t.s.vfs().resolve("/", "/home/f", true).unwrap(), slot);
+    let is = t.ok(ALICE, Request::Ident { path: "/home/f" });
+    assert_ne!(is, was);
+    t.make(ALICE, "/home/.new", b"stale text");
+    let (from, to) = ("/home/.new", "/home/f");
+    let (ino, uid) = (was.a, was.b as u32);
+    let r = t.call(ALICE, Request::ReplaceFromIf { from, to, ino, uid });
+    assert_eq!(r.status, ESTALE);
+    assert_eq!(t.read("/home/f"), b"new");
+    let (ino, uid) = (is.a, is.b as u32);
+    t.ok(ALICE, Request::ReplaceFromIf { from, to, ino, uid });
+    assert_eq!(t.read("/home/f"), b"stale text");
+}
+
+#[test]
+fn a_file_named_before_a_restart_of_the_service_is_not_recognised_after_it() {
+    let mut t = T::new(1 << 20);
+    t.make(ALICE, "/home/f", b"old");
+    let was = t.ok(ALICE, Request::Ident { path: "/home/f" });
+    // the same tree comes back from the disk, in the same slots
+    let saved = t.s.vfs().slots().map(|n| n.cloned()).collect();
+    *t.s.vfs_mut() = vfs::Vfs::restore(saved, Vec::new(), 1 << 20, 0).unwrap();
+    t.s.vfs_mut().set_id_base(7 << 32);
+    t.make(ALICE, "/home/.new", b"stale text");
+    let (from, to) = ("/home/.new", "/home/f");
+    let (ino, uid) = (was.a, was.b as u32);
+    let r = t.call(ALICE, Request::ReplaceFromIf { from, to, ino, uid });
+    assert_eq!(r.status, ESTALE);
+    assert_eq!(t.read("/home/f"), b"old");
+}

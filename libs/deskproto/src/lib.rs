@@ -47,8 +47,9 @@ pub enum ProtoError {
 /// Which file a name stood for when it was loaded or saved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ident {
+    /// The file service's id for the file, which no later file gets (inode numbers are used again).
     pub ino: u64,
-    /// The owner: inode numbers are used again.
+    /// The owner: a file that has changed hands is not the file that was opened.
     pub uid: u32,
 }
 

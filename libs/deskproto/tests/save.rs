@@ -475,6 +475,23 @@ fn a_file_the_user_took_away_from_a_directory_of_their_own_can_be_saved_again() 
 }
 
 #[test]
+fn a_file_that_was_removed_and_made_again_under_the_same_name() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", "text", (1000, 100), 0o644);
+    assert_eq!(d.load("/home/alice/notes"), FsRep::Data(b"text".to_vec()));
+    // rm notes; echo new > notes: same name, same owner, and the inode the old file had
+    let slot = d.fs.s.vfs().resolve("/", "/home/alice/notes", true);
+    d.remove("/home/alice/notes");
+    d.file("/home/alice/notes", "new", (1000, 100), 0o644);
+    assert_eq!(d.fs.s.vfs().resolve("/", "/home/alice/notes", true), slot);
+    assert_eq!(
+        d.save("/home/alice/notes", "text and more", true),
+        FsRep::Err(ESTALE)
+    );
+    assert_eq!(d.look("/home/alice/notes").0, "new");
+}
+
+#[test]
 fn a_new_file_that_was_swapped_before_the_second_save() {
     let mut d = Desk::new();
     d.bobs_dir("/srv/bob", 0o777);

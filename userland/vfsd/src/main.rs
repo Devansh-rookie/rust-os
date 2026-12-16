@@ -277,6 +277,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     } else {
         None
     };
+    // what clients know files by (Ident) is not saved, and a client can outlive this process: the
+    // numbers of this run start above anything an earlier run of this boot can have handed out
+    server.vfs_mut().set_id_base((uptime_ms() + 1) << 32);
     let mut links = [Link {
         reply: -1,
         base: None,
