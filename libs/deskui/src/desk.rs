@@ -419,6 +419,21 @@ impl Desk {
         self.damage_all();
     }
 
+    /// Takes the form out of service: no account is offered, nothing can be typed or submitted and
+    /// `why` stays on the screen. Shutting down and restarting still work. A session that is open
+    /// is ended (its unsaved Editor text is kept, as when its shell exits).
+    pub fn close_login(&mut self, why: Notice) {
+        if !matches!(self.auth, Checker::Remote) {
+            return;
+        }
+        self.logout();
+        self.login.closed = Some(why);
+        self.login.set_accounts(Vec::new(), false);
+        self.login.reset();
+        self.login.name.clear();
+        self.damage_all();
+    }
+
     /// Replaces the audio device behind the volume control.
     pub fn set_audio(&mut self, dev: Box<dyn AudioDevice>) {
         self.mixer = Mixer::new(dev);
@@ -1163,6 +1178,12 @@ impl Desk {
                     self.submit();
                 }
             }
+        } else if self.login.closed.is_some() {
+            if contains(l.shutdown, mx, my) {
+                self.leave(UserItem::Shutdown);
+            } else if contains(l.restart, mx, my) {
+                self.leave(UserItem::Restart);
+            }
         } else if let Some((i, _)) = l.chips.iter().find(|(_, r)| contains(*r, mx, my)) {
             self.login.select(*i);
         } else if contains(l.name, mx, my) {
@@ -1357,6 +1378,9 @@ impl Desk {
         }
         if matches!(self.popup, Popup::Confirm(_)) {
             self.key_confirm(key);
+            return;
+        }
+        if self.login.closed.is_some() {
             return;
         }
         let before = self.form_look();

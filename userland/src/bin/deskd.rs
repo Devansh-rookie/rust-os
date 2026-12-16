@@ -188,6 +188,9 @@ struct Daemon {
     vfsd: i64,
     /// The file service keeps its files on the disk.
     persistent: bool,
+    /// The file service runs in memory in the place of a disk that cannot be used: there is no
+    /// first password to set on it.
+    fallback: bool,
     authd_pid: i64,
     /// (name, primary group) of the accounts, for telling the desktop who signed in.
     groups: Vec<(String, u32)>,
@@ -199,8 +202,10 @@ struct Daemon {
 }
 
 /// Starts the file service on `ep` and connects to its control channel. With `disk` the files are
-/// kept on the block device; a disk the service refuses to use is left alone and the files are kept
-/// in memory instead, which is said. Returns the service, the channel and whether it is on disk.
+/// kept on the block device. A disk the service refuses to use is left alone, and the daemon ends
+/// after telling the desktop: the accounts are on that disk, so a file service in memory would be a
+/// system without a password, open to whoever is at the screen. Only a build with the development
+/// accounts goes on in memory. Returns the service, the channel and whether it is on disk.
 fn file_service(ep: u64, root: u64, mut disk: bool) -> (i64, Control, bool) {
     let start = |disk: bool| {
         let args: &[&str] = if disk { &["--disk"] } else { &[] };
@@ -226,6 +231,10 @@ fn file_service(ep: u64, root: u64, mut disk: bool) -> (i64, Control, bool) {
                 die("the file service stopped while starting")
             }
             uprintln!("deskd: the disk cannot be used (see the file service's message above)");
+            if !cfg!(feature = "dev-accounts") {
+                send(&FromDeskd::NoDisk);
+                exit(1)
+            }
             disk = false;
             vfsd = start(disk);
         } else if uptime_ms() > t0 + 120_000 {
@@ -451,9 +460,10 @@ impl Daemon {
             authd: auth_ep,
             vfsd,
             persistent,
+            fallback: disk && !persistent,
             authd_pid,
             groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
-            setup: authd::firstboot::password_needed(&db),
+            setup: authd::firstboot::password_needed(&db) && !(disk && !persistent),
             users,
             grant: None,
             session: None,
@@ -522,6 +532,9 @@ impl Daemon {
     }
 
     fn set_first_password(&mut self, password: &[u8]) -> SetupReply {
+        if self.fallback {
+            return SetupReply::Failed;
+        }
         match ask(self.authd, &Request::SetFirst { password }) {
             Answer::Refused(Status::SetupDone, _) => {
                 self.setup = false;

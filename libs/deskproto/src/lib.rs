@@ -212,6 +212,9 @@ pub enum FromDeskd {
         id: u32,
         rep: FsRep,
     },
+    /// The machine has a disk and the file service cannot use it. The daemon starts nothing in its
+    /// place (the accounts are on that disk) and ends.
+    NoDisk,
 }
 
 struct W(Vec<u8>);
@@ -648,6 +651,7 @@ impl Message for FromDeskd {
                 rep.put(&mut w);
                 6
             }
+            FromDeskd::NoDisk => 10,
         };
         frame(ty, w)
     }
@@ -655,6 +659,7 @@ impl Message for FromDeskd {
     fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
         let mut r = R(payload);
         let m = match ty {
+            10 => FromDeskd::NoDisk,
             1 => FromDeskd::Ready {
                 persistent: match r.u8()? {
                     0 => false,
@@ -871,6 +876,7 @@ mod tests {
         vec![
             FromDeskd::Ready { persistent: true },
             FromDeskd::Ready { persistent: false },
+            FromDeskd::NoDisk,
             FromDeskd::Accounts {
                 setup: true,
                 users: vec![],

@@ -35,6 +35,13 @@ pub struct Desktop {
     mods: Mods,
 }
 
+/// A change of what the desktop is doing: to the kernel log, and to the serial console, which is
+/// what scripts/desktop-test.sh follows. Never anything that was typed into a password field.
+fn say(what: &str) {
+    crate::sys::klog(what);
+    crate::println!("desktop: {what}");
+}
+
 pub fn uptime_ms() -> u64 {
     let (cnt, frq): (u64, u64);
     // SAFETY: reading the generic timer counter registers has no side effects.
@@ -80,19 +87,27 @@ fn gather_stats() -> Stats {
 impl Desktop {
     pub fn new(w: i32, h: i32, scale: i32) -> Self {
         crate::sys::klog("desktop started");
-        // the console login, when there is one, has the disk for its own file service
-        let disk = crate::virtio_blk::present() && !crate::sys::login();
-        let link = deskd::spawn(disk).unwrap_or_else(|e| panic!("session daemon: {e}"));
         // passwords are checked by the login service behind the daemon, not here
         let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
         desk.set_remote_auth();
         desk.begin_login()
             .unwrap_or_else(|e| panic!("login screen: {e:?}"));
+        // with `ferrite.login=1` the console login has the disk, the file service and the accounts:
+        // a second set of services here would be a second system, in memory and without a password
+        let link = if crate::sys::login() {
+            desk.close_login(Notice::ConsoleLogin);
+            say("sign-in is on the serial console");
+            None
+        } else {
+            // also for a disk the boot could not bring up: the daemon must know it is there
+            let disk = crate::virtio_blk::attached();
+            Some(deskd::spawn(disk).unwrap_or_else(|e| panic!("session daemon: {e}")))
+        };
         Desktop {
             desk,
             asked: None,
             granted: None,
-            link: Some(link),
+            link,
             daemon_ready: false,
             persistent: false,
             gate: Gate::new(),
@@ -127,16 +142,34 @@ impl Desktop {
                 continue; // about a session that is over
             }
             match m {
+                FromDeskd::NoDisk => {
+                    // the daemon ends after this, on purpose
+                    say("the disk cannot be used; sign-in is disabled");
+                    self.link = None;
+                    self.asked = None;
+                    self.granted = None;
+                    self.gate.end();
+                    self.desk.fs_abort();
+                    self.desk.close_login(Notice::DiskUnusable);
+                    return;
+                }
                 FromDeskd::Ready { persistent } => {
                     self.daemon_ready = true;
                     self.persistent = persistent;
-                    crate::sys::klog(if persistent {
+                    say(if persistent {
                         "session daemon ready, files on disk"
                     } else {
                         "session daemon ready, files in memory only"
                     });
                 }
-                FromDeskd::Accounts { setup, users } => self.desk.set_accounts(users, setup),
+                FromDeskd::Accounts { setup, users } => {
+                    say(if setup {
+                        "asking for the first password"
+                    } else {
+                        "ready for sign-in"
+                    });
+                    self.desk.set_accounts(users, setup);
+                }
                 FromDeskd::Auth { id, reply } => self.signed_in(id, reply),
                 FromDeskd::Setup { id, reply } => {
                     if self.asked.take_if(|a| a.id == id).is_some() {
