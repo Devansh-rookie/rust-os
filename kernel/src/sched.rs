@@ -483,7 +483,7 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 
 /// Creates the thread record, and so is where everything a child gets from its parent is decided or
 /// applied. The inheritance rules, all of them (kernel-started processes and threads have no parent:
-/// they are system processes, in a job of their own, unconfined and unfiltered):
+/// they are system processes, in a job of their own and unfiltered):
 ///
 /// - **uid**: the parent's. Only a system process can give a child another one
 ///   ([Origin::ProcessAs]), and never to a system program ([sandbox::spawn_check_as]).

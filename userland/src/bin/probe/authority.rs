@@ -15,7 +15,37 @@ pub fn run() {
     console_input();
     process_list();
     syscall_filters();
+    utility_scope();
     syscall_fuzz();
+}
+
+/// A utility may end its siblings, but a system process's children are not all one user's.
+fn utility_scope() {
+    let other = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, UID + 1);
+    if other < 0 {
+        fail(236, "cannot start a process of another user");
+    }
+    let (mut digits, mut at, mut n) = ([0u8; 20], 20, other);
+    while n > 0 {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let Ok((r, w)) = pipe() else {
+        fail(237, "no pipe")
+    };
+    let pid = core::str::from_utf8(&digits[at..]).unwrap_or("");
+    let args = ["stage1", "/", "nofs", "in:null", "out:cap", "err:cap", pid];
+    let utility = spawn_caps_user("kill", &args, &[(w, R_SEND), (w, R_SEND)], UID);
+    if utility < 0 || wait().0 != utility {
+        fail(238, "a utility was not the first of the two to end");
+    }
+    // it was still there to be ended from here
+    if kill(other) != 0 || reap() != 137 {
+        fail(239, "a utility ended a process of another user");
+    }
+    cap_close(r);
+    cap_close(w);
 }
 
 /// How long the fuzzer may take before the probe gives up on it.
