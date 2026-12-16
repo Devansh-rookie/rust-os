@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use net::tcp::{self, MAX_SOCKETS, SockId, State};
-use net::{Error, Ipv4, Stack, eth, stack::PingOk};
+use net::{Error, Ipv4, Stack, eth, stack::Completion};
 use spin::Mutex;
 
 pub const ENODEV: i64 = -19;
@@ -95,8 +95,6 @@ struct Net {
     nic: Option<Nic>,
     stack: Box<Stack>,
     rx: Box<[u8; eth::MAX_FRAME]>,
-    ping_done: Option<(u16, Result<PingOk, Error>)>,
-    dns_done: Option<Result<net::dns::Answer, Error>>,
     bad_rx: u32,
     tx_errors: u32,
 }
@@ -106,7 +104,7 @@ fn xmit(nic: &mut Option<Nic>, tx_errors: &mut u32, f: &[u8]) {
     if let Some(nic) = nic
         && nic.send(f).is_err()
     {
-        *tx_errors += 1;
+        *tx_errors = tx_errors.wrapping_add(1);
     }
 }
 
@@ -158,7 +156,7 @@ impl Net {
                     stack.rx(now, &rx[..n], &mut |f| xmit(nic, tx_errors, f));
                 }
                 Ok(None) => break,
-                Err(NicError::BadFrame(_)) => self.bad_rx += 1,
+                Err(NicError::BadFrame(_)) => self.bad_rx = self.bad_rx.wrapping_add(1),
                 Err(_) => break, // device broken: nothing more can be received
             }
         }
@@ -186,8 +184,8 @@ impl Net {
                 net::Event::DhcpFailed => {
                     crate::println!("net: DHCP failed: no usable answer from any server")
                 }
-                net::Event::Ping { seq, result } => self.ping_done = Some((seq, result)),
-                net::Event::Dns(r) => self.dns_done = Some(r),
+                // the stack keeps these for the request they belong to; its caller collects them
+                net::Event::Ping { .. } | net::Event::Dns(_) => {}
             }
         }
     }
@@ -204,6 +202,21 @@ fn start(nic: Option<Nic>) {
     let mac = nic.as_ref().map_or(NO_NIC_MAC, Nic::mac);
     let seed = (uptime_ms() as u32) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
     let mut stack = Box::new(Stack::new(mac, seed));
+    // DNS transaction ids and ports come from the CSPRNG; without it names are not resolved. DHCP
+    // does not wait for it: its transaction ids are broadcast and are no secret.
+    let mut s = [0u8; 32];
+    match crate::entropy::fill(&mut s) {
+        Ok(()) => {
+            if let Err(e) = stack.seed_rng(s) {
+                crate::println!("net: DNS disabled: stack refused its seed ({e:?})");
+            }
+            s.fill(0);
+            core::hint::black_box(&s);
+        }
+        Err(e) => crate::println!(
+            "net: DNS disabled: no entropy source ({e:?}); attach -device virtio-rng-device"
+        ),
+    }
     match crate::virtio_rng::seed() {
         Ok(mut s) => {
             let storage = tcp::Storage {
@@ -234,8 +247,6 @@ fn start(nic: Option<Nic>) {
         nic,
         stack,
         rx: Box::new([0; eth::MAX_FRAME]),
-        ping_done: None,
-        dns_done: None,
         bad_rx: 0,
         tx_errors: 0,
     };
@@ -319,38 +330,34 @@ fn errno(e: Error) -> i64 {
 }
 
 /// Sends one echo request and waits for the outcome: the round-trip time in milliseconds, or a
-/// negative errno. Spins with `yield_now` between pumps so the measured time is not rounded up to
-/// scheduler ticks; gives up with EINTR if the calling process is killed meanwhile.
+/// negative errno. Waits like the socket calls do (see `wait_net`); the stack times the request
+/// out itself, the deadline here is a backstop. Gives up with EINTR if the calling process is
+/// killed meanwhile.
 pub fn ping(ip: Ipv4, timeout_ms: u64) -> Result<u64, i64> {
     let seq = with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
         n.stack.ping(uptime_ms(), ip, timeout_ms).map_err(errno)
     })?;
-    loop {
-        let done = with_net(|g| {
-            let n = g.as_mut()?;
-            n.pump();
-            match n.ping_done {
-                Some((s, r)) if s == seq => {
-                    n.ping_done = None;
-                    Some(r)
-                }
-                _ => None,
+    let deadline = Some(sched::deadline_after_ms(timeout_ms + 1000));
+    let r = wait_net(deadline, |n| match n.stack.take_ping(seq) {
+        Completion::Done(r) => r.map(|ok| Some(ok.rtt_ms)).map_err(errno),
+        Completion::Pending => Ok(None),
+        Completion::Gone => Err(EIO),
+    });
+    if r.is_err() {
+        // timed out or killed: free the slot for the next caller
+        with_net(|g| {
+            if let Some(n) = g {
+                n.stack.cancel_ping(seq);
             }
         });
-        if let Some(r) = done {
-            return r.map(|ok| ok.rtt_ms).map_err(errno);
-        }
-        if sched::killed_user() {
-            return Err(EINTR);
-        }
-        sched::yield_now();
     }
+    r
 }
 
 /// Resolves a name (kernel self-test only): waits at most `cap_ms`.
 fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
-    with_net(|g| match g {
+    let ticket = with_net(|g| match g {
         Some(n) => n.stack.resolve(uptime_ms(), name),
         None => Err(Error::NotConfigured),
     })?;
@@ -359,15 +366,15 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
         let r = with_net(|g| {
             let n = g.as_mut()?;
             n.pump();
-            n.dns_done.take()
+            Some(n.stack.take_dns(ticket))
         });
-        if let Some(r) = r {
+        if let Some(Completion::Done(r)) = r {
             return r;
         }
         if uptime_ms() >= end {
             with_net(|g| {
                 if let Some(n) = g {
-                    n.stack.cancel_resolve();
+                    n.stack.cancel_resolve(ticket);
                 }
             });
             return Err(Error::Timeout);
@@ -497,25 +504,24 @@ pub fn sock_shutdown(h: &SockHandle) -> Result<(), i64> {
 
 /// Resolves a host name through the DHCP-provided DNS server.
 pub fn sock_resolve(name: &str, deadline: Option<u64>) -> Result<Ipv4, i64> {
-    with_net(|g| {
+    // the answer is collected by ticket: another caller's query can neither supply nor cancel it
+    let ticket = with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
         if n.nic.is_none() {
             return Err(ENODEV);
         }
-        n.dns_done = None;
         n.stack.resolve(uptime_ms(), name).map_err(errno)
     })?;
-    let r = wait_net(deadline, |n| match n.dns_done.take() {
-        Some(Ok(a)) => Ok(Some(a.addr)),
-        Some(Err(e)) => Err(errno(e)),
-        None => Ok(None),
+    let r = wait_net(deadline, |n| match n.stack.take_dns(ticket) {
+        Completion::Done(r) => r.map(|a| Some(a.addr)).map_err(errno),
+        Completion::Pending => Ok(None),
+        Completion::Gone => Err(EIO),
     });
     if r.is_err() {
         // timed out or killed: free the resolver for the next caller
         with_net(|g| {
             if let Some(n) = g {
-                n.stack.cancel_resolve();
-                n.dns_done = None;
+                n.stack.cancel_resolve(ticket);
             }
         });
     }
@@ -668,6 +674,7 @@ pub fn selftest() {
             Ip(a.addr),
             a.ttl
         ),
+        Err(Error::NoEntropy) => crate::println!("selftest: net DNS disabled: no entropy source"),
         Err(e) => {
             crate::println!("selftest: net DNS no address for example.com: {e:?} (host resolver)")
         }

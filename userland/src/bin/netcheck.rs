@@ -12,6 +12,8 @@ use userland::*;
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
 const BAD_PTR: u64 = 0xFFFF_0000_0000_0000;
+/// The kernel's answer to a call the socket's state does not allow.
+const EBADFD: i64 = -77;
 
 fn expect(what: &str, got: i64, want: i64) {
     if got != want {
@@ -107,6 +109,15 @@ fn transfer() {
     expect("end of stream", sock_recv(s, &mut inb, 2000), 0);
     expect("shutdown reverse", sock_shutdown(s), 0);
     expect("end of stream reverse", sock_recv(c, &mut inb, 2000), 0);
+    // sockets are single use: the accepted one closed last, so it is fully closed by now, and it
+    // still cannot be turned into an outbound connection or a listener
+    sleep_ms(200);
+    expect("listen on a used socket", sock_listen(s, 1), EBADFD);
+    expect(
+        "connect with a used socket",
+        sock_connect(s, LO, 7002, 500),
+        EBADFD,
+    );
     for h in [c, s, ln] {
         expect("close", cap_close(h), 0);
     }
