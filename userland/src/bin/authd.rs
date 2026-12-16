@@ -29,6 +29,7 @@ use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{DEV_PARAMS, DEV_POLICY};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
+use authd::sysfs::Stored;
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
@@ -44,6 +45,9 @@ const SCRATCH_LIMIT_BLOCKS: usize = 5 * 1024;
 const MAX_LIVE: usize = 8;
 /// How long to wait for a client to take a reply before treating it as gone.
 const REPLY_TIMEOUT_MS: u64 = 2000;
+/// How long to keep trying to read /etc/shadow back after a store that got no answer. Well inside
+/// the time a client waits for this service's answer.
+const READ_BACK_MS: u64 = 20_000;
 
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
@@ -93,6 +97,36 @@ fn read_text(fs: &Fs, path: &str) -> String {
     String::from_utf8(data).unwrap_or_else(|_| die(2, &alloc::format!("{path} is not valid UTF-8")))
 }
 
+/// What /etc/shadow holds after a request to replace it that got no answer; None if the file
+/// service does not come back in time.
+fn read_shadow_back(fs: &mut Fs) -> Option<String> {
+    let t0 = uptime_ms();
+    loop {
+        if fs.reattach().is_ok()
+            && let Some(text) = try_read(fs, authd::sysfs::SHADOW)
+        {
+            return Some(text);
+        }
+        if uptime_ms() - t0 >= READ_BACK_MS {
+            return None;
+        }
+        sleep_ms(500);
+    }
+}
+
+fn try_read(fs: &Fs, path: &str) -> Option<String> {
+    let f = fs.open(path, fsproto::wire::O_READ).ok()?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        match f.read(data.len() as u64, &mut chunk).ok()? {
+            0 => return String::from_utf8(data).ok(),
+            n if data.len() + n <= 64 * 1024 => data.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    }
+}
+
 fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
     let Ok(r) = Reply::new(status, value, home) else {
         return false;
@@ -135,6 +169,8 @@ struct Service {
     control: Control,
     next_badge: u64,
     live: Vec<Live>,
+    /// It is not known what /etc/shadow holds: the service stops once it has said so.
+    lost: bool,
 }
 
 impl Service {
@@ -286,6 +322,11 @@ impl Service {
             Err(s) => s,
         };
         reply(ep, status, 0, "", NO_CAP);
+        if self.lost {
+            // serving on would check passwords against a file that may say something else, and
+            // could offer the first password a second time. The next start reads the file.
+            die(7, "cannot tell whether the password was stored");
+        }
     }
 
     fn store_first_password(&mut self, password: &[u8]) -> Result<(), Status> {
@@ -309,13 +350,22 @@ impl Service {
             &mut self.scratch,
         )
         .map_err(refused)?;
-        authd::sysfs::store_shadow(&mut self.fs, &db.to_shadow()).map_err(|e| {
+        let not_stored = |e| {
             print(&alloc::format!(
                 "authd: cannot store the password: {}\n",
                 fsproto::wire::status_msg(e)
             ));
             Status::Failed
-        })?;
+        };
+        let text = db.to_shadow();
+        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, read_shadow_back) {
+            Stored::Yes => {}
+            Stored::No(e) => return Err(not_stored(e)),
+            Stored::Unknown(e) => {
+                self.lost = true;
+                return Err(not_stored(e));
+            }
+        }
         // only what is stored becomes what is checked against
         *self.auth.db_mut() = db;
         Ok(())
@@ -395,6 +445,7 @@ pub extern "C" fn _start() -> ! {
         control,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
+        lost: false,
     };
     print("authd: serving\n");
 

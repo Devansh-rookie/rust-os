@@ -68,6 +68,26 @@ impl Fs {
         Ok(fs)
     }
 
+    /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
+    /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
+    /// The session, its identity and its buffer stay. The service takes requests in order, so once
+    /// this has succeeded it is done with the earlier call.
+    pub fn reattach(&mut self) -> Res<()> {
+        let reply = ep_create();
+        if reply < 0 {
+            return Err(FsError(reply as i32));
+        }
+        cap_close(self.reply);
+        self.reply = reply as u64;
+        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
+        if tx < 0 {
+            return Err(FsError(tx as i32));
+        }
+        let r = self.call_with(Request::AttachReply, tx as u64);
+        cap_close(tx as u64);
+        r.map(|_| ())
+    }
+
     /// Ends the client side of the session: the transfer buffer is unmapped (so another session
     /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
     /// at the service (unbind or revoke) and closes the capability it connected with.
