@@ -41,7 +41,7 @@ impl AppState {
     pub fn new(home: &str, settings: Settings) -> AppState {
         AppState {
             calc: Calculator::new(),
-            editor: Editor::new(&untitled(home)),
+            editor: Editor::untitled(&untitled(home)),
             files: Files::new(home),
             settings,
             out: Vec::new(),
@@ -709,7 +709,10 @@ impl Desk {
     /// A user signed in: the applications start fresh in their home directory.
     pub fn session_started(&mut self, home: &str) {
         let s = self.apps.settings;
+        // request numbers go on counting, so a late answer to the old session matches nothing
+        let next_id = self.apps.next_id;
         self.apps = AppState::new(home, s);
+        self.apps.next_id = next_id;
     }
 
     /// Called when the Files window opens: read the folder again.

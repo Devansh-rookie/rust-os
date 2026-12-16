@@ -224,3 +224,61 @@ fn every_app_window_repaints_incrementally() {
         same(&mut d, &mut c, &format!("step {step} at ({x}, {y})"));
     }
 }
+
+#[test]
+fn a_new_document_does_not_replace_an_existing_untitled_file() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    fs.0.insert("/home/alice/untitled.txt".into(), b"keep me".to_vec());
+    fs.0.insert("/home/alice/untitled-2.txt".into(), b"me too".to_vec());
+    d.open(Kind::Editor);
+    fs.pump(&mut d);
+    typed(&mut d, "new");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled.txt"], b"keep me");
+    assert_eq!(fs.0["/home/alice/untitled-2.txt"], b"me too");
+    assert_eq!(fs.0["/home/alice/untitled-3.txt"], b"new");
+    assert_eq!(d.editor().path, "/home/alice/untitled-3.txt");
+    assert!(!d.editor().dirty);
+    // from now on it is that file
+    typed(&mut d, "!");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled-3.txt"], b"new!");
+    assert_eq!(fs.0.len(), 3);
+}
+
+#[test]
+fn a_new_document_takes_the_plain_name_when_it_is_free() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    d.open(Kind::Editor);
+    typed(&mut d, "first");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled.txt"], b"first");
+}
+
+#[test]
+fn a_reply_to_the_previous_session_is_not_given_to_the_next_one() {
+    let (mut d, _c) = desk();
+    d.open(Kind::Files);
+    let old = d.take_fs_requests();
+    assert_eq!(old.len(), 1);
+    d.session_started("/home/bob");
+    d.open(Kind::Files);
+    let new = d.take_fs_requests();
+    assert_eq!(new.len(), 1);
+    assert_ne!(
+        old[0].0, new[0].0,
+        "request numbers are reused across sessions"
+    );
+    // the late answer to alice's listing
+    d.fs_reply(old[0].0, FsRep::Entry(Some("alices-diary".into())));
+    assert!(d.take_fs_requests().is_empty());
+    assert!(
+        d.files().busy(),
+        "bob's listing still waits for its own answer"
+    );
+}

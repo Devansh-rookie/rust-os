@@ -332,3 +332,132 @@ fn cursor_movement_and_scrolling() {
     e.tab();
     assert_eq!(e.lines()[1], "cdefgh  ");
 }
+
+// ---- regressions: a failed open, edits during a save, new documents, deleting twice ----
+
+#[test]
+fn a_file_too_large_to_open_leaves_the_document_and_its_path_alone() {
+    let mut fs = Fake::new();
+    fs.files
+        .insert("/home/alice/big.log".into(), vec![b'x'; MAX_FILE + 1]);
+    let mut e = Editor::new("/x");
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    let r = e.open("/home/alice/big.log");
+    run_editor(&mut fs, &mut e, r);
+    assert!(e.status.contains("big.log"), "{}", e.status);
+    assert!(e.status.contains("larger"), "{}", e.status);
+    assert_eq!(e.path, "/home/alice/a.txt");
+    assert_eq!(e.text(), "hello\nworld\n");
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/home/alice/a.txt"], b"hello\nworld\n");
+    assert_eq!(fs.files["/home/alice/big.log"].len(), MAX_FILE + 1);
+}
+
+#[test]
+fn a_file_that_is_not_text_leaves_the_document_and_its_path_alone() {
+    let mut fs = Fake::new();
+    for (name, bytes) in [
+        ("photo.bin", vec![0xff, 0x00, 0xfe]),
+        ("nul", vec![0, 1, 2]),
+        ("wide", vec![b'a'; apps::editor::MAX_LINE + 1]),
+    ] {
+        let path = format!("/home/alice/{name}");
+        fs.files.insert(path.clone(), bytes.clone());
+        let mut e = Editor::new("/x");
+        let r = e.open("/home/alice/a.txt");
+        run_editor(&mut fs, &mut e, r);
+        let r = e.open(&path);
+        assert_eq!(
+            e.path, "/home/alice/a.txt",
+            "the path changed before the load"
+        );
+        run_editor(&mut fs, &mut e, r);
+        assert!(e.status.contains(name), "{}", e.status);
+        let r = e.save().unwrap();
+        run_editor(&mut fs, &mut e, r);
+        assert_eq!(fs.files[&path], bytes, "{name} was overwritten");
+        assert_eq!(e.text(), "hello\nworld\n");
+    }
+}
+
+#[test]
+fn keys_typed_while_a_save_is_in_flight_are_kept_and_stay_unsaved() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/home/alice/t.txt");
+    e.type_char('a');
+    let r = e.save().unwrap();
+    assert!(e.busy());
+    assert!(e.type_char('b'), "typing during a save was refused");
+    e.newline();
+    e.type_char('c');
+    e.backspace();
+    e.left();
+    e.delete();
+    assert_eq!(e.text(), "ab");
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(
+        fs.files["/home/alice/t.txt"], b"a",
+        "the snapshot is what is written"
+    );
+    assert!(e.dirty, "text newer than the snapshot is not saved");
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/home/alice/t.txt"], b"ab");
+    assert!(!e.dirty);
+}
+
+#[test]
+fn a_save_of_several_chunks_writes_one_snapshot() {
+    let mut fs = Fake::new();
+    let mut e = Editor::new("/home/alice/t.txt");
+    let text: String = (0..30).map(|_| format!("{}\n", "y".repeat(100))).collect();
+    e.set_text(text.as_bytes()).unwrap();
+    let r = e.save().unwrap();
+    let rep = fs.serve(r);
+    let second = e.reply(rep).expect("a second chunk");
+    assert!(e.type_char('!'));
+    run_editor(&mut fs, &mut e, second);
+    assert_eq!(fs.files["/home/alice/t.txt"], text.as_bytes());
+    assert!(e.dirty);
+}
+
+#[test]
+fn deleting_twice_does_not_delete_a_file_that_was_never_selected() {
+    let mut fs = Fake::default();
+    fs.dirs = vec!["/".into(), "/home".into(), "/home/alice".into()];
+    fs.files
+        .insert("/home/alice/thesis.txt".into(), b"years".to_vec());
+    fs.files.insert("/home/alice/z.txt".into(), b"z".to_vec());
+    let mut f = Files::new("/home/alice");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    f.select(1);
+    let r = f.delete_selected();
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.entries.len(), 1);
+    assert_eq!(f.selected_path(), None);
+    assert_eq!(f.delete_selected(), None);
+    // reading the folder again does not select something either
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.selected_path(), None);
+    assert!(fs.files.contains_key("/home/alice/thesis.txt"));
+    // the arrow keys still pick an entry
+    f.select_next(true);
+    assert_eq!(f.selected_path().as_deref(), Some("/home/alice/thesis.txt"));
+}
+
+#[test]
+fn a_selection_that_vanished_behind_our_back_is_dropped() {
+    let mut fs = Fake::new();
+    let mut f = Files::new("/home/alice");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    f.select(1);
+    fs.files.remove("/home/alice/big.bin");
+    let r = f.refresh();
+    run_files(&mut fs, &mut f, r);
+    assert_eq!(f.sel, None);
+}
