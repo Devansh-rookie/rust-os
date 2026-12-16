@@ -237,7 +237,6 @@ dependencies = [
  "fsproto",
  "fsserver",
  "linked_list_allocator",
- "perm",
  "persist",
  "userland",
 ]

@@ -113,7 +113,6 @@ name = "kernel"
 version = "0.0.3"
 dependencies = [
  "apps",
- "authd",
  "blkdev",
  "conin",
  "deskproto",
