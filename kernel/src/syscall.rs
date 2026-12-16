@@ -932,7 +932,8 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_PS => {
-            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process and
+            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process the
+            // caller may see (all of them for a system process, those of its own uid otherwise) and
             // returns how many; a buffer that cannot hold them all is an error (nothing is written).
             let procs = sched::user_snapshot();
             let need = procs.len() * psinfo::RECORD_SIZE;

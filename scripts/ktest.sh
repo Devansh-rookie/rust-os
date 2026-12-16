@@ -177,6 +177,8 @@ feeder() {
   await '$ ' && feed "echo persist-$token > persist-token\n"
   # a program the session's shell starts is not given the console the shell reads
   await '$ ' && feed 'run sandbox-probe no-console\n'
+  # ps shows her her own processes and nobody else's
+  await '$ ' && feed 'ps\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -329,6 +331,8 @@ login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
+sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
+! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
 login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"

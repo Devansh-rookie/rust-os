@@ -187,6 +187,7 @@ dependencies = [
  "linked_list_allocator",
  "net",
  "perm",
+ "psinfo",
  "sandbox",
  "spawnargs",
  "tls",

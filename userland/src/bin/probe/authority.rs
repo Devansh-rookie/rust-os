@@ -13,6 +13,66 @@ pub const HELD: u64 = 42;
 
 pub fn run() {
     console_input();
+    process_list();
+}
+
+/// The pids the calling process is shown by SYS_PS.
+fn visible(out: &mut [u64; 64]) -> &[u64] {
+    let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+    let n = ps(&mut buf);
+    if n < 0 {
+        fail(240, "cannot list the processes");
+    }
+    for (pid, rec) in out.iter_mut().zip(buf.chunks_exact(psinfo::RECORD_SIZE)) {
+        let Ok(e) = psinfo::PsEntry::decode(rec) else {
+            fail(241, "a process record does not decode");
+        };
+        *pid = e.pid;
+    }
+    &out[..n as usize]
+}
+
+/// A system process sees every process; any other process sees the processes of its own uid.
+fn process_list() {
+    let other = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, UID + 1);
+    if other < 0 {
+        fail(242, "cannot start a process of another user");
+    }
+    let mut pids = [0u64; 64];
+    let all = visible(&mut pids);
+    if !all.contains(&getpid()) || !all.contains(&(other as u64)) {
+        fail(243, "a system process was not shown every process");
+    }
+    if spawn_user("sandbox-probe", &["ps-own"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+        fail(
+            244,
+            "a user's process was not shown exactly the processes of its own uid",
+        );
+    }
+    if kill(other) != 0 || reap() != 137 {
+        fail(245, "cannot end the other user's process");
+    }
+}
+
+/// Mode `ps-own`: runs as [UID] while the system probe and a process of another uid are alive.
+pub fn ps_own() -> ! {
+    let child = spawn_args("sandbox-probe", &["nap"], NO_CAP, 0);
+    if child < 0 {
+        exit(1);
+    }
+    let mut pids = [0u64; 64];
+    let seen = visible(&mut pids);
+    let ok = seen.len() == 2 && seen.contains(&getpid()) && seen.contains(&(child as u64));
+    if !ok {
+        uprintln!(
+            "sandbox-probe: FAILED: uid {UID} was shown {} processes: {seen:?}",
+            seen.len()
+        );
+    }
+    if kill(child) != 0 || reap() != 137 {
+        exit(2);
+    }
+    exit(if ok { 0 } else { 3 })
 }
 
 /// Console input is a capability. This process was started by the kernel without one.

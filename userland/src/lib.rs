@@ -433,8 +433,9 @@ pub fn kill(pid: i64) -> i64 {
     syscall(SYS_KILL, pid as u64, 0, 0)
 }
 
-/// Fills buf with one psinfo record per user process; returns how many, or a negative error
-/// (ERANGE if buf cannot hold them all: nothing is written then).
+/// Fills buf with one psinfo record per user process the caller may see (those of its own uid; a
+/// system process sees all); returns how many, or a negative error (ERANGE if buf cannot hold them
+/// all: nothing is written then).
 pub fn ps(buf: &mut [u8]) -> i64 {
     syscall(SYS_PS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }

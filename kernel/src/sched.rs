@@ -888,14 +888,16 @@ pub fn snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
-/// Snapshot of the user processes only (not kernel threads, not dead ones) for the ps system call.
+/// Snapshot of the user processes the calling process may see (no kernel threads, no dead ones;
+/// see [sandbox::may_see]) for the ps system call.
 pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     without_irq(|| {
-        SCHED
-            .lock()
-            .threads
+        let s = SCHED.lock();
+        let viewer = s.threads[s.current()].ident;
+        s.threads
             .iter()
             .filter(|t| t.space.is_some() && t.state != State::Dead)
+            .filter(|t| sandbox::may_see(&viewer, &t.ident))
             .map(|t| (t.id, t.name.clone(), t.state, t.ticks))
             .collect()
     })

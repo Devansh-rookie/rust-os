@@ -53,6 +53,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
         (Some("console-holder"), _) => authority::console_holder(),
+        (Some("ps-own"), _) => authority::ps_own(),
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("reply-server"), _) => reply_server(),
