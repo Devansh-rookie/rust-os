@@ -1,4 +1,4 @@
-//! Bridge between the shell (fsh) and the kernel: time, memory, processes, power, kernel log.
+//! Boot options from the device tree, the real-time clock and the kernel log.
 use crate::mm;
 use alloc::{string::String, vec::Vec};
 
@@ -7,7 +7,7 @@ const RTC: usize = mm::mmio(0x0901_0000);
 
 static KLOG: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 
-/// Appends a line to the kernel log (shown by 'dmesg').
+/// Appends a line to the in-memory kernel log.
 pub fn klog(msg: &str) {
     crate::sched::without_irq(|| klog_locked(msg))
 }
