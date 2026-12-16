@@ -56,7 +56,8 @@ that parks the other CPUs first.
 
 Every `static` and lock in the kernel, and what makes it safe with several CPUs. There is no
 `static mut`. Lock order: object locks (endpoint, pipe, NET) before `SCHED`; `SCHED` before the leaf
-locks (heap, frame allocator, kernel-stack bitmap, console). A leaf lock never takes another lock.
+locks (heap, frame allocator, kernel-stack bitmap, console). A leaf lock never takes another lock. A
+process's address-space lock is taken without holding `SCHED`; heap and frame allocations happen under it.
 Every spin lock is taken with IRQs masked, so a CPU never takes an interrupt that wants a lock its own
 thread holds; other CPUs simply spin until it is released.
 
@@ -64,17 +65,20 @@ thread holds; other CPUs simply spin until it is released.
 |---|---|
 | `sched::SCHED` (thread table, per-CPU current, exit records) | spin mutex, IRQs masked; see above |
 | `Thread::on_cpu` | atomic; set under SCHED, cleared by `switch_to` |
-| `sched::IDLE`, `BUSY_TICKS`, `LAST_EXIT_TICK` | atomics, Relaxed (hints and statistics) |
+| `sched::IDLE`, `BUSY_TICKS`, `LAST_EXIT_TICK` (self-test builds only) | atomics, Relaxed (hints and statistics) |
 | `mm::frame::FRAMES_ALLOC` | spin mutex via `with_frames` (IRQs masked) |
 | `mm::kstack::USED` | spin mutex via `with_used` (IRQs masked); the self-test claims every slot under one hold |
 | kernel heap (`IrqSafeHeap`) | `LockedHeap` spin lock plus IRQ masking |
-| `console::OUT` (UART output) | spin mutex per `print!`/`write_bytes` call, IRQs masked; owner CPU recorded so a panic inside a print does not deadlock |
+| `console::OUT` (UART output) | spin mutex, IRQs masked, held for one `print!` or for one chunk of a `write_bytes` (a long write releases it between chunks; a line of up to 2 KiB is not split); owner CPU recorded so a panic inside a print does not deadlock |
+| `virtio_blk::DEV` (the disk) | spin mutex held only to take the device out of its slot or put it back, never across a request; other threads wait by sleeping (`WAITERS`); the holding process is `OWNER`, an atomic changed by compare-and-swap |
+| `entropy::POOL` | spin mutex, IRQs masked |
 | `console::RX` (input ring) | spin mutex; only CPU 0's timer drains the UART, readers take it with IRQs masked |
 | `sys::KLOG` | spin mutex, IRQs masked |
 | `netdev::NET` (stack, NIC, sockets) | spin mutex via `with_net` (IRQs masked); `CLOSE_REQ`, `LIVE_SOCKETS` atomics |
 | endpoints (`ipc::Endpoint`), pipes (`pipe::State`) | one spin mutex each inside an `Arc`; taken with IRQs masked, before SCHED |
 | `ipc::LIVE_ENDPOINTS`, `pipe::LIVE_PIPES`, `uspace::LIVE_SHM`, `syscall::EXITS_OK/USER_FAULTS/SPAWN_DENIALS` | atomics (counters) |
-| capability table, mailbox, address space of a thread | inside the `Thread`; reached only through SCHED (`with_current`) or by the thread itself |
+| capability table, mailbox of a thread | inside the `Thread`; reached only through SCHED (`with_current`) or by the thread itself |
+| address space of a thread (`Thread::space`) | a spin mutex of its own inside an `Arc`, locked by the process itself for user copies and mappings, outside SCHED |
 | user address spaces (page tables) | owned by one thread, which runs on one CPU at a time; `switch_root` flushes the CPU's TLB on every root change and `unmap_shm` broadcasts (`tlbi vmalle1is`), so no CPU keeps entries of a space it is not running |
 | kernel page tables (`mmu::Tbl`, `unsafe impl Sync`) | written only in single-CPU early boot, before any secondary starts; read-only afterwards |
 | `mmu::BOOT_L1` | never modified after boot; read by hardware walks of a starting CPU |
