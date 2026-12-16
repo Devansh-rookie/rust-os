@@ -68,6 +68,34 @@ fn replays_handshake_corpus() {
     }
 }
 
+/// Rewrites the record seed. It is bound to the exact ClientHello (the transcript is part of the key
+/// schedule), so run this after an intended change to the hello:
+/// `cargo test -p tls --test corpus regenerate_record_seed -- --ignored`
+#[test]
+#[ignore = "writes fuzz/corpus/tls_record"]
+fn regenerate_record_seed() {
+    let cfg = Config {
+        server_name: "example.test",
+        suites: &ALL_SUITES,
+        policy: VerifyPolicy::InsecureNoAuthentication,
+    };
+    let mut mem = Mem::new();
+    let mut c = new_client(cfg, &mut mem);
+    let mut srv = default_server(Suite::Chacha);
+    let hello = pump(&mut c, &[]).unwrap().sent;
+    let flight = srv.on_client_hello(&hello);
+    let p = pump(&mut c, &flight).unwrap();
+    srv.on_client_finished(&p.sent).unwrap();
+    let mut seed = vec![0u8]; // mode 0: insecure policy
+    seed.extend(&flight);
+    seed.extend(srv.app_record(b"hello"));
+    seed.extend(srv.post_handshake(&hs_msg(24, &[0])));
+    srv.write.as_mut().unwrap().rekey();
+    seed.extend(srv.app_record(b"after key update"));
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/tls_record");
+    fs::write(dir.join("ok-handshake-data-keyupdate"), seed).unwrap();
+}
+
 #[test]
 fn replays_record_corpus() {
     for (name, data) in corpus("tls_record") {

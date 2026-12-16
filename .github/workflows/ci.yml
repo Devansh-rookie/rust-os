@@ -33,9 +33,9 @@ jobs:
       - run: cargo +stable test --workspace --exclude kernel
   # There is no older supported compiler: 1.95 and older fail to build the workspace, so the pinned toolchain is the
   # minimum and rust-toolchain.toml is the single place that names it.
-  # Undefined-behaviour check over the host-testable crates whose tests finish quickly under Miri (about 3 minutes
-  # in total). The others take minutes to hours each when interpreted and stay on the native run in `check`.
-  # Leaks are ignored: several tests Box::leak their buffers on purpose.
+  # Undefined-behaviour check over host-testable crates whose tests finish quickly under Miri (about 3 minutes in
+  # total). Other crates took over 150 s each when interpreted or were not tried; they stay on the native run in `check`.
+  # Leaks are ignored: the authproto and fsserver tests Box::leak their buffers on purpose.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 30
