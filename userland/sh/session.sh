@@ -44,6 +44,7 @@ cat /big7 /big7 > /big8
 cat /big8 /big8 > /big9
 cat /big9 /big9 > /big10
 wc -c /big10
+cp docs/a.txt /big11
 cp /big10 /big11
 wc -c /big11
 echo 'echo nested script ran' > /nested.sh

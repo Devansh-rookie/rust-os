@@ -101,6 +101,11 @@ pub trait Sys {
     fn unlink(&mut self, path: &str) -> Res<()>;
     fn rmdir(&mut self, path: &str) -> Res<()>;
     fn rename(&mut self, from: &str, to: &str) -> Res<()>;
+    /// Sets the permission bits (0..=0o777).
+    fn chmod(&mut self, path: &str, mode: u16) -> Res<()>;
+    /// The (uid, gid) owning a file.
+    fn owner(&mut self, path: &str) -> Res<(u32, u32)>;
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()>;
     /// Kills a process the shell that started the caller started.
     fn kill(&mut self, pid: u64) -> Res<()>;
     fn ps(&mut self) -> Res<Vec<PsEntry>>;

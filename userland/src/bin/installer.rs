@@ -117,6 +117,8 @@ pub extern "C" fn _start() -> ! {
         .filter(|u| u.home.starts_with("/home/"))
     {
         fs.mkdir(u.home).unwrap_or_else(|e| fail(u.home, e));
+        // private before it is handed over: users do not read each other's files
+        fs.chmod(u.home, 0o700).unwrap_or_else(|e| fail(u.home, e));
         fs.chown(u.home, Some(u.uid), Some(u.gid))
             .unwrap_or_else(|e| fail(u.home, e));
     }
