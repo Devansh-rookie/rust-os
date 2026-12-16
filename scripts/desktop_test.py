@@ -179,7 +179,92 @@ def console_login(dev, release):
         m.close()
 
 
-SCENARIOS = [disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev, console_login]
+class Screen:
+    """Keyboard and pointer of a machine whose screen is the 1280x800 the kernel picks without a host window."""
+
+    W, H = 1280, 800
+    # the user menu: its button at the right end of the top bar, and its first two entries
+    USER_BUTTON = (1248, 16)
+    LOCK = (1224, 110)
+    LOG_OUT = (1224, 142)
+
+    def __init__(self, m):
+        self.m = m
+
+    def key(self, qcode):
+        self.m.command("send-key", keys=[{"type": "qcode", "data": qcode}], **{"hold-time": 40})
+        time.sleep(0.15)
+
+    def enter(self, text):
+        for ch in text:
+            self.key(ch)
+        self.key("ret")
+
+    def click(self, at):
+        x, y = at
+        self.m.command("input-send-event", events=[
+            {"type": "abs", "data": {"axis": "x", "value": x * 32767 // self.W}},
+            {"type": "abs", "data": {"axis": "y", "value": y * 32767 // self.H}},
+        ])
+        time.sleep(0.4)
+        for down in (True, False):
+            self.m.command("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+            time.sleep(0.2)
+        time.sleep(0.6)
+
+
+def sign_in_lock_unlock(dev, release):
+    """A wrong password is refused and the right one signs in, at the login screen and at the lock screen."""
+    m = Machine(dev)
+    s = Screen(m)
+    password, wrong = "wonderland", "rabbithole"
+    # the login service makes the next attempt wait after a failed one
+    pause = 8
+    try:
+        m.expect("desktop: ready for sign-in", BOOT_SECS)
+        time.sleep(2)
+        s.key("down")  # from root, the first account, to alice
+        s.enter(wrong)
+        m.expect("desktop: sign-in refused")
+        m.never("desktop: signed in")
+        time.sleep(pause)
+        s.enter(password)
+        m.expect("desktop: signed in (uid 1000)")
+        m.expect("desktop: session started")
+        time.sleep(2)
+
+        s.click(s.USER_BUTTON)
+        s.click(s.LOCK)
+        m.expect("desktop: locked")
+        time.sleep(1)
+        s.enter(wrong)
+        m.expect("desktop: unlock refused")
+        m.never("desktop: unlocked")
+        m.never("desktop: logged out")
+        time.sleep(pause)
+        s.enter(password)
+        m.expect("desktop: unlocked")
+        time.sleep(1)
+
+        s.click(s.USER_BUTTON)
+        s.click(s.LOG_OUT)
+        m.expect("desktop: logged out")
+        time.sleep(2)
+        # and the login screen works again
+        s.key("down")
+        s.enter(password)
+        m.expect("desktop: signed in (uid 1000)")
+        m.expect("desktop: session started")
+        for typed in (password, wrong):
+            m.never(typed)
+    except Failed:
+        print(m.text()[-4000:])
+        raise
+    finally:
+        m.close()
+
+
+SCENARIOS = [sign_in_lock_unlock, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev, console_login]
 
 
 def main():

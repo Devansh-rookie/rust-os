@@ -186,6 +186,7 @@ impl Desktop {
                     }
                 }
                 FromDeskd::Started { .. } => {
+                    say("session started");
                     self.desk.term.reset();
                     if !self.persistent {
                         self.terminal_note(
@@ -243,6 +244,13 @@ impl Desktop {
             AuthReply::Busy => Err(Notice::TableFull),
             AuthReply::Failed => Err(Notice::Unavailable),
         };
+        if result.is_err() {
+            say(if asked.unlock {
+                "unlock refused"
+            } else {
+                "sign-in refused"
+            });
+        }
         self.desk.auth_result(result);
     }
 
@@ -415,8 +423,12 @@ impl Desktop {
                     id,
                     password: password.expose().to_vec(),
                 }),
-                deskui::Event::LoggedOut => self.end_session(),
-                deskui::Event::Locked | deskui::Event::Unlocked => {}
+                deskui::Event::LoggedOut => {
+                    say("logged out");
+                    self.end_session();
+                }
+                deskui::Event::Locked => say("locked"),
+                deskui::Event::Unlocked => say("unlocked"),
                 deskui::Event::Shutdown => self.power(false),
                 deskui::Event::Restart => self.power(true),
             }
@@ -428,6 +440,7 @@ impl Desktop {
         let Some((session, home)) = self.granted.take() else {
             return;
         };
+        say(&alloc::format!("signed in (uid {})", cred.uid()));
         crate::sys::klog(&alloc::format!("login: {name} (uid {})", cred.uid()));
         self.desk.term.reset();
         self.desk.session_started(&home);
