@@ -234,19 +234,20 @@ fn settle(
     outbox: &mut Outbox<Owed>,
     key: usize,
     o: Owed,
-    taken: bool,
+    // what the last attempt to hand the answer over came to; nothing is sent from here
+    outcome: Sent,
 ) {
     if key >= MAX_SESSIONS {
         cap_close(o.to as u64); // a refusal: there is no session behind it
         return;
     }
-    if !taken {
+    if outcome != Sent::Taken {
         // the client is gone or stuck: forget it and release what it held open
-        if try_reply(&o) == Sent::Gone {
-            print("vfsd: client exited before taking its answer, dropping session\n");
+        print(if outcome == Sent::Gone {
+            "vfsd: client exited before taking its answer, dropping session\n"
         } else {
-            print("vfsd: client unresponsive, dropping session\n");
-        }
+            "vfsd: client unresponsive, dropping session\n"
+        });
         if let Some(child) = o.delegated {
             let _ = server.revoke(o.badge, child);
         }
@@ -287,8 +288,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut outbox: Outbox<Owed> = Outbox::new();
     let mut buf = [0u8; 256];
     loop {
-        if let Some((key, o, taken)) = outbox.turn(uptime_ms(), try_reply) {
-            settle(&mut server, &mut links, &mut outbox, key, o, taken);
+        let mut outcome = Sent::Waiting;
+        let settled = outbox.turn(uptime_ms(), |o| {
+            outcome = try_reply(o);
+            outcome
+        });
+        if let Some((key, o, _)) = settled {
+            settle(&mut server, &mut links, &mut outbox, key, o, outcome);
         }
         // with answers still to deliver, only look for a request (one tick at most)
         let wait = if outbox.is_empty() { FOREVER } else { 0 };
@@ -334,14 +340,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     };
                     match try_reply(&o) {
                         Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
-                        sent => settle(
-                            &mut server,
-                            &mut links,
-                            &mut outbox,
-                            slot,
-                            o,
-                            sent == Sent::Taken,
-                        ),
+                        sent => settle(&mut server, &mut links, &mut outbox, slot, o, sent),
                     }
                 }
                 continue;
@@ -351,7 +350,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             // a client waits for each answer before it asks again. One that did not has given up
             // on the answer: attaching a new reply endpoint is fine, anything else ends the session.
             let reattach = matches!(req, Request::AttachReply);
-            settle(&mut server, &mut links, &mut outbox, slot, old, reattach);
+            let outcome = if reattach { Sent::Taken } else { Sent::Waiting };
+            settle(&mut server, &mut links, &mut outbox, slot, old, outcome);
             if !reattach {
                 if cap >= 0 {
                     cap_close(cap as u64);
@@ -470,14 +470,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         match try_reply(&o) {
             Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
-            sent => settle(
-                &mut server,
-                &mut links,
-                &mut outbox,
-                slot,
-                o,
-                sent == Sent::Taken,
-            ),
+            sent => settle(&mut server, &mut links, &mut outbox, slot, o, sent),
         }
     }
 }
