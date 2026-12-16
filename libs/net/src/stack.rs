@@ -23,14 +23,15 @@
 //!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer;
 //! - an immediate answer to a received packet (echo reply, RST, SYN-ACK) to an on-link sender we
 //!   have no neighbour entry for goes to the hardware address the packet came from and creates no
-//!   entry (unless the sender is pinned, which is resolved as usual); the gateway and the servers named by the lease are pinned in the ARP cache.
+//!   entry (unless the sender is pinned, which is resolved as usual), and so do the retransmissions
+//!   of such a SYN-ACK; the gateway and the servers named by the lease are pinned in the ARP cache.
 use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
 use crate::dns::{self, Answer, Resolver};
 use crate::eth::{self, MAX_FRAME};
 use crate::rng::{self, ChaCha20Rng};
 use crate::tcp::{self, Tcp};
-use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, udp};
+use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, tcp_wire, udp};
 
 const ETH_IP: usize = eth::HEADER_LEN;
 const IP_UDP: usize = ETH_IP + ipv4::HEADER_LEN;
@@ -40,6 +41,8 @@ pub const EVENT_QUEUE: usize = 8;
 pub const DONE_SLOTS: usize = 8;
 const PING_ID: u16 = 0x4645;
 const PING_DATA: usize = 32;
+/// How long after DHCP gave up (no lease, no answer) discovery is tried again.
+pub const DHCP_RETRY_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingOk {
@@ -151,6 +154,18 @@ pub struct Stack {
     stats: Stats,
     last_drop: Option<Error>,
     dhcp_failed_reported: bool,
+    /// When discovery is tried again, while the DHCP client is in `Failed`.
+    dhcp_retry_at: Option<u64>,
+    /// Where the last SYN-ACKs to on-link senders without a neighbour entry were sent, for their
+    /// retransmissions. At most one half-open connection per socket, so this many are enough.
+    syn_ack_hops: [Option<(Ipv4, Mac)>; tcp::MAX_SOCKETS],
+    syn_ack_next: usize,
+}
+
+/// Whether a TCP segment is a SYN-ACK (the flags are in byte 13 of the header).
+fn is_syn_ack(seg: &[u8]) -> bool {
+    seg.get(13)
+        .is_some_and(|f| f & (tcp_wire::SYN | tcp_wire::ACK) == tcp_wire::SYN | tcp_wire::ACK)
 }
 
 impl Stack {
@@ -179,6 +194,9 @@ impl Stack {
             stats: Stats::default(),
             last_drop: None,
             dhcp_failed_reported: false,
+            dhcp_retry_at: None,
+            syn_ack_hops: [None; tcp::MAX_SOCKETS],
+            syn_ack_next: 0,
         }
     }
 
@@ -266,6 +284,7 @@ impl Stack {
     pub fn next_deadline(&self) -> Option<u64> {
         [
             self.dhcp.next_deadline(),
+            self.dhcp_retry_at,
             self.resolver.as_ref().and_then(Resolver::deadline),
             self.ping.as_ref().map(|p| p.deadline),
             self.tcp.as_ref().and_then(Tcp::next_deadline),
@@ -315,6 +334,43 @@ impl Stack {
             return Ok(self.arp.peek(dst, now).unwrap_or(from));
         }
         self.route(now, dst)
+    }
+
+    /// Remembers where a SYN-ACK to `dst` went, if that was decided without a neighbour entry.
+    fn note_syn_ack(&mut self, now: u64, dst: Ipv4, mac: Mac) {
+        if !self.on_link(dst) || self.arp.is_pinned(dst) || self.arp.peek(dst, now).is_some() {
+            return;
+        }
+        let i = match self
+            .syn_ack_hops
+            .iter()
+            .position(|h| h.is_some_and(|(ip, _)| ip == dst))
+        {
+            Some(i) => i,
+            None => {
+                let i = self.syn_ack_next;
+                self.syn_ack_next = (i + 1) % self.syn_ack_hops.len();
+                i
+            }
+        };
+        self.syn_ack_hops[i] = Some((dst, mac));
+    }
+
+    /// Hardware address for a retransmitted SYN-ACK to a sender that was answered without a
+    /// neighbour entry. Resolving it instead would let spoofed SYNs fill the cache after all.
+    fn syn_ack_hop(&self, now: u64, dst: Ipv4) -> Option<Mac> {
+        if !self.configured()
+            || !self.on_link(dst)
+            || self.arp.is_pinned(dst)
+            || self.arp.peek(dst, now).is_some()
+        {
+            return None;
+        }
+        self.syn_ack_hops
+            .iter()
+            .flatten()
+            .find(|(ip, _)| *ip == dst)
+            .map(|(_, mac)| *mac)
     }
 
     /// Writes the IPv4 and Ethernet headers around a payload already placed at `IP_UDP..`.
@@ -430,7 +486,7 @@ impl Stack {
         match p.op {
             arp::OP_REQUEST => {
                 if known_sender {
-                    self.arp.learn(p.spa, p.sha, now, to_us);
+                    self.arp.learn_request(p.spa, p.sha, now, to_us);
                 }
                 if to_us {
                     let reply = arp::Packet {
@@ -499,7 +555,11 @@ impl Stack {
         let r = match tcp.as_mut() {
             Some(t) => t.rx_segment(now, ih.src, ih.dst, body, &mut |s, d, seg| {
                 let mac = if d == ih.src {
-                    self.route_reply(now, d, from)?
+                    let mac = self.route_reply(now, d, from)?;
+                    if is_syn_ack(seg) {
+                        self.note_syn_ack(now, d, mac);
+                    }
+                    mac
                 } else {
                     self.route(now, d)?
                 };
@@ -641,6 +701,7 @@ impl Stack {
             t.set_local_ip(IP_ANY);
         }
         self.arp.clear();
+        self.syn_ack_hops = [None; tcp::MAX_SOCKETS];
     }
 
     // ---- requests ----
@@ -755,7 +816,11 @@ impl Stack {
         let mut tcp = self.tcp.take();
         if let Some(t) = tcp.as_mut() {
             t.poll(now, &mut |s, d, seg| {
-                let mac = self.route(now, d)?;
+                let hop = is_syn_ack(seg).then(|| self.syn_ack_hop(now, d)).flatten();
+                let mac = match hop {
+                    Some(mac) => mac,
+                    None => self.route(now, d)?,
+                };
                 self.tcp_egress(mac, s, d, seg, tx)
             });
         }
@@ -825,6 +890,17 @@ impl Stack {
     }
 
     fn poll_dhcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        // giving up is not for ever: a server may come up later
+        if self.dhcp.state() == dhcp::State::Failed {
+            match self.dhcp_retry_at {
+                None => self.dhcp_retry_at = Some(now + DHCP_RETRY_MS),
+                Some(at) if now >= at => {
+                    self.dhcp_retry_at = None;
+                    self.dhcp.restart();
+                }
+                Some(_) => {}
+            }
+        }
         let before = self.dhcp.state();
         self.dhcp.tick(now);
         // the lease ran out in this tick (the client is back in Init)

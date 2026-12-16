@@ -8,7 +8,9 @@
 //! that ask us a question, never from unsolicited replies. Up to [`MAX_PINNED`] addresses can be
 //! pinned (the gateway and the servers the lease names): their entries are never evicted for
 //! another address, and they get a slot even when the cache is full of unresolved entries, so
-//! forged traffic cannot cut them off.
+//! forged traffic cannot cut them off. A resolved entry of a pinned address keeps its hardware
+//! address until it expires, and after a pinned address has been resolved once a request that
+//! claims it is not believed: only an answer to our own request is.
 use crate::{Error, Ipv4, Mac};
 
 pub const PACKET_LEN: usize = 28;
@@ -104,6 +106,8 @@ pub enum Due {
 pub struct Cache {
     e: [Entry; CACHE_SIZE],
     pinned: [Option<Ipv4>; MAX_PINNED],
+    /// `known[i]`: `pinned[i]` has been resolved since it was pinned.
+    known: [bool; MAX_PINNED],
 }
 
 impl Default for Cache {
@@ -120,12 +124,25 @@ impl Cache {
                 slot: Slot::Free,
             }; CACHE_SIZE],
             pinned: [None; MAX_PINNED],
+            known: [false; MAX_PINNED],
         }
     }
 
     /// Sets the addresses whose entries are protected from eviction, replacing the previous set.
     pub fn pin(&mut self, addrs: [Option<Ipv4>; MAX_PINNED]) {
+        let mut known = [false; MAX_PINNED];
+        for (k, a) in known.iter_mut().zip(&addrs) {
+            *k = a.is_some_and(|ip| self.is_known(ip));
+        }
         self.pinned = addrs;
+        self.known = known;
+    }
+
+    fn is_known(&self, ip: Ipv4) -> bool {
+        self.pinned
+            .iter()
+            .zip(&self.known)
+            .any(|(p, k)| *k && *p == Some(ip))
     }
 
     /// Whether `ip` is one of the pinned addresses.
@@ -213,11 +230,38 @@ impl Cache {
             mac,
             expires: now + TTL_MS,
         };
-        if let Some(i) = self.find(ip) {
+        let stored = if let Some(i) = self.find(ip) {
+            if let Slot::Resolved { mac: have, .. } = self.e[i].slot
+                && have != mac
+                && self.is_pinned(ip)
+            {
+                return;
+            }
             self.e[i].slot = slot;
+            true
         } else if create && let Some(i) = self.victim(ip) {
             self.e[i] = Entry { ip, slot };
+            true
+        } else {
+            false
+        };
+        if stored {
+            for (p, k) in self.pinned.iter().zip(&mut self.known) {
+                *k |= *p == Some(ip);
+            }
         }
+    }
+
+    /// Records what an ARP request says about its sender.
+    pub fn learn_request(&mut self, ip: Ipv4, mac: Mac, now: u64, to_us: bool) {
+        self.expire(now);
+        let resolved = self
+            .find(ip)
+            .is_some_and(|i| matches!(self.e[i].slot, Slot::Resolved { .. }));
+        if self.is_known(ip) && !resolved {
+            return;
+        }
+        self.learn(ip, mac, now, to_us);
     }
 
     /// Next ARP work item, if any. Call repeatedly until it returns `None`.
