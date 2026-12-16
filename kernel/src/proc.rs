@@ -130,6 +130,8 @@ pub enum SpawnError {
     Denied(sandbox::Deny),
     /// The job's memory quota refused the process image.
     Quota(sandbox::quota::Refused),
+    /// The spawning process was killed during the call.
+    Killed,
 }
 
 impl core::fmt::Display for SpawnError {
@@ -143,6 +145,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::TooManyProcesses => write!(f, "too many processes"),
             SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
             SpawnError::Quota(r) => write!(f, "refused by the job memory quota: {r:?}"),
+            SpawnError::Killed => write!(f, "the spawning process was killed"),
         }
     }
 }
@@ -181,6 +184,7 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
         sched::SpawnFail::NoMemory => SpawnError::NoMemory,
         sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
         sched::SpawnFail::Quota(r) => SpawnError::Quota(r),
+        sched::SpawnFail::Killed => SpawnError::Killed,
     }
 }
 

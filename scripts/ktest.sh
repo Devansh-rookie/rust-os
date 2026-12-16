@@ -359,6 +359,7 @@ echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
 echo "$out" | grep -q "selftest: kernel primitives OK"
+echo "$out" | grep -q "selftest: confinement OK"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"

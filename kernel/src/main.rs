@@ -334,6 +334,7 @@ fn user_selftest() {
     kill_race_selftest();
     sandbox_selftest();
     primitives_selftest();
+    confinement_selftest();
     settle();
     assert_eq!(
         mm::frame::free_count(),
@@ -500,7 +501,54 @@ fn primitives_selftest() {
         frames,
         "the primitives probe leaked frames"
     );
-    println!("selftest: kernel primitives OK (dead server detection, no leaks)");
+    println!(
+        "selftest: kernel primitives OK (dead server detection, exact shared mapping, job kill, spawn with capabilities as a user, no leaks)"
+    );
+}
+
+/// What a confined process starts is confined too. No utility starts programs, so the probe is
+/// started under a utility's name; it reports through a pipe.
+fn confinement_selftest() {
+    settle();
+    let (read, write) = pipe::create().expect("pipe");
+    let image = proc::find_program("sandbox-probe").expect("embedded test program");
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
+    let cap = ipc::Cap {
+        obj: ipc::Obj::Pipe(write),
+        rights: ipc::R_SEND,
+        badge: 0,
+    };
+    proc::spawn_elf(
+        "true",
+        image,
+        alloc::vec![cap],
+        &blob[..n],
+        sched::Origin::Kernel,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("spawn the confined probe: {e}"));
+    let t0 = desktop::uptime_ms();
+    let mut verdict = [0u8; 1];
+    loop {
+        match pipe::try_read(&read, &mut verdict) {
+            pipe::Poll::Data(_) => break,
+            pipe::Poll::Eof => panic!("the confined probe ended without a verdict"),
+            pipe::Poll::Empty => {}
+        }
+        assert!(
+            desktop::uptime_ms() < t0 + 10_000,
+            "the confined probe did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        verdict[0], b'y',
+        "a program started by a confined process is not confined"
+    );
+    settle();
+    println!("selftest: confinement OK (a program started by a confined process is confined)");
 }
 
 /// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the

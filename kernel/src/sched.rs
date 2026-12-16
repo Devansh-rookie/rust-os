@@ -117,6 +117,8 @@ pub struct Thread {
     /// Id of the process that started this job (a system process starts one per unprivileged child);
     /// system processes and kernel threads are their own job.
     pub job: u32,
+    /// The system process that started the job's first process; it may end the job ([kill_job]).
+    job_owner: Option<u32>,
     /// May create sockets and use the resolver and the interface queries. Inherited by children
     /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
     pub net_ok: bool,
@@ -166,6 +168,7 @@ impl Thread {
             serving: Vec::new(),
             ident,
             job,
+            job_owner: None,
             net_ok: false,
             meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
             _image: None,
@@ -371,6 +374,8 @@ pub enum SpawnFail {
     Denied(sandbox::Deny),
     /// The job's page quota (or the free-frame reserve) refused the process image.
     Quota(Refused),
+    /// The spawning process has been killed; it must not leave a child behind.
+    Killed,
 }
 
 /// Creates a kernel thread running entry(arg). Returns its id.
@@ -469,15 +474,21 @@ fn spawn_inner(
             return Err((SpawnFail::Full, caps));
         }
         let id = s.next_id;
-        let (ident, job, parent, meter) = match origin {
+        let (ident, job, parent, meter, job_owner, parent_confined) = match origin {
             Origin::Kernel => (
                 sandbox::Identity::KERNEL,
                 id,
                 None,
                 Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+                None,
+                false,
             ),
             Origin::Process | Origin::ProcessAs(_) => {
                 let p = &s.threads[s.current()];
+                // checked under the lock kill() and kill_job() take: nothing is started behind them
+                if p.killed {
+                    return Err((SpawnFail::Killed, caps));
+                }
                 let load = sandbox::Load {
                     total: s.threads.len(),
                     max_total: MAX_THREADS,
@@ -506,12 +517,12 @@ fn spawn_inner(
                 };
                 // a system process starts a fresh job for each unprivileged child; an unprivileged
                 // process's children stay in its job
-                let job = if p.ident.class == sandbox::Class::System {
-                    id
+                let (job, job_owner) = if p.ident.class == sandbox::Class::System {
+                    (id, Some(p.id))
                 } else {
-                    p.job
+                    (p.job, p.job_owner)
                 };
-                (ident, job, Some(p.id), meter)
+                (ident, job, Some(p.id), meter, job_owner, p.confined)
             }
         };
         let image = if image_pages == 0 {
@@ -546,7 +557,9 @@ fn spawn_inner(
             }
             c
         };
-        t.confined = confined;
+        // confinement is inherited: what a confined process starts is confined too
+        t.confined = confined || parent_confined;
+        t.job_owner = job_owner;
         t.parent = parent;
         t.net_ok = net_ok;
         t.meter = meter;
@@ -876,6 +889,49 @@ pub fn kill(id: u32) -> bool {
         }
     }
     ok
+}
+
+/// Asks every live process of job `job` to die, as [kill] does for one, on behalf of `caller`, who
+/// must be the process that started the job. All of them are marked under one hold of the scheduler
+/// lock, and a killed process cannot spawn, so none is missed. Returns how many were newly marked,
+/// or None if the job has no live process or is not the caller's.
+pub fn kill_job(caller: u32, job: u32) -> Option<usize> {
+    let (found, marked, running) = without_irq(|| {
+        let mut s = SCHED.lock();
+        let now = crate::irq::ticks();
+        let me = cpu::cpu_id();
+        let (mut found, mut marked, mut running) = (false, 0, 0u64);
+        for t in s.threads.iter_mut() {
+            if t.job != job
+                || t.job_owner != Some(caller)
+                || t.state == State::Dead
+                || t.space.is_none()
+            {
+                continue;
+            }
+            found = true;
+            if t.killed {
+                continue;
+            }
+            t.killed = true;
+            marked += 1;
+            match t.state {
+                State::Blocked | State::Sleeping(_) => t.wake_up(now),
+                State::Running if t.cpu != me => running |= 1 << t.cpu,
+                _ => {}
+            }
+        }
+        (found, marked, running)
+    });
+    for c in (0..MAX_CPUS).filter(|c| running >> c & 1 == 1) {
+        if cpu::is_online(c) {
+            crate::irq::send_ipi(c);
+        }
+    }
+    if marked > 0 {
+        kick_idle();
+    }
+    found.then_some(marked)
 }
 
 /// Hands the running thread's id and name to f, for the fatal fault report. Never blocks and never

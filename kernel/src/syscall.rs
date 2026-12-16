@@ -45,6 +45,21 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SPAWN_USER: u64 = 28;
 /// SYS_SPAWN_USER option: the child (and everything it starts) has no network access.
 pub const SPAWN_USER_NO_NET: u64 = 1 << 8;
+/// a0 = shared-memory capability, a1 = address, a2 = pages, a3 = 0 (map read-only) or 1 (map
+/// writable). Maps the object only if it has exactly a2 pages (EINVAL otherwise) and, for a writable
+/// mapping, the capability has R_WRITE (EPERM otherwise). For servers that map a client's buffer:
+/// the size and writability they rely on are checked by the kernel, not declared by the client.
+pub const SYS_SHM_MAP_EXACT: u64 = 29;
+/// a0 = pid. Kills every live process of the job that pid heads: the child a system process started
+/// and everything that descends from it (except what a system process among them started). Only the
+/// process that started the head may do this (ESRCH for anyone else, and for a job with no live
+/// process). The pid stays the job's handle after the head has exited, for as long as any process of
+/// the job lives; pids are not reused. Returns how many processes were newly marked killed.
+pub const SYS_KILL_JOB: u64 = 30;
+/// Like SYS_SPAWN_CAPS (a0..a4 are the same), but the child runs as a given uid. a5 = number of
+/// capability pairs in bits 0..8, option bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any
+/// other bit is EINVAL) and the uid in bits 32..64. Only a system process may use it (EPERM otherwise).
+pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -175,6 +190,7 @@ fn start_program(
         }
         Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
         Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
+        Err(crate::proc::SpawnError::Killed) => EINTR,
         Err(_) => EINVAL,
     }
 }
@@ -622,14 +638,29 @@ fn dispatch(f: &mut Frame) {
             let child_net = child_net_ok(name, withheld);
             start_program(name, image, boot, &args, child_net, origin)
         }
-        SYS_SPAWN_CAPS => {
+        SYS_SPAWN_CAPS | SYS_SPAWN_CAPS_USER => {
             // a0/a1 = program name, a2/a3 = arguments (spawnargs blob), a4 = pointer to a5 pairs of
             // (capability handle, rights mask) as u64s; the child's capability table starts with
-            // these, in this order, as handles 0, 1, 2, ...
+            // these, in this order, as handles 0, 1, 2, ... SYS_SPAWN_CAPS_USER: a5 also carries
+            // options and the child's uid (see the constant).
             if a1 > 64 {
                 return f.x[0] = EINVAL;
             }
-            let (ptr, count) = (f.x[4], f.x[5]);
+            let ptr = f.x[4];
+            let (count, withheld, origin) = if f.x[8] == SYS_SPAWN_CAPS_USER {
+                let a5 = f.x[5];
+                if a5 & 0x0000_0000_ffff_fe00 != 0 {
+                    return f.x[0] = EINVAL;
+                }
+                let uid = (a5 >> 32) as u32;
+                (
+                    a5 & 0xff,
+                    a5 & SPAWN_USER_NO_NET != 0,
+                    sched::Origin::ProcessAs(uid),
+                )
+            } else {
+                (f.x[5], false, sched::Origin::Process)
+            };
             if count > MAX_SPAWN_CAPS {
                 return f.x[0] = E2BIG;
             }
@@ -677,15 +708,16 @@ fn dispatch(f: &mut Frame) {
                     }
                 }
             }
-            // no argument is left for SPAWN_NO_NET: the child has network access only when the
-            // spawner has it, is not confined, and the program is not a utility (see child_net_ok)
+            // SYS_SPAWN_CAPS has no argument left for SPAWN_NO_NET: its child has network access only
+            // when the spawner has it, is not confined, and the program is not a utility (see
+            // child_net_ok)
             start_program(
                 name,
                 image,
                 caps,
                 &args,
-                child_net_ok(name, false),
-                sched::Origin::Process,
+                child_net_ok(name, withheld),
+                origin,
             )
         }
         SYS_PIPE => {
@@ -810,6 +842,28 @@ fn dispatch(f: &mut Frame) {
             }
             n as u64
         }
+        SYS_SHM_MAP_EXACT => {
+            let Some(Cap {
+                obj: Obj::Shm(shm),
+                rights,
+                ..
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if a3 > 1 || a2 != shm.frames.len() as u64 {
+                return f.x[0] = EINVAL;
+            }
+            let need = if a3 == 1 {
+                ipc::R_MAP | ipc::R_WRITE
+            } else {
+                ipc::R_MAP
+            };
+            if rights & need != need {
+                return f.x[0] = EPERM;
+            }
+            map_shm_for_caller(a1, &shm, a3 == 1)
+        }
         SYS_SHM_UNMAP => {
             // a0 = the address a shared-memory object was mapped at in this process
             let ok = current_space().is_some_and(|s| s.lock().unmap_shm(a0 as usize));
@@ -847,6 +901,16 @@ fn dispatch(f: &mut Frame) {
                 0
             } else {
                 ESRCH
+            }
+        }
+        SYS_KILL_JOB => {
+            // a0 = pid of the head of a job this process started
+            let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
+                return f.x[0] = ESRCH;
+            };
+            match sched::kill_job(current_id(), id) {
+                Some(n) => n as u64,
+                None => ESRCH,
             }
         }
         SYS_PS => {

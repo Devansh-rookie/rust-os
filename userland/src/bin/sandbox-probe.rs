@@ -10,6 +10,8 @@ use sandbox::{Class, MAX_JOB_PROCS, MAX_SPAWN_DEPTH, SYSTEM_PROGRAMS};
 use userland::*;
 
 const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
 
@@ -46,6 +48,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
         (Some("kernel"), _) => kernel(),
         (Some("serve-once"), _) => serve_once(),
+        (Some("orphaner"), _) => orphaner(),
+        (Some("caps-user"), _) => caps_user(),
+        (Some("confined"), _) => confined(),
+        (Some("confined-child"), _) => confined_child(),
         _ => fail(2, "unknown mode"),
     }
 }
@@ -234,8 +240,197 @@ fn nonet_child() -> ! {
 /// exit status names the failing check.
 fn kernel() -> ! {
     dead_server();
+    map_exact();
+    kill_orphaned_job();
+    spawn_caps_as_user();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
+}
+
+/// shm_map_exact maps only an object of exactly the stated size, and writable only with R_WRITE.
+fn map_exact() {
+    let h = shm_create(2);
+    if h < 0 {
+        fail(130, "no shared memory");
+    }
+    let h = h as u64;
+    let va = SHM_BASE;
+    for pages in [0, 1, 3, u64::MAX] {
+        if shm_map_exact(h, va, pages, false) != EINVAL {
+            fail(131, "an object of another size was mapped");
+        }
+    }
+    if syscall5(SYS_SHM_MAP_EXACT, [h, va, 2, 2, 0]).0 != EINVAL {
+        fail(132, "a writable flag that is neither 0 nor 1 was accepted");
+    }
+    let ro = cap_derive(h, R_MAP);
+    let nomap = cap_derive(h, R_WRITE);
+    if ro < 0 || nomap < 0 {
+        fail(133, "cannot derive");
+    }
+    if shm_map_exact(ro as u64, va, 2, true) != EPERM {
+        fail(134, "a writable mapping without R_WRITE");
+    }
+    if shm_map_exact(nomap as u64, va, 2, false) != EPERM {
+        fail(135, "a mapping without R_MAP");
+    }
+    if shm_map_exact(63, va, 2, false) != EBADF {
+        fail(136, "a handle that does not exist was mapped");
+    }
+    // none of the refused calls mapped anything
+    if shm_unmap(va) != EINVAL {
+        fail(137, "a refused call left a mapping");
+    }
+    // whether the kernel may write into the mapping on our behalf tells how it was mapped
+    let writes = || syscall(SYS_PS, va, 2 * 4096, 0);
+    if shm_map_exact(h, va, 2, false) != 0 {
+        fail(138, "cannot map read-only");
+    }
+    if writes() != EFAULT {
+        fail(139, "a read-only mapping is writable");
+    }
+    if shm_unmap(va) != 0 || shm_map_exact(h, va, 2, true) != 0 {
+        fail(140, "cannot map writable");
+    }
+    if writes() < 0 {
+        fail(141, "a writable mapping is not writable");
+    }
+    if shm_unmap(va) != 0 {
+        fail(142, "cannot unmap");
+    }
+    for c in [h, ro as u64, nomap as u64] {
+        cap_close(c);
+    }
+}
+
+/// kill_job reaches a grandchild whose parent, the head of the job, has already exited.
+fn kill_orphaned_job() {
+    let Ok((r, w)) = pipe() else {
+        fail(150, "no pipe")
+    };
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(151, "a process could end a job it did not start");
+    }
+    let head = spawn_args("sandbox-probe", &["orphaner"], w, R_SEND | R_GRANT);
+    if head < 0 {
+        fail(152, "cannot start the head of the job");
+    }
+    cap_close(w);
+    if reap() != 0 {
+        fail(153, "the head of the job failed");
+    }
+    // the grandchild holds the only write end left, so end of file means it is gone
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 100) != ETIMEDOUT {
+        fail(154, "the grandchild is not running");
+    }
+    if kill_job(head) != 1 {
+        fail(155, "the orphaned grandchild was not reached");
+    }
+    if stream_read(r, &mut b, 5000) != 0 {
+        fail(156, "the orphaned grandchild did not die");
+    }
+    let t0 = uptime_ms();
+    while kill_job(head) != ESRCH {
+        if uptime_ms() > t0 + 3000 {
+            fail(157, "a job with no live process still exists");
+        }
+        sleep_ms(10);
+    }
+    cap_close(r);
+}
+
+/// Head of a job: starts a process that stays, hands it the pipe and exits.
+fn orphaner() -> ! {
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(160, "an unprivileged process could end its own job");
+    }
+    if spawn_args("sandbox-probe", &["nap"], 0, R_SEND) < 0 {
+        fail(161, "cannot start the grandchild");
+    }
+    exit(0)
+}
+
+/// spawn_caps_user: the child runs as the uid and holds the capabilities it was given.
+fn spawn_caps_as_user() {
+    let Ok((r, w)) = pipe() else {
+        fail(170, "no pipe")
+    };
+    let caps = [(w, R_SEND)];
+    if spawn_caps_user("sandbox-probe", &["caps-user"], &caps, u32::MAX) != EINVAL {
+        fail(171, "uid u32::MAX was accepted");
+    }
+    if spawn_caps_user("login", &[], &caps, USER_UID) != EPERM {
+        fail(172, "a system program was started as a user");
+    }
+    let name = "sandbox-probe";
+    for (a5, want) in [
+        (1u64 << 9 | (USER_UID as u64) << 32, EINVAL),
+        (9 | (USER_UID as u64) << 32, -7),
+    ] {
+        let got: u64;
+        // SAFETY: svc into the kernel, which validates all six arguments; only registers come back.
+        unsafe {
+            core::arch::asm!("svc #0", in("x8") SYS_SPAWN_CAPS_USER, inlateout("x0") name.as_ptr() as u64 => got,
+                 in("x1") name.len() as u64, in("x2") 0u64, in("x3") 0u64, in("x4") 0u64,
+                 in("x5") a5, options(nostack));
+        }
+        if got as i64 != want {
+            fail(173, "stray bits or too many capabilities were accepted");
+        }
+    }
+    if spawn_caps_user(name, &["caps-user"], &caps, USER_UID) < 0 {
+        fail(174, "cannot start a child as a user with capabilities");
+    }
+    cap_close(w);
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 5000) != 1 || b[0] != b'u' {
+        fail(175, "the child did not use the capability it was given");
+    }
+    if reap() != 0 {
+        fail(176, "the user child failed");
+    }
+    cap_close(r);
+}
+
+fn caps_user() -> ! {
+    if identity() != (Class::Session.as_u64(), USER_UID as u64, 1) {
+        fail(180, "child is not (session, uid 1000, depth 1)");
+    }
+    if spawn_caps_user("sandbox-probe", &["inherit"], &[], USER_UID) != EPERM {
+        fail(181, "an unprivileged process used spawn_caps_user");
+    }
+    if stream_write(0, b"u", 1000) != 1 {
+        fail(182, "cannot write to the given pipe");
+    }
+    exit(0)
+}
+
+/// Started by the kernel under a utility's name, so it is confined. It starts a program that is no
+/// utility and reports over the pipe in handle 0 whether that child is confined too (a confined
+/// process cannot print).
+fn confined() -> ! {
+    let verdict = if console_cap(true) != EPERM {
+        b'p' // not confined itself: the test is not testing anything
+    } else if spawn_args("sandbox-probe", &["confined-child"], NO_CAP, 0) < 0 {
+        b's'
+    } else {
+        match reap() {
+            0 => b'y',
+            _ => b'n',
+        }
+    };
+    stream_write(0, &[verdict], 1000);
+    exit(0)
+}
+
+fn confined_child() -> ! {
+    let mut b = [0u8; 1];
+    let free = write(1, b"") != EPERM
+        || console_cap(false) != EPERM
+        || console_cap(true) != EPERM
+        || console_read(&mut b, 0) != EPERM;
+    exit(u64::from(free))
 }
 
 /// Receives one message, stays alive for a while without receiving again, then exits.

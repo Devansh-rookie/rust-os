@@ -39,6 +39,9 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SPAWN_USER: u64 = 28;
+pub const SYS_SHM_MAP_EXACT: u64 = 29;
+pub const SYS_KILL_JOB: u64 = 30;
+pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -440,6 +443,21 @@ pub fn shm_map(h: u64, va: u64) -> i64 {
     syscall(SYS_SHM_MAP, h, va, 0)
 }
 
+/// Maps a shared-memory object at va only if it has exactly `pages` pages (EINVAL otherwise),
+/// writable or read-only as asked; a writable mapping needs R_WRITE on the capability (EPERM
+/// otherwise). Nothing is mapped on an error. Use this for objects received from a client.
+pub fn shm_map_exact(h: u64, va: u64, pages: u64, writable: bool) -> i64 {
+    syscall5(SYS_SHM_MAP_EXACT, [h, va, pages, u64::from(writable), 0]).0
+}
+
+/// Kills every live process of the job headed by `pid`, a child this system process started: the
+/// child itself and everything that descends from it. Keeps working after `pid` has exited, as long
+/// as a descendant lives. Returns how many processes were told to die, or ESRCH (-3) if the job has
+/// no live process or was not started by the caller.
+pub fn kill_job(pid: i64) -> i64 {
+    syscall(SYS_KILL_JOB, pid as u64, 0, 0)
+}
+
 /// Removes the mapping of a shared-memory object that starts at va.
 pub fn shm_unmap(va: u64) -> i64 {
     syscall(SYS_SHM_UNMAP, va, 0, 0)
@@ -502,6 +520,28 @@ const EINVAL_: i64 = -22;
 /// are the given (handle, rights mask) pairs, in order (at most 8). Negative errors as for [spawn];
 /// EBADF if a handle is not valid, EPERM if one may not be passed on.
 pub fn spawn_caps(name: &str, args: &[&str], caps: &[(u64, u64)]) -> i64 {
+    spawn_caps_call(SYS_SPAWN_CAPS, name, args, caps, 0)
+}
+
+/// Like [spawn_caps], but the child runs as the user `uid` (as with [spawn_user]: system processes
+/// only, never a system program).
+pub fn spawn_caps_user(name: &str, args: &[&str], caps: &[(u64, u64)], uid: u32) -> i64 {
+    spawn_caps_call(SYS_SPAWN_CAPS_USER, name, args, caps, (uid as u64) << 32)
+}
+
+/// [spawn_caps_user] for a child that must have no network access.
+pub fn spawn_caps_user_nonet(name: &str, args: &[&str], caps: &[(u64, u64)], uid: u32) -> i64 {
+    spawn_caps_call(
+        SYS_SPAWN_CAPS_USER,
+        name,
+        args,
+        caps,
+        1 << 8 | (uid as u64) << 32,
+    )
+}
+
+/// `high` is or-ed into the capability count (options and uid of SYS_SPAWN_CAPS_USER).
+fn spawn_caps_call(n_sys: u64, name: &str, args: &[&str], caps: &[(u64, u64)], high: u64) -> i64 {
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let Ok(n) = spawnargs::encode(args, &mut blob) else {
         return -22; // EINVAL
@@ -518,9 +558,9 @@ pub fn spawn_caps(name: &str, args: &[&str], caps: &[(u64, u64)]) -> i64 {
     // SAFETY: svc into the kernel with six arguments; the kernel validates the name, argument and
     // capability-list buffers (the list is not read when the count is zero).
     unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN_CAPS, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
+        asm!("svc #0", in("x8") n_sys, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
              in("x2") blob.as_ptr() as u64, in("x3") n as u64, in("x4") list.as_ptr() as u64,
-             in("x5") caps.len() as u64, options(nostack));
+             in("x5") caps.len() as u64 | high, options(nostack));
     }
     r as i64
 }
