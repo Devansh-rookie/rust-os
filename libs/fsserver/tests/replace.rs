@@ -347,3 +347,36 @@ fn replace_from_that_the_targets_owner_cannot_pay_for_changes_nothing() {
     assert_eq!(t.read("/home/bobs/f"), b"old");
     assert_eq!(t.read("/home/bobs/big"), vec![7; 4000]);
 }
+
+#[test]
+fn fident_names_the_file_behind_the_handle_also_after_its_name_moved_on() {
+    let mut t = T::new(1 << 20);
+    t.make(ALICE, "/home/f", b"old");
+    let was = t.ok(ALICE, Request::Ident { path: "/home/f" });
+    let (flags, path) = (O_READ, "/home/f");
+    let handle = t.ok(ALICE, Request::Open { flags, path }).a as u32;
+    t.ok(ALICE, Request::Unlink { path: "/home/f" });
+    t.make(ROOT, "/home/f", b"another");
+    assert_eq!(t.ok(ALICE, Request::Fident { handle }), was);
+    assert_ne!(t.ok(ALICE, Request::Ident { path: "/home/f" }), was);
+    t.ok(ALICE, Request::Close { handle });
+    assert_eq!(t.call(ALICE, Request::Fident { handle }).status, EBADF);
+}
+
+#[test]
+fn who_may_not_write_the_target_is_not_told_whether_a_guess_at_it_is_right() {
+    let mut t = T::new(1 << 20);
+    t.make(ROOT, "/home/roots", b"old");
+    t.make(ALICE, "/home/.new", b"new text");
+    let id = t.ok(
+        ALICE,
+        Request::Ident {
+            path: "/home/roots",
+        },
+    );
+    for ino in [id.a, id.a + 1000] {
+        let (from, to, uid) = ("/home/.new", "/home/roots", id.b as u32);
+        let r = t.call(ALICE, Request::ReplaceFromIf { from, to, ino, uid });
+        assert_eq!(r.status, EACCES);
+    }
+}
