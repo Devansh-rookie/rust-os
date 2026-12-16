@@ -8,7 +8,7 @@ permissions: { contents: read }
 jobs:
   # RUSTSEC advisories (vulnerable, unmaintained, unsound, yanked) against the lockfiles.
   # Complements deny.toml: cargo-deny gates licenses, bans and sources; this job is the dedicated
-  # advisory-database check and also covers the separate fuzz/ lockfile.
+  # advisory-database check and also covers the separate userland/ and fuzz/ lockfiles.
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -18,6 +18,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-audit@0.22" }
       - run: cargo audit --deny warnings --file Cargo.lock
+      - run: cargo audit --deny warnings --file userland/Cargo.lock
       - run: cargo audit --deny warnings --file fuzz/Cargo.lock
   # Every third-party crate must be audited, covered by an imported audit, or exempted in supply-chain/.
   vet:
@@ -29,3 +30,5 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-vet@0.10" }
       - run: cargo vet --locked
+      # userland/ is its own workspace with its own lockfile; it shares the root store.
+      - run: cargo vet --locked --manifest-path userland/Cargo.toml --store-path supply-chain
