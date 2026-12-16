@@ -362,6 +362,7 @@ if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"
 else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
+  echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
   ! echo "$out" | grep -q "^vfsd: mounted the disk"
