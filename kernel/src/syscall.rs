@@ -265,7 +265,15 @@ fn start_program(
             }
             500 + id as u64
         }
-        Err(crate::proc::SpawnError::Denied(d)) => {
+        Err(e) => spawn_error(name, e),
+    }
+}
+
+/// The error number for a program that was not started. A refusal by the policy or the quota is
+/// also counted and reported on the console.
+fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
+    match e {
+        crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
             crate::println!(
@@ -281,20 +289,21 @@ fn start_program(
                 _ => EAGAIN,
             }
         }
-        Err(crate::proc::SpawnError::Quota(r)) => {
+        crate::proc::SpawnError::Quota(r) => {
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
             crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
             ENOMEM
         }
-        Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
-        Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
-        Err(crate::proc::SpawnError::Killed) => EINTR,
-        Err(_) => EINVAL,
+        crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
+        crate::proc::SpawnError::TooManyProcesses => EAGAIN,
+        crate::proc::SpawnError::Killed => EINTR,
+        _ => EINVAL,
     }
 }
 
-/// SYS_SPAWN_IMAGE (see the constant). The image is copied before anything looks at it: the caller's
+/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
+/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
 /// memory can be shared with a process that changes it on another CPU.
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
@@ -326,6 +335,23 @@ fn spawn_image(f: &Frame) -> u64 {
             None => return EBADF,
         }
     };
+    // the image is up to a megabyte: do not copy it for a spawn that would be refused anyway (an
+    // image that cannot be read is still EFAULT). The scheduler decides again when it creates the child.
+    if let Err(why) = sched::spawn_precheck(name, sched::Origin::Process) {
+        if !user_readable(ptr, len) {
+            return EFAULT;
+        }
+        return spawn_error(
+            name,
+            match why {
+                sched::SpawnFail::Full => crate::proc::SpawnError::TooManyProcesses,
+                sched::SpawnFail::NoMemory => crate::proc::SpawnError::NoMemory,
+                sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
+                sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
+                sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+            },
+        );
+    }
     let Some(image) = user_read(ptr, len) else {
         return EFAULT;
     };
@@ -397,6 +423,19 @@ fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
 
 fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
     current_space()?.lock().read(ptr as usize, len as usize)
+}
+
+/// Whether every page of the range is mapped for the process, which is what [user_read] needs.
+fn user_readable(ptr: u64, len: u64) -> bool {
+    let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
+        return false;
+    };
+    let space = space.lock();
+    let first = ptr & !0xfff;
+    len == 0
+        || (first..end)
+            .step_by(4096)
+            .all(|page| space.translate(page as usize).is_some())
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
