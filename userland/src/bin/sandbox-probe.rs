@@ -48,6 +48,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
         (Some("kernel"), _) => kernel(),
         (Some("serve-once"), _) => serve_once(),
+        (Some("poll-once"), _) => poll_once(),
+        (Some("reply-server"), _) => reply_server(),
+        (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
+        (Some("linger"), _) => {
+            sleep_ms(1500);
+            exit(0)
+        }
         (Some("orphaner"), _) => orphaner(),
         (Some("caps-user"), _) => caps_user(),
         (Some("confined"), _) => confined(),
@@ -245,7 +252,9 @@ fn nonet_child() -> ! {
 /// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
 /// exit status names the failing check.
 fn kernel() -> ! {
+    poller_is_not_a_server();
     dead_server();
+    dead_reply_server();
     map_exact();
     kill_orphaned_job();
     spawn_caps_as_user();
@@ -405,8 +414,13 @@ fn caps_user() -> ! {
     if identity() != (Class::Session.as_u64(), USER_UID as u64, 1) {
         fail(180, "child is not (session, uid 1000, depth 1)");
     }
-    if spawn_caps_user("sandbox-probe", &["inherit"], &[], USER_UID) != EPERM {
-        fail(181, "an unprivileged process used spawn_caps_user");
+    // not for its own uid, not for root and not for anybody else
+    for uid in [USER_UID, 0, 1001] {
+        if spawn_caps_user("sandbox-probe", &["inherit"], &[], uid) != EPERM
+            || spawn_caps_user_nonet("sandbox-probe", &["inherit"], &[], uid) != EPERM
+        {
+            fail(181, "an unprivileged process used spawn_caps_user");
+        }
     }
     if stream_write(0, b"u", 1000) != 1 {
         fail(182, "cannot write to the given pipe");
@@ -416,7 +430,8 @@ fn caps_user() -> ! {
 
 /// Started by the kernel under a utility's name, so it is confined. It starts a program that is no
 /// utility and reports over the pipe in handle 0 whether that child is confined too (a confined
-/// process cannot print).
+/// process cannot print), and then whether a confined child can kill what it should: its own
+/// child, and not its sibling.
 fn confined() -> ! {
     let verdict = if console_cap(true) != EPERM {
         b'p' // not confined itself: the test is not testing anything
@@ -424,11 +439,71 @@ fn confined() -> ! {
         b's'
     } else {
         match reap() {
-            0 => b'y',
+            0 => kill_scope(),
             _ => b'n',
         }
     };
     stream_write(0, &[verdict], 1000);
+    exit(0)
+}
+
+/// Starts a sibling that ends by itself and a confined program that is told the sibling's pid.
+fn kill_scope() -> u8 {
+    let sibling = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
+    if sibling < 0 {
+        return b's';
+    }
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = sibling as u64;
+    while n != 0 {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let pid = core::str::from_utf8(&digits[at..]).unwrap_or("0");
+    let killer = spawn_args("sandbox-probe", &["confined-killer", pid], NO_CAP, 0);
+    if killer < 0 {
+        return b's';
+    }
+    let mut verdict = b'?';
+    let mut sibling_status = -1;
+    for _ in 0..2 {
+        let (p, code) = wait();
+        if p == killer {
+            verdict = match code {
+                0 => b'y',
+                1 => b'o',
+                2 => b'k',
+                _ => b'?',
+            };
+        } else if p == sibling {
+            sibling_status = code;
+        }
+    }
+    match (verdict, sibling_status) {
+        (b'y', 0) => b'y',
+        (b'y', _) => b'k',
+        (v, _) => v,
+    }
+}
+
+/// A confined program that is no utility: it may kill the child it starts (exit 1 if it cannot) and
+/// must not be able to kill its sibling (exit 2 if it can).
+fn confined_killer(sibling: &str) -> ! {
+    let Ok(sibling) = sibling.parse::<i64>() else {
+        exit(3)
+    };
+    if kill(sibling) != ESRCH {
+        exit(2)
+    }
+    let own = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
+    if own < 0 {
+        exit(3)
+    }
+    if kill(own) != 0 || reap() != 137 {
+        exit(1)
+    }
     exit(0)
 }
 
@@ -526,6 +601,125 @@ fn serve_once() -> ! {
     }
     sleep_ms(300);
     exit(0)
+}
+
+/// Looks once for a message on the endpoint in handle 0 and exits.
+fn poll_once() -> ! {
+    let mut buf = [0u8; 256];
+    if recv_timeout(0, &mut buf, 0).0 != ETIMEDOUT {
+        fail(100, "the poller received something");
+    }
+    exit(0)
+}
+
+/// A process that only looked for a message and went away was never the endpoint's server: senders
+/// keep waiting for the real one.
+fn poller_is_not_a_server() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(101, "no endpoint");
+    }
+    let ep = ep as u64;
+    if spawn_args("sandbox-probe", &["poll-once"], ep, R_RECV) < 0 {
+        fail(102, "cannot start the poller");
+    }
+    if reap() != 0 {
+        fail(103, "the poller failed");
+    }
+    if send_timeout(ep, b"early", NO_CAP, 50) != ETIMEDOUT {
+        fail(104, "a poller that exited made the endpoint look dead");
+    }
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(105, "cannot start the server");
+    }
+    if send(ep, b"one", NO_CAP) != 0 {
+        fail(106, "the real server was not reached");
+    }
+    if reap() != 0 {
+        fail(107, "the server failed");
+    }
+    if send(ep, b"two", NO_CAP) != EPIPE {
+        fail(108, "a sender was not told that the real server died");
+    }
+    cap_close(ep);
+}
+
+/// Serves requests that come with a capability to answer on: "echo" is answered and the capability
+/// closed; "die" is taken, sat on for a while and never answered.
+fn reply_server() -> ! {
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, reply) = recv(0, &mut buf);
+        if n < 0 || reply < 0 {
+            fail(210, "the reply server got no request");
+        }
+        if &buf[..n as usize] == b"die" {
+            sleep_ms(400);
+            exit(0)
+        }
+        if send(reply as u64, b"ok", NO_CAP) != 0 {
+            fail(211, "the reply was not taken");
+        }
+        cap_close(reply as u64);
+    }
+}
+
+/// A client waiting for the answer of a server that died gets EPIPE: it waits with recv_reply, which
+/// ends when nobody else holds a capability to send the answer with.
+fn dead_reply_server() {
+    let (ep, reply) = (ep_create(), ep_create());
+    if ep < 0 || reply < 0 {
+        fail(212, "no endpoint");
+    }
+    let (ep, reply) = (ep as u64, reply as u64);
+    let mut buf = [0u8; 256];
+    // nobody was ever given a way to answer: there is nothing to wait for
+    if recv_reply(reply, &mut buf, FOREVER).0 != EPIPE {
+        fail(213, "waited for an answer nobody can send");
+    }
+    // a plain receive is what a server does and keeps waiting for capabilities yet to be handed out
+    if recv_timeout(reply, &mut buf, 30).0 != ETIMEDOUT {
+        fail(214, "a plain receive was ended");
+    }
+    let send_only = cap_derive(reply, R_SEND);
+    if send_only < 0 || recv_reply(send_only as u64, &mut buf, 30).0 != EPERM {
+        fail(215, "waited for an answer without the receive right");
+    }
+    cap_close(send_only as u64);
+    if spawn_args("sandbox-probe", &["reply-server"], ep, R_RECV) < 0 {
+        fail(216, "cannot start the reply server");
+    }
+    let ask = |what: &[u8]| {
+        let tx = cap_derive(reply, R_SEND | R_GRANT);
+        if tx < 0 || send(ep, what, tx as u64) != 0 {
+            fail(217, "the reply server did not take the request");
+        }
+        cap_close(tx as u64);
+    };
+    // answered, several times over: the server closes its capability right after each answer
+    for _ in 0..20 {
+        ask(b"echo");
+        if recv_reply(reply, &mut buf, FOREVER).0 != 2 || &buf[..2] != b"ok" {
+            fail(218, "the answer of a live server was lost");
+        }
+    }
+    // not answered: a deadline still works while the server lives, and without one the wait ends
+    // when the server is gone
+    ask(b"die");
+    if recv_reply(reply, &mut buf, 50).0 != ETIMEDOUT {
+        fail(219, "a live server that has not answered yet looks dead");
+    }
+    if recv_reply(reply, &mut buf, FOREVER).0 != EPIPE {
+        fail(
+            220,
+            "a client was not told that the server died before answering",
+        );
+    }
+    if reap() != 0 {
+        fail(221, "the reply server failed");
+    }
+    cap_close(ep);
+    cap_close(reply);
 }
 
 /// A client of a server that died gets EPIPE; a server that has not started yet does not look dead.

@@ -5,8 +5,8 @@
 //! States: Init -> Selecting (DISCOVER sent) -> Requesting (REQUEST sent) -> Bound -> Renewing (T1,
 //! unicast to the server) -> Rebinding (T2, broadcast) -> Init when the lease runs out. A NAK in
 //! Requesting, Renewing or Rebinding restarts discovery. After [`MAX_SENDS`] unanswered messages
-//! while it has no lease the client stops in `Failed` and stays there until [`Client::restart`]:
-//! it never pretends to have an address. While it holds a lease it never gives up: it keeps asking
+//! while it has no lease the client stops in `Failed` and stays there until [`Client::restart`]
+//! (the stack calls it after [`crate::stack::DHCP_RETRY_MS`]): it never pretends to have an address. While it holds a lease it never gives up: it keeps asking
 //! at the longest retransmission interval until an answer arrives or the lease runs out.
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Mac};
 

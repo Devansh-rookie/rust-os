@@ -399,3 +399,168 @@ fn dns_ids_and_ports_depend_only_on_the_entropy_seed() {
     assert_eq!(run(42, 1), run(0xdead_beef, 1));
     assert_ne!(run(42, 1), run(42, 2));
 }
+
+/// The echo request to the gateway that goes out next, resolving it first if needed: the hardware
+/// address it was sent to.
+fn gateway_mac_in_use(w: &mut World) -> [u8; 6] {
+    let from = w.sent.len();
+    let seq = w.stack.ping(w.now, GW, 400).unwrap();
+    w.run(450);
+    w.stack.cancel_ping(seq);
+    let f = w.sent[from..]
+        .iter()
+        .find(|f| f[12..14] == [8, 0] && f[23] == 1)
+        .expect("an echo request went out");
+    f[..6].try_into().unwrap()
+}
+
+/// An ARP request or reply that claims the gateway's address for another hardware address must not
+/// replace the resolved entry.
+#[test]
+fn the_resolved_gateway_cannot_be_replaced_by_another_hardware_address() {
+    const EVIL: [u8; 6] = [2, 0xba, 0xd, 0, 0, 1];
+    for poison in [
+        arp_frame(1, EVIL, GW, [0; 6], IP),
+        arp_frame(1, EVIL, GW, [0; 6], [10, 0, 2, 99]),
+        arp_frame(2, EVIL, GW, US, IP),
+    ] {
+        let mut w = bound();
+        assert_eq!(gateway_mac_in_use(&mut w), GW_MAC);
+        w.deliver(&poison);
+        assert_eq!(gateway_mac_in_use(&mut w), GW_MAC, "{poison:02x?}");
+    }
+}
+
+/// Once the entry has run out, only an answer to our own request brings the gateway back.
+#[test]
+fn an_arp_request_cannot_claim_the_gateway_after_its_entry_expired() {
+    const EVIL: [u8; 6] = [2, 0xba, 0xd, 0, 0, 1];
+    let mut w = bound();
+    assert_eq!(gateway_mac_in_use(&mut w), GW_MAC);
+    w.run(arp::TTL_MS + 1000);
+    w.deliver(&arp_frame(1, EVIL, GW, [0; 6], IP));
+    assert_eq!(gateway_mac_in_use(&mut w), GW_MAC);
+}
+
+/// The pinning is for the addresses the lease names. Other neighbours may change their hardware
+/// address at any time.
+#[test]
+fn another_neighbour_can_still_change_its_hardware_address() {
+    let mut c = arp::Cache::new();
+    let peer = [10, 0, 2, 40];
+    c.pin([Some(GW), None, None]);
+    c.learn_request(peer, peer_mac(1), 0, true);
+    c.learn_request(peer, peer_mac(2), 10, true);
+    assert_eq!(c.peek(peer, 20), Some(peer_mac(2)));
+    // a renewal of the lease pins the same addresses again and forgets nothing about them
+    c.learn_request(GW, GW_MAC, 30, true);
+    c.pin([Some(GW), None, None]);
+    c.learn_request(GW, peer_mac(3), 40, true);
+    assert_eq!(c.peek(GW, 50), Some(GW_MAC));
+}
+
+fn dhcp_comes_back(w: &mut World) {
+    assert_eq!(w.stack.dhcp_state(), dhcp::State::Failed);
+    w.dhcp_server = true;
+    w.run(120_000);
+    assert_eq!(w.stack.dhcp_state(), dhcp::State::Bound);
+    assert!(w.stack.configured());
+    assert_eq!(w.stack.ip(), IP);
+}
+
+/// A server that answers only later still configures the interface: Failed is not forever.
+#[test]
+fn dhcp_tries_again_after_it_failed_at_boot() {
+    let mut w = World::new();
+    w.dhcp_server = false;
+    w.run(70_000);
+    dhcp_comes_back(&mut w);
+}
+
+#[test]
+fn dhcp_tries_again_after_a_lease_ran_out_unanswered() {
+    let mut w = World::new();
+    w.dhcp_lease_s = 600;
+    w.run(100);
+    assert!(w.stack.configured());
+    w.dhcp_server = false;
+    w.run(600_000 + 70_000);
+    assert!(!w.stack.configured());
+    dhcp_comes_back(&mut w);
+}
+
+/// A server that stays away costs a few messages now and then, and is reported once.
+#[test]
+fn dhcp_retries_are_slow_and_the_failure_is_reported_once() {
+    let mut w = World::new();
+    w.dhcp_server = false;
+    w.run(600_000);
+    let sent = w.sent.len();
+    assert!(sent > usize::from(dhcp::MAX_SENDS), "it asked again");
+    assert!(
+        sent <= 8 * usize::from(dhcp::MAX_SENDS),
+        "{sent} messages in 10 minutes"
+    );
+    assert_eq!(
+        w.events.iter().filter(|e| **e == Event::DhcpFailed).count(),
+        1
+    );
+}
+
+/// The retransmitted SYN-ACK to a spoofed on-link sender goes where the first one went: it must not
+/// start an ARP lookup, which would take a slot of the neighbour cache.
+#[test]
+fn retransmitted_syn_acks_to_spoofed_senders_do_not_fill_the_arp_cache() {
+    let mut w = bound();
+    let st = tcp_common::storage(4096, 4096);
+    w.stack
+        .enable_tcp(net::tcp::Config::default(), st, tcp_common::seed(3))
+        .unwrap();
+    let t = w.stack.tcp().unwrap();
+    let l = t.open().unwrap();
+    t.bind(l, [0; 4], 80).unwrap();
+    t.listen(l, 4).unwrap();
+    let before = w.stack.arp_entries();
+    for n in 0..3u8 {
+        let src = [10, 0, 2, 100 + n];
+        let h = net::tcp_wire::Header {
+            src_port: 4000,
+            dst_port: 80,
+            seq: 1,
+            ack: 0,
+            flags: net::tcp_wire::SYN,
+            window: 1024,
+            mss: None,
+            wscale: None,
+        };
+        let mut seg = [0u8; 64];
+        let len = net::tcp_wire::finish(&mut seg, src, IP, &h, 0).unwrap();
+        let f = eth_frame(
+            US,
+            peer_mac(n),
+            eth::ETHERTYPE_IPV4,
+            &ip_packet(src, IP, net::ipv4::PROTO_TCP, 64, &seg[..len]),
+        );
+        w.deliver(&f);
+    }
+    // only the clock runs: the senders are made up, so nobody answers
+    let mut later: Vec<Vec<u8>> = vec![];
+    for _ in 0..800 {
+        w.now += 10;
+        w.stack.poll(w.now, &mut |f| later.push(f.to_vec()));
+        assert_eq!(w.stack.arp_entries(), before);
+    }
+    assert!(
+        !later.iter().any(|f| f[12..14] == [8, 6]),
+        "no ARP request for a spoofed sender"
+    );
+    for n in 0..3u8 {
+        assert!(
+            later.iter().any(|f| f[12..14] == [8, 0]
+                && f[23] == 6
+                && f[30..34] == [10, 0, 2, 100 + n]
+                && f[..6] == peer_mac(n)),
+            "the SYN-ACK to sender {n} is retransmitted to the address the SYN came from"
+        );
+    }
+}

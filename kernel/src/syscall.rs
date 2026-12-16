@@ -60,6 +60,10 @@ pub const SYS_KILL_JOB: u64 = 30;
 /// capability pairs in bits 0..8, option bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any
 /// other bit is EINVAL) and the uid in bits 32..64. Only a system process may use it (EPERM otherwise).
 pub const SYS_SPAWN_CAPS_USER: u64 = 31;
+/// Like SYS_RECV (same arguments and results), for a client waiting for the answer to a request: it
+/// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
+/// endpoint, because then no answer can come.
+pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -447,7 +451,7 @@ fn dispatch(f: &mut Frame) {
                 Err(ipc::IpcError::PeerDead) => EPIPE,
             }
         }
-        SYS_RECV => {
+        SYS_RECV | SYS_RECV_REPLY => {
             // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
             // x1 and the badge of the capability the sender used in x2
             let Some(Cap {
@@ -477,11 +481,13 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline) {
+            let reply = f.x[8] == SYS_RECV_REPLY;
+            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
+            {
                 Ok(m) => m,
                 Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
                 Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only senders see this
+                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
             };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)

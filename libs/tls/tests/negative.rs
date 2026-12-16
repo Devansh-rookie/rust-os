@@ -783,6 +783,29 @@ fn empty_records_do_not_reset_the_key_update_limit() {
 }
 
 #[test]
+fn empty_records_are_limited() {
+    let root = root_cert();
+    let anchors = [root.as_slice()];
+    let mut mem = Mem::new();
+    let (mut c, mut srv) = connected(&mut mem, &anchors);
+    let w = srv.write.as_mut().unwrap();
+    // A run of the allowed length, then data, then another run: the data starts a new count.
+    for _ in 0..3 {
+        for _ in 0..tls::client::MAX_EMPTY_RECORDS_IN_A_ROW {
+            pump(&mut c, &w.seal(23, &[], 0)).unwrap();
+        }
+        pump(&mut c, &w.seal(23, b"x", 0)).unwrap();
+    }
+    for _ in 0..tls::client::MAX_EMPTY_RECORDS_IN_A_ROW {
+        pump(&mut c, &w.seal(23, &[], 0)).unwrap();
+    }
+    assert_eq!(
+        pump(&mut c, &w.seal(23, &[], 0)).err(),
+        Some(Error::EmptyRecordFlood)
+    );
+}
+
+#[test]
 fn unexpected_post_handshake_message() {
     let root = root_cert();
     let anchors = [root.as_slice()];

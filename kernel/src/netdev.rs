@@ -412,6 +412,10 @@ fn wait_net<T>(
         }
         // spin (yielding) while traffic is likely, sleep a tick once nothing has moved for a while
         if uptime_ms() < start + 50 {
+            // a syscall runs with interrupts masked, and a yield with nothing else ready comes
+            // straight back: without this window the timer would not tick on this CPU. The kernel's
+            // own callers have them unmasked, which without_irq puts back.
+            sched::without_irq(sched::preempt_point);
             sched::yield_now();
         } else {
             sched::sleep_ms(1);
@@ -427,9 +431,28 @@ fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result
     })
 }
 
+/// Pumps `sock_open` makes when the table is full: a connection closed at both ends over loopback
+/// needs a few exchanges of segments before its slots are free.
+const CLOSE_ROUNDS: usize = 8;
+
 /// A new unconnected socket.
 pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
-    with_tcp(|t, _| t.open()).map(SockHandle::new)
+    let id = with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        // a closed capability only leaves a request for the pump, and the caller may have closed
+        // sockets just now
+        n.pump();
+        let mut r = n.stack.tcp().map_err(errno)?.open();
+        for _ in 0..CLOSE_ROUNDS {
+            if r != Err(Error::TooManySockets) {
+                break;
+            }
+            n.pump();
+            r = n.stack.tcp().map_err(errno)?.open();
+        }
+        r.map_err(errno)
+    })?;
+    Ok(SockHandle::new(id))
 }
 
 pub fn sock_bind(h: &SockHandle, ip: Ipv4, port: u16) -> Result<(), i64> {
@@ -558,6 +581,17 @@ fn run_programs(progs: &[(&str, &[&str])], exits: u32, within_ms: u64) {
 /// TCP boot tests that need no NIC (loopback): the EL0 tools nc and netcheck (socket API, errors,
 /// rights, the net_ok ratchet) and kill-safety of a process blocked in accept.
 fn tcp_selftest() {
+    // waiting for the network with interrupts masked, as a syscall does, still takes timer ticks
+    let ticks = crate::irq::ticks();
+    let waited: Result<(), i64> = sched::without_irq(|| {
+        let start = uptime_ms();
+        wait_net(None, |_| Ok((uptime_ms() >= start + 45).then_some(())))
+    });
+    assert_eq!(waited, Ok(()));
+    assert!(
+        crate::irq::ticks() > ticks,
+        "a wait for the network held off the timer interrupt"
+    );
     let enabled = with_net(|g| g.as_ref().is_some_and(|n| n.stack.tcp_enabled()));
     if !enabled {
         // fail closed: the socket calls must refuse with an explicit error, not fall back

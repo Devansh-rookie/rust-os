@@ -92,6 +92,8 @@ fn run(t: Transport, ring_pa: usize, buf_pa: usize) -> Result<[u8; SEED_LEN], Rn
             // SAFETY: the used ring index, written by the device inside our queue memory.
             let idx = unsafe { ((ring + 4096 + 2) as *const u16).read_volatile() };
             if idx != last_used {
+                // the element and the bytes must not be read before the index that announces them
+                fence(Ordering::Acquire);
                 // SAFETY: the used element 0 (queue size 1), written before the index we saw.
                 let len = unsafe { ((ring + 4096 + 4 + 4) as *const u32).read_volatile() };
                 last_used = idx;
