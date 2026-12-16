@@ -480,6 +480,21 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
 }
 
+/// The capabilities a program starts with when the kernel itself starts it. Console input exists
+/// nowhere else: the login scenario gets it to hand to `login` (which passes it on to the session's
+/// shell), and the two boot tests of the console read get it to read with. A program of the same
+/// name that a process starts gets nothing from here.
+fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
+    match which {
+        "login-demo" | "contest" | "blocker-console" => alloc::vec![crate::ipc::Cap {
+            obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
+            rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
+            badge: 0,
+        }],
+        _ => Vec::new(),
+    }
+}
+
 /// Starts an embedded ELF program with arguments.
 pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
     let data = find_program(which).ok_or(SpawnError::UnknownProgram)?;
@@ -488,7 +503,7 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
     spawn_elf(
         which,
         data,
-        Vec::new(),
+        kernel_caps(which),
         &blob[..n],
         sched::Origin::Kernel,
         true,
@@ -498,7 +513,14 @@ pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError>
 /// Starts a built-in program by name: an embedded ELF, or one of the raw assembly demos.
 pub fn spawn_demo(which: &str) -> Result<u32, SpawnError> {
     if let Some(data) = find_program(which) {
-        return spawn_elf(which, data, Vec::new(), &[], sched::Origin::Kernel, true);
+        return spawn_elf(
+            which,
+            data,
+            kernel_caps(which),
+            &[],
+            sched::Origin::Kernel,
+            true,
+        );
     }
     let code = match which {
         "asm-hello" => blob(&raw const user_hello_start, &raw const user_hello_end),

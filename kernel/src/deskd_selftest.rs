@@ -462,6 +462,13 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     );
     let out = command(link, "echo hi from the desktop shell");
     assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
+    // the probe checks that it and a program it starts are refused console input
+    command(link, "run sandbox-probe no-console");
+    let out = command(link, "echo status=$?");
+    checks.expect(
+        out.contains("status=0"),
+        "a program started from the desktop's shell cannot read the serial console",
+    );
 
     // the file requests of the file manager and the editor, as alice
     let path = || String::from("/home/alice/desk-note.txt");

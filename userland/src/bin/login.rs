@@ -2,7 +2,8 @@
 //! `sh` as that user: the shell is given the file-service session capability authd made for this
 //! login (its identity is bound at the file service; the shell cannot claim another).
 //!
-//! Handle 0 is a send capability for authd's request endpoint. Options: `--sessions N` leaves
+//! Handle 0 is a send capability for authd's request endpoint and handle 1 the capability for
+//! console input, which is passed on to the shell of each session and to nothing else. Options: `--sessions N` leaves
 //! after N completed sessions (used by the boot test); without it login runs forever.
 //!
 //! Every failure to authenticate prints the same line, whether the name exists or not. While no
@@ -16,6 +17,8 @@ use lineedit::{Done, IoError, LineReader};
 use userland::console::SysConsole;
 use userland::*;
 
+/// Handle of the console input capability.
+const CONSOLE_IN: u64 = 1;
 /// How long a prompt waits for the next key before it gives up (the kernel allows at most 60 s).
 const IDLE_MS: u64 = 60_000;
 /// How long the processes of a finished session get to die before login says they have not.
@@ -213,7 +216,8 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
     uprintln!("login: starting a session for {user} (uid {uid})");
     // the shell runs as the account's uid through the kernel's checked path: only a system process
     // (this one) can choose a uid, and the shell and everything it starts cannot change it
-    let pid = spawn_user("sh", &["-i", home], cap, R_SEND, uid);
+    let caps = [(cap, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)];
+    let pid = spawn_caps_user("sh", &["-i", home], &caps, uid);
     cap_close(cap);
     if pid < 0 {
         uprintln!("login: cannot start the shell (error {pid})");

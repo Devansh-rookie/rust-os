@@ -562,7 +562,9 @@ fn dispatch(f: &mut Frame) {
             if a1 == 0 || a1 > CONSOLE_READ_MAX {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
+            // console input is never ambient: the caller must hold a capability for it (the login
+            // and its session's shell do). A utility reads it only as a stream it was given.
+            if confined() || sched::with_current(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
                 return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
@@ -749,21 +751,30 @@ fn dispatch(f: &mut Frame) {
             rh
         }
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Only a process that has the console itself can hand it
-            // on; a confined utility cannot mint it.
+            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
+            // confined utility. Input cannot be minted: the result is a copy of a capability for it
+            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let (kind, rights) = match a0 {
-                0 => (ipc::Console::In, ipc::R_RECV | ipc::R_GRANT),
-                1 => (ipc::Console::Out, ipc::R_SEND | ipc::R_GRANT),
+            let cap = match a0 {
+                0 => {
+                    let held = sched::with_current(|t| {
+                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
+                    });
+                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
+                        Some(Ok(c)) => c,
+                        _ => return f.x[0] = EPERM,
+                    }
+                }
+                1 => Cap {
+                    obj: Obj::Console(ipc::Console::Out),
+                    rights: ipc::R_SEND | ipc::R_GRANT,
+                    badge: 0,
+                },
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(Cap {
-                obj: Obj::Console(kind),
-                rights,
-                badge: 0,
-            })
+            add_cap_emfile(cap)
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout

@@ -489,7 +489,9 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
-/// A capability for the console's input (kind 0) or output (kind 1). Not available to utilities.
+/// A capability for the console's input or output. Not available to utilities. Output can be had by
+/// any other process; input is a copy of a capability for it that the caller holds with R_GRANT,
+/// and EPERM without one.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
@@ -688,7 +690,8 @@ pub fn args<'a>(ptr: usize, len: usize) -> Result<spawnargs::Args<'a>, spawnargs
 
 /// Reads console input into buf: waits until at least one byte arrives (returns how many), or
 /// timeout_ms passes (-ETIMEDOUT; FOREVER waits without limit, 0 only looks), or input was lost
-/// since the last call (-EOVERFLOW, nothing consumed), or the process is killed.
+/// since the last call (-EOVERFLOW, nothing consumed), or the process is killed. Needs a capability
+/// for console input somewhere in the caller's table (-EPERM without one).
 pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
     syscall(
         SYS_CONSOLE_READ,
