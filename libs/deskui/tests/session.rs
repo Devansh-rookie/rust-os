@@ -696,3 +696,258 @@ fn timers_repaint_only_the_bar_when_nothing_else_changes() {
     // the right-hand half of the bar and, at most, the monitor window
     assert!(area < 1152 * 32 + 520 * 320, "{area}");
 }
+
+// ---------------------------------------------------------------- leaving with a password or unsaved text
+
+/// Presses the lock screen's "Log out" and lets the attempt, if one started, run.
+fn lock_screen_logout(d: &mut Desk, c: &mut Canvas<Vec<u32>>, now: &mut u64) {
+    let (x, y) = centre(d.login_layout().logout);
+    click(d, x, y);
+    d.render(c);
+    *now += 100;
+    d.tick(*now, stats);
+    d.render(c);
+}
+
+fn menu(d: &mut Desk, it: UserItem) {
+    let (x, y) = centre(d.bar_layout().user.unwrap());
+    click(d, x, y);
+    assert_eq!(d.popup(), Popup::User);
+    let m = d.menu_layout();
+    let (x, y) = centre(m.items.iter().find(|(i, _)| *i == it).unwrap().1);
+    click(d, x, y);
+}
+
+/// Alice signed in, with text typed into the Editor and not saved.
+fn alice_with_unsaved_text() -> (Desk, Canvas<Vec<u32>>, u64) {
+    let (mut d, mut c) = login_desk();
+    let mut now = T0;
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    d.open(Kind::Editor);
+    for ch in "draft".chars() {
+        d.key(Key::Char(ch), NOMODS);
+    }
+    assert!(d.editor().dirty);
+    d.take_events();
+    d.render(&mut c);
+    (d, c, now)
+}
+
+#[test]
+fn logging_out_from_the_lock_screen_needs_the_session_users_password() {
+    let (mut d, mut c) = login_desk();
+    let mut now = T0;
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.lock();
+    d.take_events();
+    // no password at all
+    lock_screen_logout(&mut d, &mut c, &mut now);
+    assert_eq!(d.mode(), Mode::Locked);
+    assert!(d.take_events().is_empty());
+    assert!(
+        d.login_notice().is_some(),
+        "the screen says what is missing"
+    );
+    // a wrong one, and somebody else's
+    for pw in ["nope", "builder"] {
+        type_str(&mut d, pw);
+        lock_screen_logout(&mut d, &mut c, &mut now);
+        assert_eq!(d.mode(), Mode::Locked, "{pw}");
+        assert_eq!(d.login_notice(), Some(Notice::Denied), "{pw}");
+        assert!(d.take_events().is_empty());
+        assert_eq!(d.user().unwrap().name, "alice");
+    }
+    type_str(&mut d, "wonderland");
+    lock_screen_logout(&mut d, &mut c, &mut now);
+    assert_eq!(d.mode(), Mode::Login);
+    assert!(d.user().is_none());
+    assert_eq!(d.take_events(), vec![Event::LoggedOut]);
+    check(&mut d, &mut c, "logged out from the lock screen");
+}
+
+#[test]
+fn the_lock_screen_logout_counts_towards_the_lockout() {
+    let (mut d, mut c) = login_desk();
+    let mut now = T0;
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.lock();
+    d.take_events();
+    // pressing it with nothing typed is not an attempt
+    for _ in 0..6 {
+        lock_screen_logout(&mut d, &mut c, &mut now);
+    }
+    for _ in 0..4 {
+        type_str(&mut d, "wrong");
+        lock_screen_logout(&mut d, &mut c, &mut now);
+        assert_eq!(d.login_notice(), Some(Notice::Denied));
+    }
+    type_str(&mut d, "wonderland");
+    lock_screen_logout(&mut d, &mut c, &mut now);
+    assert!(d.login_notice().unwrap().is_lock());
+    assert_eq!(d.mode(), Mode::Locked);
+    assert!(d.take_events().is_empty());
+}
+
+#[test]
+fn leaving_with_unsaved_text_asks_first() {
+    for it in [UserItem::Logout, UserItem::Shutdown, UserItem::Restart] {
+        let (mut d, mut c, _) = alice_with_unsaved_text();
+        menu(&mut d, it);
+        assert!(
+            d.take_events().is_empty(),
+            "{it:?} did not wait for an answer"
+        );
+        assert_eq!(d.mode(), Mode::Desktop);
+        assert_eq!(d.editor().text(), "draft");
+        check(&mut d, &mut c, "question shown");
+    }
+}
+
+fn answer(d: &mut Desk, proceed: bool) {
+    let l = d.confirm_layout();
+    let (x, y) = centre(if proceed { l.proceed } else { l.cancel });
+    click(d, x, y);
+}
+
+#[test]
+fn confirming_goes_ahead_and_cancelling_does_not() {
+    for (it, ev) in [
+        (UserItem::Logout, Event::LoggedOut),
+        (UserItem::Shutdown, Event::Shutdown),
+        (UserItem::Restart, Event::Restart),
+    ] {
+        let (mut d, mut c, _) = alice_with_unsaved_text();
+        menu(&mut d, it);
+        assert_eq!(d.popup(), Popup::Confirm(it));
+        answer(&mut d, false);
+        assert_eq!(d.popup(), Popup::None);
+        assert!(d.take_events().is_empty());
+        check(&mut d, &mut c, "cancelled");
+        menu(&mut d, it);
+        answer(&mut d, true);
+        assert_eq!(d.take_events(), vec![ev]);
+        check(&mut d, &mut c, "confirmed");
+    }
+}
+
+#[test]
+fn the_question_takes_every_key_and_enter_or_escape_cancel_it() {
+    let (mut d, _, _) = alice_with_unsaved_text();
+    for cancel in [Key::Enter, Key::Escape] {
+        menu(&mut d, UserItem::Logout);
+        for k in [Key::Char('x'), Key::Backspace, Key::Delete, Key::Tab] {
+            assert!(d.key(k, NOMODS));
+        }
+        assert!(d.key(Key::Tab, ALT));
+        assert!(!d.switcher_open());
+        assert_eq!(d.editor().text(), "draft");
+        assert_eq!(d.popup(), Popup::Confirm(UserItem::Logout));
+        assert!(d.key(cancel, NOMODS));
+        assert_eq!(d.popup(), Popup::None);
+        assert!(d.take_events().is_empty());
+    }
+    // a press outside the question cancels it too and reaches nothing below
+    menu(&mut d, UserItem::Logout);
+    let (x, y, w, h) = d.dock_icon(6);
+    click(&mut d, x + w / 2, y + h / 2);
+    assert_eq!(d.popup(), Popup::None);
+    assert!(d.windows().iter().all(|w| w.kind != Kind::Calculator));
+}
+
+#[test]
+fn text_discarded_by_a_confirmed_logout_does_not_come_back() {
+    let (mut d, mut c, mut now) = alice_with_unsaved_text();
+    menu(&mut d, UserItem::Logout);
+    answer(&mut d, true);
+    assert_eq!(d.mode(), Mode::Login);
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    assert_eq!(d.editor().text(), "");
+    assert!(!d.editor().dirty);
+}
+
+#[test]
+fn a_shell_that_exits_keeps_the_unsaved_text_for_the_same_user() {
+    let (mut d, mut c, mut now) = alice_with_unsaved_text();
+    // a save was on its way when the shell went
+    d.key(
+        Key::Char('s'),
+        Mods {
+            ctrl: true,
+            ..NOMODS
+        },
+    );
+    assert!(d.editor().busy());
+    d.logout();
+    assert_eq!(d.mode(), Mode::Login);
+    assert_eq!(d.take_events(), vec![Event::LoggedOut]);
+    assert_eq!(d.editor().text(), "", "it is not on show while signed out");
+    // somebody else does not see it
+    sign_in(&mut d, &mut c, "bob", "builder", &mut now);
+    d.session_started("/home/bob");
+    assert_eq!(d.editor().text(), "");
+    d.logout();
+    sign_in(&mut d, &mut c, "alice", "wonderland", &mut now);
+    d.session_started("/home/alice");
+    assert_eq!(d.editor().text(), "draft");
+    assert!(d.editor().dirty && !d.editor().busy());
+    assert!(
+        d.editor().status.contains("Not saved"),
+        "{}",
+        d.editor().status
+    );
+    assert_eq!(d.top_kind(), Some(Kind::Editor));
+    check(&mut d, &mut c, "text given back");
+}
+
+#[test]
+fn powering_off_while_text_is_kept_for_somebody_asks_first() {
+    let (mut d, mut c, mut now) = alice_with_unsaved_text();
+    d.logout();
+    d.take_events();
+    d.render(&mut c);
+    // from the login screen
+    let l = d.login_layout();
+    let (x, y) = centre(l.shutdown);
+    click(&mut d, x, y);
+    assert_eq!(d.popup(), Popup::Confirm(UserItem::Shutdown));
+    assert!(d.take_events().is_empty());
+    check(&mut d, &mut c, "question on the login screen");
+    assert!(d.key(Key::Escape, NOMODS));
+    check(&mut d, &mut c, "login screen again");
+    let (x, y) = centre(l.restart);
+    click(&mut d, x, y);
+    answer(&mut d, true);
+    assert_eq!(d.take_events(), vec![Event::Restart]);
+    // and from another user's menu, whose own logout loses nothing
+    sign_in(&mut d, &mut c, "bob", "builder", &mut now);
+    d.session_started("/home/bob");
+    d.take_events();
+    menu(&mut d, UserItem::Shutdown);
+    assert_eq!(d.popup(), Popup::Confirm(UserItem::Shutdown));
+    answer(&mut d, false);
+    menu(&mut d, UserItem::Logout);
+    assert_eq!(d.take_events(), vec![Event::LoggedOut]);
+}
+
+#[test]
+fn logging_out_from_the_lock_screen_with_unsaved_text_asks_first_and_stays_locked() {
+    let (mut d, mut c, mut now) = alice_with_unsaved_text();
+    d.lock();
+    d.take_events();
+    type_str(&mut d, "wonderland");
+    lock_screen_logout(&mut d, &mut c, &mut now);
+    assert_eq!(d.mode(), Mode::Locked);
+    assert_eq!(d.popup(), Popup::Confirm(UserItem::Logout));
+    assert!(d.take_events().is_empty());
+    check(&mut d, &mut c, "question on the lock screen");
+    answer(&mut d, false);
+    assert_eq!(d.mode(), Mode::Locked);
+    check(&mut d, &mut c, "locked again");
+    type_str(&mut d, "wonderland");
+    lock_screen_logout(&mut d, &mut c, &mut now);
+    answer(&mut d, true);
+    assert_eq!(d.mode(), Mode::Login);
+    assert_eq!(d.take_events(), vec![Event::LoggedOut]);
+}

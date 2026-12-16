@@ -18,6 +18,8 @@ pub enum Field {
 pub enum Notice {
     /// Nothing was typed in the user name field.
     EmptyName,
+    /// "Log out" was pressed on the lock screen with the password field empty.
+    PasswordNeeded,
     /// Wrong name or password (the two are not told apart).
     Denied,
     /// Too many recent failures for this name; the lock ends at this uptime (ms).
@@ -54,6 +56,7 @@ impl Notice {
     pub fn text(&self, now_ms: u64) -> String {
         match *self {
             Notice::EmptyName => "Enter a user name".into(),
+            Notice::PasswordNeeded => "Enter your password to log out".into(),
             Notice::Denied => "Incorrect user name or password".into(),
             Notice::Locked { until_ms } => {
                 let left = until_ms.saturating_sub(now_ms).div_ceil(1000);
@@ -97,6 +100,8 @@ pub struct Login {
     pub focus: Field,
     pub notice: Option<Notice>,
     pub pending: Option<Pending>,
+    /// The attempt on the lock screen is for logging out, not for unlocking.
+    pub(crate) logging_out: bool,
 }
 
 impl Login {
@@ -109,6 +114,7 @@ impl Login {
             focus: Field::Password,
             notice: None,
             pending: None,
+            logging_out: false,
         }
     }
 
@@ -217,6 +223,7 @@ impl Login {
             p.password.fill(0);
         }
         self.pending = None;
+        self.logging_out = false;
         self.notice = None;
         self.focus = Field::Password;
         self.name = self.users.first().cloned().unwrap_or_default();

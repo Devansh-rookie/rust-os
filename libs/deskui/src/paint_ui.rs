@@ -184,6 +184,43 @@ impl Desk {
             Popup::None => {}
             Popup::Quick => self.draw_quick(c),
             Popup::User => self.draw_user_menu(c),
+            Popup::Confirm(item) => self.draw_confirm(c, item),
+        }
+    }
+
+    fn draw_confirm<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, item: UserItem) {
+        let f = &self.fonts;
+        let l = self.confirm_layout();
+        self.panel(c, l.panel);
+        c.text_row(
+            &f.ui_bold,
+            l.title.0,
+            l.title.1,
+            l.title.3,
+            "Unsaved changes",
+            TEXT,
+        );
+        let what = if self.mode() != Mode::Login && self.editor().dirty {
+            "The Text Editor has changes that were not saved."
+        } else {
+            "A Text Editor still holds text from a session that ended."
+        };
+        let ask = format!("{} anyway and lose them?", item.label());
+        for (r, text, col) in [(l.lines[0], what, TEXT_DIM), (l.lines[1], &ask, TEXT_DIM)] {
+            c.draw_text_fit(&f.small, r.0, r.1, r.2, text, col, 255);
+        }
+        for (r, label, fill) in [
+            (l.cancel, "Cancel", TITLE_ON),
+            (l.proceed, item.label(), rgb(150, 60, 60)),
+        ] {
+            c.rrect_aa(r.0, r.1, r.2, r.3, 10, fill, 255, Corners::ALL);
+            c.text_centered(
+                &f.ui_bold,
+                r.0 + r.2 / 2,
+                r.1 + (r.3 - c.lh(&f.ui_bold)) / 2,
+                label,
+                TEXT,
+            );
         }
     }
 

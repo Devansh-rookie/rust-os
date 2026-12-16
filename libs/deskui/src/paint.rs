@@ -138,6 +138,8 @@ impl Desk {
             self.draw_switcher(c);
         } else {
             self.draw_login_screen(c);
+            // the only popup these screens have is the question about unsaved text
+            self.draw_popup(c);
         }
         c.pointer(&self.pointer, self.mx, self.my);
     }

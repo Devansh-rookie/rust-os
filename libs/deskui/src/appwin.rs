@@ -713,6 +713,10 @@ impl Desk {
         let next_id = self.apps.next_id;
         self.apps = AppState::new(home, s);
         self.apps.next_id = next_id;
+        if let Some(editor) = self.take_kept_editor() {
+            self.apps.editor = editor;
+            self.open(Kind::Editor);
+        }
     }
 
     /// Called when the Files window opens: read the folder again.
