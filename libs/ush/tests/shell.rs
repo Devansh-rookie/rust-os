@@ -1378,3 +1378,27 @@ fn cp_over_ones_own_file_keeps_mode_owner_and_group() {
         assert_eq!(t.out("ls /d"), "dst\nsrc\n");
     }
 }
+
+#[test]
+fn ls_lists_a_directory_of_any_size() {
+    // names are printed as they are read: collecting them ran the utility out of its heap
+    let mut t = T::new();
+    t.sys.server.vfs_mut().metadata_capacity = 4 << 20;
+    t.out("mkdir /many");
+    let mut want = String::new();
+    for i in 0..5000 {
+        let name = format!("f{i:04}");
+        let path = format!("/many/{name}");
+        t.sys
+            .server
+            .vfs_mut()
+            .create_file("/", &path, 0o644)
+            .unwrap();
+        want += &name;
+        want.push('\n');
+    }
+    assert!(
+        t.out("ls /many") == want,
+        "the listing is incomplete or out of order"
+    );
+}
