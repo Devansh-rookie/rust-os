@@ -91,6 +91,23 @@ impl Fs {
                 Some(_) => FsRep::Done,
                 None => FsRep::Err(-2),
             },
+            FsReq::Create { path } => {
+                if self.0.contains_key(&path) {
+                    return FsRep::Err(-17);
+                }
+                self.0.insert(path, Vec::new());
+                FsRep::Done
+            }
+            FsReq::Commit { from, to, replace } => {
+                if !replace && self.0.contains_key(&to) {
+                    return FsRep::Err(-17);
+                }
+                let Some(data) = self.0.remove(&from) else {
+                    return FsRep::Err(-2);
+                };
+                self.0.insert(to, data);
+                FsRep::Done
+            }
         }
     }
 

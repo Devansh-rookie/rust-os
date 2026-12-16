@@ -87,6 +87,37 @@ fn is_dir(kind: u8) -> bool {
     kind == b'd'
 }
 
+/// Gives the finished file `from` the name `to` in one rename: until that succeeds, what `to` names
+/// is untouched.
+fn commit(fs: &Fs, from: &str, to: &str, replace: bool) -> Result<(), FsError> {
+    let mut mode = 0o644;
+    if replace {
+        match fs.stat(to) {
+            Ok(st) => {
+                if is_dir(st.kind) {
+                    return Err(FsError(EISDIR));
+                }
+                // a rename asks only about the directory: whether the file may be written is asked here
+                fs.open(to, O_WRITE)?.close()?;
+                // and it takes the place of the old file, so it has to be the same people's
+                let owner = fs.owner(to)?;
+                if fs.owner(from)? != owner {
+                    fs.chown(from, Some(owner.0), Some(owner.1))?;
+                }
+                mode = st.mode & 0o777;
+            }
+            Err(FsError(ENOENT)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    fs.chmod(from, mode)?;
+    if replace {
+        fs.rename(from, to)
+    } else {
+        fs.rename_new(from, to)
+    }
+}
+
 fn serve(fs: &Fs, req: FsReq) -> FsRep {
     let r: Result<FsRep, FsError> = (|| {
         Ok(match req {
@@ -135,6 +166,15 @@ fn serve(fs: &Fs, req: FsReq) -> FsRep {
                 } else {
                     fs.unlink(&path)?;
                 }
+                FsRep::Done
+            }
+            FsReq::Create { path } => {
+                fs.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)?
+                    .close()?;
+                FsRep::Done
+            }
+            FsReq::Commit { from, to, replace } => {
+                commit(fs, &from, &to, replace)?;
                 FsRep::Done
             }
         })

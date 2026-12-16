@@ -116,6 +116,11 @@ pub enum Request<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// Rename that refuses (EEXIST) to replace anything: `to` must not exist.
+    RenameNew {
+        from: &'a str,
+        to: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -193,6 +198,7 @@ impl Request<'_> {
             | Request::Unlink { .. }
             | Request::Rmdir { .. }
             | Request::Rename { .. }
+            | Request::RenameNew { .. }
             | Request::Chmod { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
@@ -236,6 +242,7 @@ const OP_UNBIND: u8 = 20;
 const OP_DELEGATE: u8 = 21;
 const OP_REVOKE: u8 = 22;
 const OP_BIND_CONFINED: u8 = 23;
+const OP_RENAME_NEW: u8 = 24;
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -421,6 +428,11 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::RenameNew { from, to } => {
+                o.put(&[OP_RENAME_NEW])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -513,6 +525,10 @@ impl<'a> Request<'a> {
             OP_UNLINK => Request::Unlink { path: i.str()? },
             OP_RMDIR => Request::Rmdir { path: i.str()? },
             OP_RENAME => Request::Rename {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_RENAME_NEW => Request::RenameNew {
                 from: i.str()?,
                 to: i.str()?,
             },
@@ -689,8 +705,12 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 30] {
+    fn all() -> [Request<'static>; 31] {
         [
+            Request::RenameNew {
+                from: "/a",
+                to: "/b",
+            },
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
             Request::Open {

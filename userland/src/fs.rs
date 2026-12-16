@@ -119,6 +119,10 @@ impl Fs {
     pub fn rename(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
     }
+    /// Like [Fs::rename], but EEXIST instead of replacing anything at `to`.
+    pub fn rename_new(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::RenameNew { from, to }).map(|_| ())
+    }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
     }

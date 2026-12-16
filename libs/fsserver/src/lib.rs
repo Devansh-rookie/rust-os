@@ -678,7 +678,7 @@ impl Server {
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Rename { from, to } => {
+            Request::Rename { from, to } | Request::RenameNew { from, to } => {
                 let cred = self.cred_of(slot)?;
                 let (from_parent, from_name) =
                     self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
@@ -693,6 +693,16 @@ impl Server {
                     if matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
                     }
+                }
+                // nothing else runs between this and the rename, so the name is still free then
+                if matches!(req, Request::RenameNew { .. })
+                    && self
+                        .vfs
+                        .entry_ino(to_parent, &to_name)
+                        .map_err(fail)?
+                        .is_some()
+                {
+                    return Err(Reply::err(EEXIST));
                 }
                 self.check_rename_depth((from_parent, &from_name), (to_parent, &to_name))?;
                 self.vfs
