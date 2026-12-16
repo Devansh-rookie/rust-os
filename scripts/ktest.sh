@@ -451,7 +451,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   }
   # shellcheck disable=SC2086
   timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
-    -append "ferrite.login-test=1 ferrite.persist-check=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo2" >"$log" 2>&1 &
+    -append "ferrite.login-test=1 ferrite.persist-check=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo2" >"$log" 2>&1 &
   qpid=$!
   feeder2 &
   fpid=$!
