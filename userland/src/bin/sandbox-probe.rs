@@ -63,6 +63,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("poll-and-die"), _) => poll_and_die(),
+        (Some("poll-then-serve"), _) => poll_then_serve(),
         (Some("reply-server"), _) => reply_server(),
         (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
         (Some("linger"), _) => {
@@ -268,6 +269,7 @@ fn nonet_child() -> ! {
 fn kernel() -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
+    poller_that_dies_after_the_server_looked();
     dead_server();
     dead_reply_server();
     map_exact();
@@ -851,6 +853,67 @@ fn system() -> ! {
 }
 
 /// The attacker: a session process one spawn below the system probe.
+/// Like [poll_and_die], but it is the server: it comes back for the message after a while.
+fn poll_then_serve() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(143, "the server could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 {
+        fail(144, "the server was not asked whether it has looked");
+    }
+    // long enough for the other poller to have exited
+    sleep_ms(2000);
+    if recv_timeout(ep as u64, &mut buf, 5000).0 < 0 {
+        fail(145, "the server did not get the message that waited for it");
+    }
+    exit(0)
+}
+
+/// Another process's poll is over and done with once the real server has looked at the endpoint:
+/// its exit does not fail the clients that wait for that server.
+fn poller_that_dies_after_the_server_looked() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(146, "no endpoint");
+    }
+    let ep = ep as u64;
+    let mut syncs = [0u64; 2];
+    // one after the other: each has looked before the next one is started
+    for (sync, mode) in syncs.iter_mut().zip(["poll-and-die", "poll-then-serve"]) {
+        let s = ep_create();
+        if s < 0 {
+            fail(146, "no endpoint");
+        }
+        *sync = s as u64;
+        if spawn_args("sandbox-probe", &[mode], *sync, R_RECV) < 0 {
+            fail(147, "cannot start a poller");
+        }
+        let theirs = cap_derive(ep, R_RECV | R_GRANT);
+        if theirs < 0
+            || send(*sync, b"here", theirs as u64) != 0
+            || send(*sync, b"looked?", NO_CAP) != 0
+        {
+            fail(147, "a poller did not look");
+        }
+        cap_close(theirs as u64);
+    }
+    if send_timeout(ep, b"for the server", NO_CAP, 8000) != 0 {
+        fail(
+            148,
+            "an unrelated poller's exit failed a send to the server",
+        );
+    }
+    if reap() != 0 || reap() != 0 {
+        fail(149, "a poller or the server failed");
+    }
+    for c in syncs {
+        cap_close(c);
+    }
+    cap_close(ep);
+}
+
 fn unpriv() -> ! {
     if identity() != (Class::Session.as_u64(), 0, 1) {
         fail(
