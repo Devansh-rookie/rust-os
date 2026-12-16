@@ -1084,6 +1084,48 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
+/// The last `n` lines seen so far, back to back in one buffer of [TAIL_MAX] bytes that never grows:
+/// an allocation per line would cost many times the lines themselves when they are short, and a
+/// utility has a small heap.
+struct TailWindow {
+    n: usize,
+    lines: usize,
+    bytes: VecDeque<u8>,
+}
+
+impl TailWindow {
+    fn new(n: usize) -> TailWindow {
+        TailWindow {
+            n,
+            lines: 0,
+            bytes: VecDeque::with_capacity(if n == 0 { 0 } else { TAIL_MAX }),
+        }
+    }
+
+    /// Takes the next line of the input. False when the lines to keep no longer fit.
+    fn push(&mut self, l: &[u8]) -> bool {
+        if self.n == 0 {
+            return true;
+        }
+        if self.lines == self.n {
+            // only the last line of the input can lack its newline, so the oldest has one
+            let end = self
+                .bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(self.bytes.len(), |i| i + 1);
+            self.bytes.drain(..end);
+            self.lines -= 1;
+        }
+        if self.bytes.len() + l.len() > TAIL_MAX {
+            return false;
+        }
+        self.bytes.extend(l.iter().copied());
+        self.lines += 1;
+        true
+    }
+}
+
 fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
     let (n, rest) = match args {
         [flag, n, rest @ ..] if flag == "-n" => {
@@ -1127,30 +1169,11 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             seen < n
         })
     } else {
-        // the kept lines back to back in one window that never grows: an allocation per line
-        // would cost more than the lines themselves when they are short
-        let mut keep: VecDeque<u8> = VecDeque::with_capacity(if n == 0 { 0 } else { TAIL_MAX });
-        let (mut lines, mut too_big) = (0usize, false);
+        let mut keep = TailWindow::new(n);
+        let mut too_big = false;
         let r = for_lines(cx, &src, |_, l| {
-            if n == 0 {
-                return true;
-            }
-            if lines == n {
-                // only the last line of the input can lack its newline, so the oldest has one
-                let end = keep
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(keep.len(), |i| i + 1);
-                keep.drain(..end);
-                lines -= 1;
-            }
-            if keep.len() + l.len() > TAIL_MAX {
-                too_big = true;
-                return false;
-            }
-            keep.extend(l.iter().copied());
-            lines += 1;
-            true
+            too_big = !keep.push(l);
+            !too_big
         });
         if r.is_ok() && too_big {
             cx.err(
@@ -1160,7 +1183,7 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             return 1;
         }
         if r.is_ok() {
-            let (a, b) = keep.as_slices();
+            let (a, b) = keep.bytes.as_slices();
             for part in [a, b] {
                 if !part.is_empty() && !cx.put(part) {
                     return 1;
@@ -1330,4 +1353,51 @@ fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     no_args_then(cx, "uptime", args, |cx| {
         cx.put_str(&format!("up {ms} ms\n"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(w: &TailWindow) -> Vec<u8> {
+        w.bytes.iter().copied().collect()
+    }
+
+    #[test]
+    fn tail_keeps_short_lines_without_growing() {
+        for (n, line) in [(100_000, &b"\n"[..]), (60_000, b"x\n"), (3, b"abc\n")] {
+            let mut w = TailWindow::new(n);
+            let cap = w.bytes.capacity();
+            assert!(cap < TAIL_MAX + TAIL_MAX / 8);
+            for _ in 0..150_000 {
+                assert!(w.push(line));
+            }
+            assert_eq!(
+                w.bytes.capacity(),
+                cap,
+                "nothing was allocated after the start"
+            );
+            assert_eq!(text(&w), line.repeat(n));
+        }
+    }
+
+    #[test]
+    fn tail_window_drops_whole_lines() {
+        let mut w = TailWindow::new(2);
+        for l in [&b"a\n"[..], b"bb\n", b"ccc\n", b"d"] {
+            assert!(w.push(l));
+        }
+        assert_eq!(text(&w), b"ccc\nd");
+        let mut none = TailWindow::new(0);
+        assert!(none.push(b"a\n"));
+        assert_eq!((none.bytes.capacity(), text(&none)), (0, Vec::new()));
+    }
+
+    #[test]
+    fn tail_window_refuses_what_does_not_fit() {
+        let mut w = TailWindow::new(3);
+        let line = [b'z'; 50_000];
+        assert!(w.push(&line) && w.push(&line));
+        assert!(!w.push(&line));
+    }
 }
