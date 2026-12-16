@@ -1132,3 +1132,64 @@ fn system_paths_cannot_be_removed_or_moved() {
     assert!(t.sys.stat("/home/alice").is_err());
     t.out("echo x > /tmp/t; rm /tmp/t");
 }
+
+#[test]
+fn a_utility_that_appends_to_the_file_it_reads_stops_at_the_old_end() {
+    for (line, want) in [
+        ("cat /f >> /f", "ax\nb\nax\nb\n"),
+        ("cat < /f >> /f", "ax\nb\nax\nb\n"),
+        ("cat /f | cat >> /f", "ax\nb\nax\nb\n"),
+        ("grep x /f >> /f", "ax\nb\nax\n"),
+        ("grep x < /f >> /f", "ax\nb\nax\n"),
+        ("head -n 1000000 /f >> /f", "ax\nb\nax\nb\n"),
+        ("head -n 1000000 < /f >> /f", "ax\nb\nax\nb\n"),
+        ("tail -n 1 /f >> /f", "ax\nb\nb\n"),
+    ] {
+        let mut t = T::new();
+        t.put("/f", b"ax\nb\n");
+        t.out(line);
+        assert_eq!(t.file("/f"), want.as_bytes(), "{line}");
+    }
+    // more than one read chunk, so the read has to be cut in the middle of the file
+    let mut t = T::new();
+    let data = "line of text\n".repeat(1000);
+    t.put("/big", data.as_bytes());
+    t.out("cat /big >> /big");
+    assert_eq!(t.file("/big"), data.repeat(2).as_bytes());
+}
+
+#[test]
+fn a_wildcard_match_that_begins_with_a_dash_is_not_an_option() {
+    let mut t = T::new();
+    t.out("mkdir /d /d/sub");
+    t.put("/d/-rf", b"");
+    t.put("/d/keep", b"");
+    t.put("/d/sub/precious", b"data");
+    t.out("cd /d");
+    assert_eq!(t.out("echo *"), "./-rf keep sub\n");
+    t.fails("rm *", 1, "sub: is a directory (use -r)");
+    assert_eq!(t.file("/d/sub/precious"), b"data");
+    assert_eq!(
+        t.out("ls"),
+        "sub\n",
+        "the file called -rf was removed as a file"
+    );
+}
+
+#[test]
+fn only_wildcard_matches_get_the_dot_slash() {
+    let mut t = T::new();
+    t.out("mkdir /d /d/-x /d/sub");
+    t.put("/d/-x/a", b"");
+    t.put("/d/sub/-inner", b"");
+    t.out("cd /d");
+    // typed or quoted words are passed on as they are
+    assert_eq!(t.out("echo -rf '-rf' \"-*\" '-x'"), "-rf -rf -* -x\n");
+    // a match inside a directory whose name begins with a dash begins with a dash too
+    assert_eq!(t.out("echo -x/*"), "./-x/a\n");
+    assert_eq!(t.out("echo */a"), "./-x/a\n");
+    assert_eq!(t.out("echo -?"), "./-x\n");
+    // a dash that is not first is nobody's option
+    assert_eq!(t.out("echo sub/*"), "sub/-inner\n");
+    assert_eq!(t.out("echo /d/-*"), "/d/-x\n");
+}

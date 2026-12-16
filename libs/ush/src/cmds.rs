@@ -161,7 +161,9 @@ enum Src<'p> {
     File(&'p str),
 }
 
-/// Reads the source in chunks, handing each to `f`; stops early (Ok) when f returns false.
+/// Reads the source in chunks, handing each to `f`; stops early (Ok) when f returns false. A file
+/// is read up to the size it had when it was opened, so a utility whose output is appended to the
+/// same file (`cat f >> f`) ends instead of reading its own output.
 fn for_chunks<S: Sys>(
     cx: &mut Cx<'_, S>,
     src: &Src<'_>,
@@ -182,9 +184,20 @@ fn for_chunks<S: Sys>(
         Src::File(p) => *p,
     };
     let fh = cx.sys.open(path, O_READ)?;
+    let end = match cx.sys.stat(path) {
+        Ok(st) => st.size,
+        Err(e) => {
+            let _ = cx.sys.close(fh);
+            return Err(e);
+        }
+    };
     let mut off = 0u64;
     let res = loop {
-        match cx.sys.read(&fh, off, &mut buf) {
+        let want = usize::try_from(end - off).map_or(CHUNK, |left| left.min(CHUNK));
+        if want == 0 {
+            break Ok(());
+        }
+        match cx.sys.read(&fh, off, &mut buf[..want]) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 off += n as u64;
@@ -238,6 +251,11 @@ fn for_lines<S: Sys>(
         if carry.len() + rest.len() > LINE_MAX {
             too_long = true;
             return false;
+        }
+        if !rest.is_empty() && carry.capacity() == 0 {
+            // one allocation of the final size: growing by doubling needs the old and the new
+            // buffer at once, which the small heap of a utility cannot spare
+            carry.reserve_exact(LINE_MAX);
         }
         carry.extend_from_slice(rest);
         true
@@ -1013,21 +1031,29 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             seen < n
         })
     } else {
-        let mut keep: VecDeque<Vec<u8>> = VecDeque::new();
-        let (mut bytes, mut too_big) = (0usize, false);
+        // the kept lines back to back in one window that never grows: an allocation per line
+        // would cost more than the lines themselves when they are short
+        let mut keep: VecDeque<u8> = VecDeque::with_capacity(if n == 0 { 0 } else { TAIL_MAX });
+        let (mut lines, mut too_big) = (0usize, false);
         let r = for_lines(cx, &src, |_, l| {
             if n == 0 {
                 return true;
             }
-            keep.push_back(l.to_vec());
-            bytes += l.len();
-            if keep.len() > n {
-                bytes -= keep.pop_front().map_or(0, |d| d.len());
+            if lines == n {
+                // only the last line of the input can lack its newline, so the oldest has one
+                let end = keep
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(keep.len(), |i| i + 1);
+                keep.drain(..end);
+                lines -= 1;
             }
-            if bytes > TAIL_MAX {
+            if keep.len() + l.len() > TAIL_MAX {
                 too_big = true;
                 return false;
             }
+            keep.extend(l.iter().copied());
+            lines += 1;
             true
         });
         if r.is_ok() && too_big {
@@ -1038,8 +1064,9 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             return 1;
         }
         if r.is_ok() {
-            for l in keep {
-                if !cx.put(&l) {
+            let (a, b) = keep.as_slices();
+            for part in [a, b] {
+                if !part.is_empty() && !cx.put(part) {
                     return 1;
                 }
             }
