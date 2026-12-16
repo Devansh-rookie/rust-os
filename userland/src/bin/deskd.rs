@@ -186,6 +186,8 @@ struct Daemon {
     /// Send capability for authd's requests.
     authd: u64,
     vfsd: i64,
+    /// The file service keeps its files on the disk.
+    persistent: bool,
     authd_pid: i64,
     /// (name, primary group) of the accounts, for telling the desktop who signed in.
     groups: Vec<(String, u32)>,
@@ -194,6 +196,42 @@ struct Daemon {
     users: Vec<String>,
     grant: Option<Grant>,
     session: Option<Session>,
+}
+
+/// Starts the file service on `ep` and connects to its control channel. With `disk` the files are
+/// kept on the block device; a disk the service refuses to use is left alone and the files are kept
+/// in memory instead, which is said. Returns the service, the channel and whether it is on disk.
+fn file_service(ep: u64, root: u64, mut disk: bool) -> (i64, Control, bool) {
+    let start = |disk: bool| {
+        let args: &[&str] = if disk { &["--disk"] } else { &[] };
+        let pid = spawn_args("vfsd", args, ep, R_RECV | R_SEND | R_GRANT);
+        if pid < 0 {
+            die("cannot start the file service")
+        }
+        pid
+    };
+    let mut vfsd = start(disk);
+    let t0 = uptime_ms();
+    loop {
+        // the service takes its first request once the disk is mounted or formatted
+        if let Ok(control) = Control::connect(root) {
+            if !disk {
+                uprintln!("deskd: files are kept in memory only and are lost at power off");
+            }
+            return (vfsd, control, disk);
+        }
+        let (p, _) = wait_timeout(0);
+        if p == vfsd {
+            if !disk {
+                die("the file service stopped while starting")
+            }
+            uprintln!("deskd: the disk cannot be used (see the file service's message above)");
+            disk = false;
+            vfsd = start(disk);
+        } else if uptime_ms() > t0 + 120_000 {
+            die("cannot reach the file service control channel")
+        }
+    }
 }
 
 /// The account database as the login screen needs it: read as root through a session of its own,
@@ -303,22 +341,17 @@ fn serve(fs: &Fs, req: FsReq) -> FsRep {
 }
 
 impl Daemon {
-    fn boot() -> Daemon {
+    fn boot(disk: bool) -> Daemon {
         let ep = ep_create();
         if ep < 0 {
             die("no endpoint")
         }
         let ep = ep as u64;
-        let vfsd = spawn("vfsd", ep, R_RECV | R_SEND | R_GRANT);
-        if vfsd < 0 {
-            die("cannot start the file service")
-        }
         let root = cap_derive(ep, R_SEND | R_GRANT);
         if root < 0 {
             die("cannot derive the control capability")
         }
-        let control = Control::connect(root as u64)
-            .unwrap_or_else(|_| die("cannot reach the file service control channel"));
+        let (vfsd, control, persistent) = file_service(ep, root as u64, disk);
         if control.bind(INSTALLER_BADGE, 0, 0, &[]).is_err() {
             die("cannot bind the installer")
         }
@@ -377,6 +410,7 @@ impl Daemon {
         Daemon {
             authd: auth_ep,
             vfsd,
+            persistent,
             authd_pid,
             groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
             setup: authd::firstboot::password_needed(&db),
@@ -653,11 +687,18 @@ impl Daemon {
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
-    let mut d = Daemon::boot();
-    send(&FromDeskd::Ready);
+    let disk = match args(ptr, len) {
+        Ok(a) if a.is_empty() => false,
+        Ok(a) if a.len() == 1 && a.get(0) == Some("--disk") => true,
+        _ => die("usage: deskd [--disk]"),
+    };
+    let mut d = Daemon::boot(disk);
+    send(&FromDeskd::Ready {
+        persistent: d.persistent,
+    });
     send(&d.accounts());
     let mut framer = Framer::new();
     let mut buf = [0u8; 512];

@@ -23,8 +23,12 @@ pub struct Link {
     framer: Framer,
 }
 
-/// Starts the daemon. An error is a boot-time bug (no memory, program missing).
-pub fn spawn() -> Result<Link, String> {
+/// Starts the daemon; with `disk` its file service keeps the files on the block device. An error
+/// is a boot-time bug (no memory, program missing).
+pub fn spawn(disk: bool) -> Result<Link, String> {
+    let args: &[&str] = if disk { &["--disk"] } else { &[] };
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(args, &mut blob).map_err(|_| "cannot encode deskd's arguments")?;
     let (cmd_r, cmd_w) = pipe::create().ok_or("no memory for the command pipe")?;
     let (ev_r, ev_w) = pipe::create().ok_or("no memory for the event pipe")?;
     let caps = alloc::vec![
@@ -44,7 +48,7 @@ pub fn spawn() -> Result<Link, String> {
         "deskd",
         image,
         caps,
-        &[],
+        &blob[..n],
         crate::sched::Origin::Kernel,
         true,
     )

@@ -159,8 +159,11 @@ pub enum SetupReply {
 /// Daemon to kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromDeskd {
-    /// The file service and the login service are up and the system files are installed.
-    Ready,
+    /// The file service and the login service are up and the system files are installed. Without
+    /// `persistent` the files are in memory and gone after a restart.
+    Ready {
+        persistent: bool,
+    },
     /// Who can sign in: the accounts with a password, or nobody yet and a first password to set.
     Accounts {
         setup: bool,
@@ -544,7 +547,10 @@ impl Message for FromDeskd {
     fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut w = W(Vec::new());
         let ty = match self {
-            FromDeskd::Ready => 1,
+            FromDeskd::Ready { persistent } => {
+                w.u8(u8::from(*persistent));
+                1
+            }
             FromDeskd::Accounts { setup, users } => {
                 if users.len() > MAX_USERS || users.iter().any(|u| u.len() > MAX_NAME) {
                     return Err(ProtoError::Malformed);
@@ -617,7 +623,13 @@ impl Message for FromDeskd {
     fn decode(ty: u8, payload: &[u8]) -> Result<Self, ProtoError> {
         let mut r = R(payload);
         let m = match ty {
-            1 => FromDeskd::Ready,
+            1 => FromDeskd::Ready {
+                persistent: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ProtoError::Malformed),
+                },
+            },
             7 => {
                 let setup = match r.u8()? {
                     0 => false,
@@ -805,7 +817,8 @@ mod tests {
 
     fn from_all() -> Vec<FromDeskd> {
         vec![
-            FromDeskd::Ready,
+            FromDeskd::Ready { persistent: true },
+            FromDeskd::Ready { persistent: false },
             FromDeskd::Accounts {
                 setup: true,
                 users: vec![],

@@ -436,6 +436,11 @@ fn geometry() -> Option<Geometry> {
         Slot::Busy(g) => Some(*g),
     })
 }
+/// True when the machine has a block device that the boot brought up.
+pub fn present() -> bool {
+    geometry().is_some()
+}
+
 const NO_OWNER: u64 = u64::MAX;
 /// Thread id of the process that holds the device (see [claim]).
 static OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_OWNER);

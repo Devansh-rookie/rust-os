@@ -28,6 +28,8 @@ pub struct Desktop {
     link: Option<Link>,
     /// The daemon finished starting the file service.
     daemon_ready: bool,
+    /// The file service keeps its files on the disk.
+    persistent: bool,
     /// The session at the daemon, and which of the daemon's messages are about it.
     gate: Gate,
     mods: Mods,
@@ -78,7 +80,9 @@ fn gather_stats() -> Stats {
 impl Desktop {
     pub fn new(w: i32, h: i32, scale: i32) -> Self {
         crate::sys::klog("desktop started");
-        let link = deskd::spawn().unwrap_or_else(|e| panic!("session daemon: {e}"));
+        // the console login, when there is one, has the disk for its own file service
+        let disk = crate::virtio_blk::present() && !crate::sys::login();
+        let link = deskd::spawn(disk).unwrap_or_else(|e| panic!("session daemon: {e}"));
         // passwords are checked by the login service behind the daemon, not here
         let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
         desk.set_remote_auth();
@@ -90,6 +94,7 @@ impl Desktop {
             granted: None,
             link: Some(link),
             daemon_ready: false,
+            persistent: false,
             gate: Gate::new(),
             mods: Mods::default(),
         }
@@ -122,9 +127,14 @@ impl Desktop {
                 continue; // about a session that is over
             }
             match m {
-                FromDeskd::Ready => {
+                FromDeskd::Ready { persistent } => {
                     self.daemon_ready = true;
-                    crate::sys::klog("session daemon ready");
+                    self.persistent = persistent;
+                    crate::sys::klog(if persistent {
+                        "session daemon ready, files on disk"
+                    } else {
+                        "session daemon ready, files in memory only"
+                    });
                 }
                 FromDeskd::Accounts { setup, users } => self.desk.set_accounts(users, setup),
                 FromDeskd::Auth { id, reply } => self.signed_in(id, reply),
@@ -141,6 +151,11 @@ impl Desktop {
                 }
                 FromDeskd::Started { .. } => {
                     self.desk.term.reset();
+                    if !self.persistent {
+                        self.terminal_note(
+                            "desktop: no usable disk. Files are kept in memory and are lost at power off.\n",
+                        );
+                    }
                     self.desk.damage_kind(Kind::Terminal);
                 }
                 FromDeskd::Output { data, .. } => {

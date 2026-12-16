@@ -482,6 +482,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
   p2 "^selftest: login OK "
+  p2 "^selftest: desktop persistence OK "
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
   echo "second boot passed: files, accounts and password hashes survived a reboot"

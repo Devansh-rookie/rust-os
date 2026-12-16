@@ -58,7 +58,7 @@ impl Gate {
     pub fn admit(&mut self, m: &FromDeskd) -> bool {
         match *m {
             // not about a session (a sign-in answer is matched to its request by its identity)
-            FromDeskd::Ready
+            FromDeskd::Ready { .. }
             | FromDeskd::Accounts { .. }
             | FromDeskd::Auth { .. }
             | FromDeskd::Setup { .. } => true,
@@ -232,7 +232,7 @@ mod tests {
         assert!(g.admit(&reply));
         g.end();
         assert!(!g.admit(&reply));
-        assert!(g.admit(&FromDeskd::Ready));
+        assert!(g.admit(&FromDeskd::Ready { persistent: true }));
     }
 
     #[test]

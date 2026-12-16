@@ -106,6 +106,8 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         // second boot of the persistence test: only the login scenario runs, on the files the
         // first boot left on the disk
         login_selftest();
+        #[cfg(feature = "dev-accounts")]
+        deskd_selftest::persistence(true);
         println!("selftest: persistence OK (the second boot found the first boot's files)");
         virtio_blk::shutdown_flush();
         semihosting::exit(0)
@@ -722,6 +724,11 @@ fn ipc_selftest() {
     );
     login_selftest();
     deskd_selftest::run();
+    // only on the boot of the persistence test that may write to the disk
+    #[cfg(feature = "dev-accounts")]
+    if sys::login_test() && sys::blk_write_test() {
+        deskd_selftest::persistence(false);
+    }
     settle();
     // headless compositor: renders the wm demo scene into a heap framebuffer and checks its checksum
     let ok_wm = syscall::EXITS_OK.load(Relaxed);

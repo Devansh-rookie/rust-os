@@ -236,21 +236,28 @@ fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks)
     });
 }
 
-pub fn run() {
-    let mut link = deskd::spawn().unwrap_or_else(|e| panic!("desktop session: {e}"));
-    let pid = link.pid;
+/// Starts the daemon and waits until it says what it found.
+fn open_link(disk: bool) -> (deskd::Link, FromDeskd) {
+    let mut link = deskd::spawn(disk).unwrap_or_else(|e| panic!("desktop session: {e}"));
     let mut seen = Vec::new();
     until(&mut link, 90_000, "the services", &mut seen, |s| {
         s.iter().any(|m| matches!(m, FromDeskd::Accounts { .. }))
     });
-    assert_eq!(seen.first(), Some(&FromDeskd::Ready));
+    assert_eq!(
+        seen.first(),
+        Some(&FromDeskd::Ready { persistent: disk }),
+        "where the file service keeps its files"
+    );
     let accounts = seen
         .into_iter()
         .find(|m| matches!(m, FromDeskd::Accounts { .. }))
         .expect("accounts present");
-    let summary = scenario(&mut link, accounts);
+    (link, accounts)
+}
 
-    // closing the link stops the daemon and its services
+/// Closing the link stops the daemon and its services.
+fn close(link: deskd::Link) {
+    let pid = link.pid;
     drop(link);
     let t0 = desktop::uptime_ms();
     while sched::snapshot().iter().any(|t| t.0 == pid) {
@@ -261,7 +268,60 @@ pub fn run() {
         sched::yield_now();
         irq::wait();
     }
+}
+
+pub fn run() {
+    let (mut link, accounts) = open_link(false);
+    let summary = scenario(&mut link, accounts);
+    close(link);
     crate::println!("selftest: desktop session OK ({summary})");
+}
+
+/// The desktop's files are on the disk: the first boot of the persistence test (`reboot` false)
+/// saves a file through the daemon, the second boot reads it back.
+#[cfg(feature = "dev-accounts")]
+pub fn persistence(reboot: bool) {
+    if !crate::virtio_blk::present() {
+        crate::println!("selftest: desktop persistence SKIPPED: no disk");
+        return;
+    }
+    let (mut link, _) = open_link(true);
+    let granted = sign_in(&mut link, 1, false, "alice", "wonderland");
+    assert!(matches!(granted, AuthReply::Granted { uid: 1000, .. }));
+    start(&mut link, 1);
+    let path = String::from("/home/alice/desk-kept.txt");
+    let text = b"saved at the desktop before a reboot".to_vec();
+    if reboot {
+        let len = 100;
+        let read = FsReq::Read {
+            path,
+            offset: 0,
+            len,
+        };
+        assert_eq!(
+            fs(&mut link, 1, read),
+            FsRep::Data(text),
+            "a file saved at the desktop before the reboot"
+        );
+    } else {
+        let wrote = FsRep::Wrote(text.len() as u32);
+        let write = FsReq::Write {
+            path,
+            offset: 0,
+            truncate: true,
+            data: text,
+        };
+        assert_eq!(fs(&mut link, 1, write), wrote);
+    }
+    send(&mut link, &ToDeskd::Stop);
+    close(link);
+    if reboot {
+        crate::println!(
+            "selftest: desktop persistence OK (a file saved before the reboot is there)"
+        );
+    } else {
+        crate::println!("selftest: desktop persistence: saved a file for the next boot");
+    }
 }
 
 /// An image without the development accounts: nobody gets in until a first password is chosen.
