@@ -64,6 +64,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("poll-once"), _) => poll_once(),
         (Some("poll-and-die"), _) => poll_and_die(),
         (Some("poll-then-serve"), _) => poll_then_serve(),
+        (Some("poll-until-told"), _) => poll_until_told(),
         (Some("reply-server"), _) => reply_server(),
         (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
         (Some("linger"), _) => {
@@ -270,6 +271,8 @@ fn kernel() -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
     poller_that_dies_after_the_server_looked();
+    poller_that_outlives_the_last_one();
+    file_session_after_an_abandoned_answer();
     dead_server();
     dead_reply_server();
     map_exact();
@@ -912,6 +915,155 @@ fn poller_that_dies_after_the_server_looked() {
         cap_close(c);
     }
     cap_close(ep);
+}
+
+/// Like [poll_and_die], but it exits only some time after it has been told to.
+fn poll_until_told() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(230, "the poller could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 || recv(0, &mut buf).0 < 0 {
+        fail(
+            231,
+            "the poller was not asked whether it has looked, or never told to go",
+        );
+    }
+    sleep_ms(600);
+    exit(0)
+}
+
+/// Two processes look at an endpoint and the later one dies before any client has come. A client
+/// that queues then waits for the earlier one, which is still alive, and is told when that one is
+/// gone too.
+fn poller_that_outlives_the_last_one() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(232, "no endpoint");
+    }
+    let ep = ep as u64;
+    let mut syncs = [0u64; 2];
+    for sync in syncs.iter_mut() {
+        let s = ep_create();
+        if s < 0 {
+            fail(232, "no endpoint");
+        }
+        *sync = s as u64;
+        if spawn_args("sandbox-probe", &["poll-until-told"], *sync, R_RECV) < 0 {
+            fail(233, "cannot start a poller");
+        }
+        let theirs = cap_derive(ep, R_RECV | R_GRANT);
+        if theirs < 0
+            || send(*sync, b"here", theirs as u64) != 0
+            || send(*sync, b"looked?", NO_CAP) != 0
+        {
+            fail(234, "a poller did not look");
+        }
+        cap_close(theirs as u64);
+    }
+    let [first, last] = syncs;
+    if send(last, b"go", NO_CAP) != 0 || reap() != 0 {
+        fail(235, "the last poller did not go");
+    }
+    if send(first, b"go", NO_CAP) != 0 {
+        fail(236, "the first poller did not take its order");
+    }
+    // the first poller exits while this waits
+    if send_timeout(ep, b"anybody?", NO_CAP, 8000) != EPIPE {
+        fail(
+            237,
+            "a sender was not told that everybody it could wait for died",
+        );
+    }
+    if reap() != 0 {
+        fail(238, "the first poller failed");
+    }
+    for c in [ep, first, last] {
+        cap_close(c);
+    }
+}
+
+/// The file service drops a session that sends a request while an answer is owed to it, which is
+/// what the Close of a file does when the answer before it came too late. After a reattach the
+/// session serves requests again, data included (the login service reads /etc/shadow back so).
+fn file_session_after_an_abandoned_answer() {
+    use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
+    use userland::fs::{Control, Fs};
+    const BADGE: u64 = 7;
+    let ep = ep_create();
+    if ep < 0 {
+        fail(240, "no endpoint");
+    }
+    let ep = ep as u64;
+    let service = spawn_args("vfsd", &[], ep, R_RECV | R_SEND | R_GRANT);
+    let root = cap_derive(ep, R_SEND | R_GRANT);
+    if service < 0 || root < 0 {
+        fail(241, "cannot start a file service");
+    }
+    let t0 = uptime_ms();
+    let control = loop {
+        match Control::connect(root as u64) {
+            Ok(c) => break c,
+            Err(_) if uptime_ms() < t0 + 30_000 => {}
+            Err(_) => fail(242, "the file service does not answer"),
+        }
+    };
+    if control.bind(BADGE, 0, 0, &[]).is_err() {
+        fail(243, "cannot bind a session");
+    }
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE);
+    if cap < 0 {
+        fail(243, "cannot derive the session capability");
+    }
+    let cap = cap as u64;
+    let Ok(mut fs) = Fs::connect(cap) else {
+        fail(244, "cannot open the session")
+    };
+    let text = b"stored before the answer was given up on";
+    let stored = fs
+        .open("/f", O_WRITE | O_CREATE)
+        .and_then(|f| f.write(0, text).and_then(|_| f.close()));
+    if stored.is_err() {
+        fail(245, "cannot write a file");
+    }
+    let read_back = |fs: &Fs, code: u64, what: &str| {
+        let mut buf = [0u8; 64];
+        match fs.open("/f", O_READ).and_then(|f| f.read(0, &mut buf)) {
+            Ok(n) if &buf[..n] == text => {}
+            _ => fail(code, what),
+        }
+    };
+    // with the session intact a reattach changes nothing
+    if fs.reattach().is_err() {
+        fail(246, "cannot reattach to a live session");
+    }
+    read_back(&fs, 247, "a reattached session does not read");
+    // a request whose answer is never waited for, and a Close behind it
+    for r in [Request::Stat { path: "/f" }, Request::Close { handle: 15 }] {
+        let mut m = [0u8; MAX_MSG];
+        let Ok(n) = r.encode(&mut m) else {
+            fail(248, "cannot encode a request")
+        };
+        if send_timeout(cap, &m[..n], NO_CAP, 5000) != 0 {
+            fail(248, "the file service did not take a request");
+        }
+    }
+    if fs.reattach().is_err() {
+        fail(249, "cannot reattach after the session was dropped");
+    }
+    read_back(
+        &fs,
+        250,
+        "a session that was dropped does not read after a reattach",
+    );
+    fs.close();
+    drop(control);
+    kill(service);
+    reap();
+    for c in [cap, root as u64, ep] {
+        cap_close(c);
+    }
 }
 
 fn unpriv() -> ! {
