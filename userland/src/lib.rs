@@ -159,6 +159,18 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     (r0 as i64, r1 as i64)
 }
 
+/// Raw syscall with all six arguments, returning x0.
+pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
+    let r: u64;
+    // SAFETY: svc traps into the kernel, which validates every argument. The registers a call may
+    // set besides x0 (x1 and x2) are declared as outputs.
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => _,
+             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
+    }
+    r as i64
+}
+
 pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
@@ -632,14 +644,8 @@ pub fn spawn_blob(name: &str, cap: u64, mask: u64, blob: &[u8]) -> i64 {
 
 /// Spawn with an argument pointer and length exactly as given (for tests of hostile values).
 pub fn spawn_raw(name: &str, cap: u64, mask: u64, ptr: u64, len: u64) -> i64 {
-    let r: u64;
-    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
-    // buffers and never reads them when the length is zero.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
-             in("x2") cap, in("x3") mask, in("x4") ptr, in("x5") len, options(nostack));
-    }
-    r as i64
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall6(SYS_SPAWN, [at, n, cap, mask, ptr, len])
 }
 
 /// Starts a program as the user `uid` (the kernel allows this only to a system process, and never for
@@ -676,14 +682,8 @@ pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32
 
 /// [spawn_user] with the mask word exactly as given (for tests of hostile values).
 pub fn spawn_user_raw(name: &str, cap: u64, mask_and_uid: u64, ptr: u64, len: u64) -> i64 {
-    let r: u64;
-    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
-    // buffers and never reads them when the length is zero.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN_USER, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
-             in("x2") cap, in("x3") mask_and_uid, in("x4") ptr, in("x5") len, options(nostack));
-    }
-    r as i64
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall6(SYS_SPAWN_USER, [at, n, cap, mask_and_uid, ptr, len])
 }
 
 /// Pages the caller's job holds and the job's limit (SYS_SANDBOX_INFO, selector 1).

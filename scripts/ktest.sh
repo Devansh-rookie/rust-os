@@ -371,6 +371,8 @@ echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memo
 echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+# syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
+echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"
 echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
 [ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }

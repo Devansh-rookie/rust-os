@@ -58,6 +58,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("filter-children"), _) => authority::filter_children(),
         (Some("filter-child"), _) => authority::filter_child(),
         (Some("filter-grandchild"), _) => authority::filter_grandchild(),
+        (Some("fuzz"), _) => authority::fuzz(),
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("reply-server"), _) => reply_server(),

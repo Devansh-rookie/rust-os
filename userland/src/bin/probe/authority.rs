@@ -15,6 +15,284 @@ pub fn run() {
     console_input();
     process_list();
     syscall_filters();
+    syscall_fuzz();
+}
+
+/// How long the fuzzer may take before the probe gives up on it.
+const FUZZ_MS: u64 = 20_000;
+
+/// Runs [fuzz] as an unprivileged process. That the kernel is still here afterwards is half of the
+/// test; the other half is the boot test's frame count around this whole probe.
+fn syscall_fuzz() {
+    let pid = spawn_user("sandbox-probe", &["fuzz"], NO_CAP, 0, UID);
+    if pid < 0 {
+        fail(260, "cannot start the syscall fuzzer");
+    }
+    let t0 = uptime_ms();
+    let (p, code) = loop {
+        let got = wait_timeout(FUZZ_MS.min(10_000));
+        if got.0 != ETIMEDOUT || uptime_ms() > t0 + FUZZ_MS {
+            break got;
+        }
+    };
+    // end whatever it left behind, itself included if it is stuck
+    let t1 = uptime_ms();
+    while kill_job(pid) != ESRCH {
+        if uptime_ms() > t1 + 5000 {
+            fail(261, "the syscall fuzzer's processes cannot be ended");
+        }
+        sleep_ms(10);
+    }
+    if p != pid || code != 0 {
+        uprintln!("sandbox-probe: fuzzer: wait returned {p}, status {code}");
+        fail(262, "the syscall fuzzer did not finish cleanly");
+    }
+    uprintln!(
+        "sandbox-probe: syscall fuzz OK ({FUZZ_CALLS} calls in {} ms)",
+        t1 - t0
+    );
+}
+
+/// Calls the fuzzer makes. The sequence is the same on every boot.
+const FUZZ_CALLS: u64 = 16_000;
+/// Where the fuzzer maps the one buffer it lets the kernel write to; nothing is mapped after it.
+const SCRATCH: u64 = SHM_BASE + 0x800_0000;
+const SCRATCH_PAGES: u64 = 8;
+/// Addresses it maps shared memory at on purpose, so that they can be unmapped again.
+const MAPS: u64 = SHM_BASE + 0xa00_0000;
+const MAP_SLOTS: u64 = 16;
+const MAP_STRIDE: u64 = 0x1_0000;
+
+/// xorshift64*: deterministic, and good enough to pick arguments.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 16) % n
+    }
+    fn pick(&mut self, from: &[u64]) -> u64 {
+        from[self.below(from.len() as u64) as usize]
+    }
+    /// A pointer the kernel must refuse to write through, whatever the length: unmapped, the
+    /// kernel's, or a wrap of the address space. None of them is memory of this program's own.
+    fn bad_ptr(&mut self) -> u64 {
+        self.pick(&[
+            0,
+            8,
+            0x0900_0000,
+            0x4000_0000,
+            0xffff_ffff,
+            0x1_3000_0000,
+            SCRATCH + SCRATCH_PAGES * 4096,
+            0xffff_0000_0000_0000,
+            0xffff_ff80_4008_0000,
+            0xffff_ff80_0900_0000,
+            0x0000_ffff_ffff_f000,
+            0x7fff_ffff_ffff_ffff,
+            u64::MAX - 4095,
+            u64::MAX - 4,
+        ])
+    }
+    /// An address to map or unmap something at.
+    fn address(&mut self) -> u64 {
+        match self.below(4) {
+            0 => self.bad_ptr(),
+            1 => MAPS + self.below(MAP_SLOTS) * MAP_STRIDE + self.pick(&[1, 8, 4095]),
+            _ => MAPS + self.below(MAP_SLOTS) * MAP_STRIDE,
+        }
+    }
+    /// Any argument: a handle, a length, a pointer or noise.
+    fn arg(&mut self) -> u64 {
+        match self.below(8) {
+            0 | 1 => self.below(8),
+            2 => self.below(70),
+            3 => self.pick(&[
+                15, 16, 17, 31, 32, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 65535, 65536,
+                65537, 60_000, 60_001,
+            ]),
+            4 => self.pick(&[
+                1 << 31,
+                u32::MAX as u64,
+                1 << 40,
+                1 << 52,
+                i64::MAX as u64,
+                1 << 63,
+                u64::MAX - 1,
+                u64::MAX,
+            ]),
+            5 => SCRATCH + self.below(SCRATCH_PAGES * 4096 + 1),
+            6 => self.bad_ptr(),
+            _ => self.next(),
+        }
+    }
+    /// A timeout for a call that only looks when it is given 0: that, or out of range.
+    fn timeout(&mut self) -> u64 {
+        self.pick(&[0, 0, 0, 0, 60_001, 1 << 40, u64::MAX - 1])
+    }
+    /// A timeout for a call that waits until the next tick even when it is given 0: mostly out of
+    /// range, so that the run stays short, and now and then a real (short) wait.
+    fn short_wait(&mut self) -> u64 {
+        match self.below(48) {
+            0 => 0,
+            1 => 1,
+            _ => self.pick(&[60_001, 1 << 40, u64::MAX - 1]),
+        }
+    }
+}
+
+/// Empties the capability table and the mappings, then puts one object of each kind into the first
+/// handles so that random small handles hit something.
+fn fuzz_reset() {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    for slot in 0..MAP_SLOTS {
+        shm_unmap(MAPS + slot * MAP_STRIDE);
+    }
+    let _ = ep_create();
+    let _ = pipe();
+    let _ = shm_create(2);
+    let _ = net_socket();
+    cap_derive_badged(0, R_SEND | R_GRANT, 7);
+    while wait_timeout(0).0 >= 0 {}
+}
+
+/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
+/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
+/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
+/// program's own data to write to.
+pub fn fuzz() -> ! {
+    let h = shm_create(SCRATCH_PAGES);
+    if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
+        exit(1);
+    }
+    let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    let calls: &[u64] = &[
+        SYS_WRITE,
+        SYS_YIELD,
+        SYS_GETPID,
+        SYS_UPTIME,
+        SYS_EP_CREATE,
+        SYS_SEND,
+        SYS_RECV,
+        SYS_RECV_REPLY,
+        SYS_SHM_CREATE,
+        SYS_SHM_MAP,
+        SYS_SHM_MAP_EXACT,
+        SYS_SHM_UNMAP,
+        SYS_CAP_CLOSE,
+        SYS_CAP_DERIVE,
+        SYS_WAIT,
+        SYS_SLEEP,
+        SYS_KILL,
+        SYS_KILL_JOB,
+        SYS_PS,
+        SYS_CONSOLE_READ,
+        SYS_CONSOLE_CAP,
+        SYS_NET_INFO,
+        SYS_NET_PING,
+        SYS_SANDBOX_INFO,
+        SYS_PIPE,
+        SYS_STREAM_READ,
+        SYS_STREAM_WRITE,
+        SYS_FILTER,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_BIND,
+        SYS_LISTEN,
+        SYS_ACCEPT,
+        SYS_SOCK_SEND,
+        SYS_SOCK_RECV,
+        SYS_SHUTDOWN,
+        SYS_RESOLVE,
+        SYS_GETRANDOM,
+        SYS_BLK_OPEN,
+        SYS_BLK_READ,
+        SYS_BLK_WRITE,
+        SYS_BLK_FLUSH,
+    ];
+    let spawns = [
+        SYS_SPAWN,
+        SYS_SPAWN_CAPS,
+        SYS_SPAWN_USER,
+        SYS_SPAWN_CAPS_USER,
+    ];
+    for i in 0..FUZZ_CALLS {
+        if i % 256 == 0 {
+            fuzz_reset();
+        }
+        let mut n = match rng.below(16) {
+            0 => rng.below(72),
+            1 => rng.next(),
+            2 => rng.pick(&[0, 63, 64, 9999, 1 << 32, 1 << 32 | 2, 1 << 63, u64::MAX]),
+            _ => calls[rng.below(calls.len() as u64) as usize],
+        };
+        // starting a process is slow and a refusal is logged, so it is tried now and then
+        if i % 512 == 17 {
+            n = rng.pick(&spawns);
+        } else if spawns.contains(&n) || n == SYS_EXIT {
+            n = SYS_GETPID;
+        }
+        let mut a = [
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+        ];
+        match n {
+            // nothing readable, so nothing reaches the console
+            SYS_WRITE => a[1] = rng.bad_ptr(),
+            SYS_SEND => a[4] = rng.short_wait(),
+            SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
+            SYS_WAIT => a[0] = rng.timeout(),
+            SYS_SLEEP => a[0] = rng.short_wait(),
+            SYS_CONSOLE_READ => a[2] = rng.short_wait(),
+            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_SEND | SYS_SOCK_RECV => {
+                a[3] = rng.timeout()
+            }
+            SYS_ACCEPT => a[1] = rng.timeout(),
+            SYS_CONNECT => {
+                // only ever towards this machine
+                a[1] = rng.pick(&[0x7f00_0001, 1 << 32, u64::MAX]);
+                a[3] = rng.timeout();
+            }
+            // no name to look up and no host to ping: those would leave the machine
+            SYS_RESOLVE => a[0] = rng.bad_ptr(),
+            SYS_NET_PING => a[1] = rng.pick(&[0, 10_001, u64::MAX]),
+            // output capabilities for the console are not made: the noise would reach the log
+            SYS_CONSOLE_CAP if a[0] == 1 => a[0] = 2,
+            SYS_FILTER => a[0] = u64::MAX,
+            SYS_SHM_MAP | SYS_SHM_MAP_EXACT => a[1] = rng.address(),
+            SYS_SHM_UNMAP => a[0] = rng.address(),
+            SYS_SPAWN | SYS_SPAWN_CAPS | SYS_SPAWN_USER | SYS_SPAWN_CAPS_USER => {
+                // a name that exists: a utility started without its header exits at once, silently.
+                // The kernel only reads it.
+                a[0] = b"true".as_ptr() as u64;
+                a[1] = rng.pick(&[4, 4, 4, 3, 65]);
+                if rng.below(2) == 0 {
+                    match n {
+                        SYS_SPAWN | SYS_SPAWN_USER => (a[2], a[5]) = (NO_CAP, 0),
+                        _ => (a[3], a[5]) = (0, 0),
+                    }
+                }
+            }
+            _ => {}
+        }
+        // the pointers in `a` that the kernel may write through are invalid or inside the scratch
+        // mapping, which holds no Rust value
+        syscall6(n, a);
+    }
+    fuzz_reset();
+    // the process and the calls it lives on still work
+    exit(u64::from(getpid() == 0 || ep_create() < 0))
 }
 
 /// The pids the calling process is shown by SYS_PS.
