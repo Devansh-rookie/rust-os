@@ -462,12 +462,17 @@ pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
         if geo.read_only {
             return Err(ClaimError::ReadOnly);
         }
-        let cur = OWNER.load(Ordering::Acquire);
-        if cur != NO_OWNER && cur != u64::from(id) && alive(cur as u32) {
-            return Err(ClaimError::Busy);
+        // compare-and-swap: two CPUs may both find the previous holder dead, only one may take over
+        let mut cur = OWNER.load(Ordering::Acquire);
+        loop {
+            if cur != NO_OWNER && cur != u64::from(id) && alive(cur as u32) {
+                return Err(ClaimError::Busy);
+            }
+            match OWNER.compare_exchange(cur, u64::from(id), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(geo.capacity_sectors / blkdev::SECTORS_PER_BLOCK),
+                Err(now) => cur = now,
+            }
         }
-        OWNER.store(u64::from(id), Ordering::Release);
-        Ok(geo.capacity_sectors / blkdev::SECTORS_PER_BLOCK)
     })
 }
 
