@@ -234,6 +234,20 @@ fn errors() {
     for &h in &held[..n] {
         cap_close(h);
     }
+    // closed sockets are free for the next caller at once, not after the next timer tick
+    let r = net_socket();
+    check(r >= 0, "no socket right after closing a full table of them");
+    cap_close(r as u64);
+    // and so are connections closed at both ends, however fast they come and go
+    for _ in 0..12 {
+        let c2 = net_socket();
+        check(c2 >= 0, "no socket right after closing connections");
+        expect("connect again", sock_connect(c2 as u64, LO, 7004, 5000), 0);
+        let s2 = sock_accept(ln, 2000).0;
+        check(s2 >= 0, "accept again");
+        cap_close(c2 as u64);
+        cap_close(s2 as u64);
+    }
     // kept for the ratchet test below
     SAVED.set(c, s, ln);
 }

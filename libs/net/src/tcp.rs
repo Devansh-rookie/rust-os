@@ -550,10 +550,16 @@ impl Tcp {
             return Some(i);
         }
         // the table is full: the oldest TIME-WAIT connection makes room (its only purpose is to
-        // absorb stray segments of the old connection; losing it risks that, not correctness here)
-        let victim = (0..MAX_SOCKETS)
-            .filter(|&i| self.socks[i].state == State::TimeWait && self.socks[i].orphan)
-            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))?;
+        // absorb stray segments of the old connection; losing it risks that, not correctness here),
+        // and failing that a closed connection in FIN-WAIT-2: everything it sent has been
+        // acknowledged, it only waits for a peer that may never close
+        let socks = &self.socks;
+        let orphans = |state: State| {
+            (0..MAX_SOCKETS).filter(move |&i| socks[i].state == state && socks[i].orphan)
+        };
+        let victim = orphans(State::TimeWait)
+            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))
+            .or_else(|| orphans(State::FinWait2).min_by_key(|&i| self.socks[i].orphan_until))?;
         self.stats.time_wait_evicted = self.stats.time_wait_evicted.wrapping_add(1);
         self.free(victim);
         Some(victim)
@@ -2130,6 +2136,31 @@ mod tests {
         s.ssthresh = 1;
         ack(&mut t, 1050);
         assert!(t.socks[0].cwnd <= 65535 << wire::MAX_WSCALE);
+    }
+
+    #[test]
+    fn a_full_table_gives_up_an_orphan_that_only_waits_for_the_peer_to_close() {
+        let mut t = engine();
+        for _ in 0..MAX_SOCKETS {
+            t.open().unwrap();
+        }
+        assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
+        // not one that still has data or a FIN to deliver
+        t.socks[2].state = State::FinWait1;
+        t.socks[2].orphan = true;
+        // and not one somebody still holds
+        t.socks[3].state = State::FinWait2;
+        assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
+        t.socks[5].state = State::FinWait2;
+        t.socks[5].orphan = true;
+        assert_eq!(t.open().unwrap().slot, 5);
+        // TIME-WAIT goes first
+        t.socks[6].state = State::FinWait2;
+        t.socks[6].orphan = true;
+        t.socks[7].state = State::TimeWait;
+        t.socks[7].orphan = true;
+        t.socks[7].tw_until = Some(u64::MAX);
+        assert_eq!(t.open().unwrap().slot, 7);
     }
 
     #[test]
