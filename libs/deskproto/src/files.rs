@@ -51,6 +51,10 @@ pub trait UserFs {
 /// How many names are tried for a temporary file in the home directory.
 const MAX_ASIDE: u32 = 100;
 
+fn aside_name(home: &str, n: u32) -> String {
+    format!("{}/.save~{n:02}", home.trim_end_matches('/'))
+}
+
 /// The temporary file of a save in progress.
 struct Aside {
     /// The name it was asked for under.
@@ -74,6 +78,8 @@ pub struct Files {
     uid: u32,
     loading: Option<Loading>,
     aside: Option<Aside>,
+    /// What earlier sessions left of their saves has been cleared away.
+    swept: bool,
 }
 
 impl Files {
@@ -83,6 +89,7 @@ impl Files {
             uid,
             loading: None,
             aside: None,
+            swept: false,
         }
     }
 
@@ -227,8 +234,12 @@ impl Files {
         if !self.private(fs, &self.home) {
             return Err(EACCES);
         }
+        if !self.swept {
+            self.sweep(fs);
+            self.swept = true;
+        }
         for n in 0..MAX_ASIDE {
-            let real = format!("{}/.save~{n:02}", self.home.trim_end_matches('/'));
+            let real = aside_name(&self.home, n);
             match fs.create(&real) {
                 Ok(()) => {
                     let file = fs.ident(&real).inspect_err(|_| {
@@ -246,6 +257,19 @@ impl Files {
             }
         }
         Err(EEXIST)
+    }
+
+    /// Removes the temporary files of saves that were cut off, which would otherwise use up the
+    /// names for good. Called before the session's first save, when none of them can be its own.
+    fn sweep<F: UserFs>(&self, fs: &mut F) {
+        for n in 0..MAX_ASIDE {
+            let name = aside_name(&self.home, n);
+            if fs.ident(&name).is_ok_and(|f| f.uid == self.uid)
+                && matches!(fs.stat(&name), Ok((_, false, _)))
+            {
+                let _ = fs.unlink(&name);
+            }
+        }
     }
 
     /// Gives the finished file `from` the name `to`, and says which file `to` is then. Until the

@@ -801,3 +801,27 @@ fn a_save_without_its_temporary_file_reaches_nothing() {
     refused(&mut d);
     assert_eq!(d.look("/home/alice/.save~00").0, "other");
 }
+
+#[test]
+fn what_earlier_sessions_left_behind_is_cleared_away() {
+    let mut d = Desk::new();
+    for n in 0..100 {
+        match n {
+            5 => d.fs.mkdir("/home/alice/.save~05").unwrap(),
+            7 => d.file("/home/alice/.save~07", "not hers", BOB, 0o644),
+            _ => d.fs.create(&format!("/home/alice/.save~{n:02}")).unwrap(),
+        }
+    }
+    d.file(
+        "/home/alice/.save~notes",
+        "a name of another kind",
+        (1000, 100),
+        0o600,
+    );
+    d.sign_in_again();
+    assert_eq!(d.save("/home/alice/fresh", "text", true), FsRep::Done);
+    let mut names = d.names("/home/alice");
+    names.sort();
+    assert_eq!(names, [".save~05", ".save~07", ".save~notes", "fresh"]);
+    assert_eq!(d.look("/home/alice/.save~07").0, "not hers");
+}
