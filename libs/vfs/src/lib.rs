@@ -81,6 +81,28 @@ fn entry_cost(name: &str) -> usize {
     ENTRY_COST + name.len()
 }
 
+/// The first uid of people (and, further up, of sandboxed applications). What these own is limited
+/// per owner and, all of them together, short of the whole filesystem; owners below this are the
+/// system and are limited only by the totals.
+pub const FIRST_USER_UID: u32 = 1000;
+
+/// Of a limit on the whole filesystem, how much one user may take.
+fn owner_share(limit: usize) -> usize {
+    limit / 8 * 3
+}
+/// Of a limit on the whole filesystem, how much all users may take together: the rest is headroom
+/// for system files.
+fn users_share(limit: usize) -> usize {
+    limit - limit / 8
+}
+
+/// What an owner is charged for: contents, and nodes and names.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Usage {
+    bytes: usize,
+    metadata: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     File(Vec<u8>),
@@ -138,6 +160,10 @@ pub struct Vfs {
     /// and hard links hold memory without holding contents.
     pub metadata_capacity: usize,
     metadata: usize,
+    /// What each user (uid from [FIRST_USER_UID]) is charged of `used` and `metadata`, and all of
+    /// them together. A node, its contents and the names it has are charged to its owner.
+    owners: BTreeMap<u32, Usage>,
+    users: Usage,
     /// Count of modifications to the tree, and of those the ones to directory entries.
     changes: u64,
     name_changes: u64,
@@ -249,6 +275,8 @@ impl Vfs {
             used: 0,
             metadata_capacity: DEFAULT_CAPACITY,
             metadata: 0,
+            owners: BTreeMap::new(),
+            users: Usage::default(),
             changes: 0,
             name_changes: 0,
             pins: BTreeMap::new(),
@@ -393,6 +421,13 @@ impl Vfs {
         self.used
     }
 
+    /// What user `uid` is charged: (bytes of contents, bytes for nodes and names). Always zero
+    /// for owners below [FIRST_USER_UID], which have no limits of their own.
+    pub fn owner_usage(&self, uid: u32) -> (usize, usize) {
+        let u = self.owners.get(&uid).copied().unwrap_or_default();
+        (u.bytes, u.metadata)
+    }
+
     /// What the nodes and names of the tree are charged: a fixed cost per node (the root is free)
     /// and per directory entry, plus the length of each name. Limited by
     /// [Vfs::metadata_capacity]; contents are counted separately by [Vfs::used_bytes].
@@ -476,10 +511,26 @@ impl Vfs {
         subdirs.resize(n, 0u32);
         let mut used = 0usize;
         let mut metadata = 0usize;
+        let mut owners: BTreeMap<u32, Usage> = BTreeMap::new();
+        let mut users = Usage::default();
+        let mut owed = |uid: u32, bytes: usize, cost: usize| {
+            if uid >= FIRST_USER_UID {
+                for u in [owners.entry(uid).or_default(), &mut users] {
+                    u.bytes = u.bytes.saturating_add(bytes);
+                    u.metadata = u.metadata.saturating_add(cost);
+                }
+            }
+        };
         for (i, slot) in nodes.iter().enumerate() {
             let Some(node) = slot else { continue };
             if i != 0 {
                 metadata = metadata.saturating_add(inode_cost(&node.kind));
+                owed(node.uid, 0, inode_cost(&node.kind));
+            }
+            if let Kind::File(d) = &node.kind {
+                owed(node.uid, d.len(), 0);
+            } else if let Kind::Symlink(t) = &node.kind {
+                owed(node.uid, t.len(), 0);
             }
             if node.mode > 0o7777 {
                 return bad(i, "mode has bits above 0o7777");
@@ -514,6 +565,7 @@ impl Vfs {
                             return bad(i, "entry names a free or missing slot");
                         };
                         names[child] += 1;
+                        owed(c.uid, 0, entry_cost(name));
                         if let Kind::Dir { parent: cp, .. } = &c.kind {
                             if *cp != i {
                                 return bad(child, "directory parent does not match its name");
@@ -578,6 +630,8 @@ impl Vfs {
             used,
             metadata_capacity: capacity,
             metadata,
+            owners,
+            users,
             changes: 0,
             name_changes: 0,
             pins: BTreeMap::new(),
@@ -934,7 +988,16 @@ impl Vfs {
         Ok(())
     }
 
-    fn insert(&mut self, parent: Ino, name: &str, kind: Kind, mode: u16) -> Res<Ino> {
+    /// Adds a node named `name` to `parent`, owned by `owner` (uid, gid), by default the
+    /// credential's user and group and without one root.
+    fn insert(
+        &mut self,
+        parent: Ino,
+        name: &str,
+        kind: Kind,
+        mode: u16,
+        owner: Option<(u32, u32)>,
+    ) -> Res<Ino> {
         if self.entries(parent)?.contains_key(name) {
             return Err(Errno::Exist);
         }
@@ -945,10 +1008,9 @@ impl Vfs {
             Kind::Symlink(t) => t.len(),
             _ => 0,
         };
-        let cost = inode_cost(&kind) + entry_cost(name);
-        self.check_metadata(cost)?;
-        self.reserve(size)?;
-        self.metadata += cost;
+        let owner = owner.or(self.cred.map(|c| (c.uid(), c.gid())));
+        let (uid, gid) = owner.unwrap_or((0, 0));
+        self.charge(uid, size, inode_cost(&kind) + entry_cost(name))?;
         let kind = if is_dir {
             Kind::Dir {
                 entries: BTreeMap::new(),
@@ -958,11 +1020,10 @@ impl Vfs {
             kind
         };
         let ino = self.alloc(kind, mode);
-        if let Some(c) = &self.cred {
-            let (u, g) = (c.uid(), c.gid());
+        if owner.is_some() {
             let n = self.node_mut(ino)?;
-            n.uid = u;
-            n.gid = g;
+            n.uid = uid;
+            n.gid = gid;
         }
         self.entries_mut(parent)?.insert(name.to_string(), ino);
         let now = self.now;
@@ -974,41 +1035,76 @@ impl Vfs {
         Ok(ino)
     }
 
-    fn reserve(&mut self, extra: usize) -> Res<()> {
+    /// Whether `uid` can be charged `bytes` more of contents and `cost` more for nodes and names.
+    /// A restored tree may already be over a limit: that refuses growth only.
+    fn check_room(&self, uid: u32, bytes: usize, cost: usize) -> Res<()> {
         // checked: a huge length request must be NoSpace, not an overflow
-        match self.used.checked_add(extra) {
-            Some(total) if total <= self.capacity => self.used = total,
-            _ => return Err(Errno::NoSpace),
+        let fits = |now: usize, extra: usize, limit: usize| {
+            extra == 0 || now.checked_add(extra).is_some_and(|total| total <= limit)
+        };
+        let mut ok = fits(self.used, bytes, self.capacity)
+            && fits(self.metadata, cost, self.metadata_capacity);
+        if uid >= FIRST_USER_UID {
+            let own = self.owners.get(&uid).copied().unwrap_or_default();
+            ok = ok
+                && fits(own.bytes, bytes, owner_share(self.capacity))
+                && fits(own.metadata, cost, owner_share(self.metadata_capacity))
+                && fits(self.users.bytes, bytes, users_share(self.capacity))
+                && fits(
+                    self.users.metadata,
+                    cost,
+                    users_share(self.metadata_capacity),
+                );
         }
+        if ok { Ok(()) } else { Err(Errno::NoSpace) }
+    }
+
+    /// Charges `uid` without asking whether it fits.
+    fn book(&mut self, uid: u32, bytes: usize, cost: usize) {
+        self.used += bytes;
+        self.metadata += cost;
+        if uid >= FIRST_USER_UID {
+            let own = self.owners.entry(uid).or_default();
+            own.bytes += bytes;
+            own.metadata += cost;
+            self.users.bytes += bytes;
+            self.users.metadata += cost;
+        }
+    }
+
+    fn charge(&mut self, uid: u32, bytes: usize, cost: usize) -> Res<()> {
+        self.check_room(uid, bytes, cost)?;
+        self.book(uid, bytes, cost);
         Ok(())
     }
-    fn release(&mut self, n: usize) {
-        self.used = self.used.saturating_sub(n);
-    }
 
-    /// Whether `extra` more bytes of nodes and names fit. A restored tree may already be over the
-    /// limit: that refuses growth only.
-    fn check_metadata(&self, extra: usize) -> Res<()> {
-        match self.metadata.checked_add(extra) {
-            Some(total) if extra == 0 || total <= self.metadata_capacity => Ok(()),
-            _ => Err(Errno::NoSpace),
+    /// Gives back what `uid` was charged.
+    fn release(&mut self, uid: u32, bytes: usize, cost: usize) {
+        self.used = self.used.saturating_sub(bytes);
+        self.metadata = self.metadata.saturating_sub(cost);
+        if let Some(own) = self.owners.get_mut(&uid) {
+            own.bytes = own.bytes.saturating_sub(bytes);
+            own.metadata = own.metadata.saturating_sub(cost);
+            if *own == Usage::default() {
+                self.owners.remove(&uid);
+            }
+            self.users.bytes = self.users.bytes.saturating_sub(bytes);
+            self.users.metadata = self.users.metadata.saturating_sub(cost);
         }
     }
-    fn release_metadata(&mut self, n: usize) {
-        self.metadata = self.metadata.saturating_sub(n);
-    }
 
-    /// Makes room for a file of `new_len` bytes that is `old` bytes now: charges the quota for
-    /// growth and reserves the memory, so the change that follows cannot fail.
+    /// Makes room for a file of `new_len` bytes that is `old` bytes now: charges its owner for
+    /// the growth and reserves the memory, so the change that follows cannot fail.
     fn prepare_len(&mut self, ino: Ino, old: usize, new_len: usize) -> Res<()> {
         if new_len <= old {
             return Ok(());
         }
-        self.reserve(new_len - old)?;
+        let uid = self.node(ino)?.uid;
+        self.charge(uid, new_len - old, 0)?;
         if let Kind::File(d) = &mut self.node_mut(ino)?.kind
             && d.try_reserve(new_len - d.len()).is_err()
         {
-            self.release(new_len - old);
+            self.release(uid, new_len - old, 0);
             return Err(Errno::NoSpace);
         }
         Ok(())
@@ -1024,7 +1120,26 @@ impl Vfs {
                 parent: p,
             },
             mode,
+            None,
         )
+    }
+
+    /// mkdir with the new directory owned by `uid` and `gid` from the start, and charged to
+    /// them: for services that check permissions themselves and create on a user's behalf.
+    pub fn mkdir_owned(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Res<Ino> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        let kind = Kind::Dir {
+            entries: BTreeMap::new(),
+            parent: p,
+        };
+        self.insert(p, &name, kind, mode, Some((uid, gid)))
     }
 
     /// mkdir -p: creates missing parents, succeeds if the directory exists.
@@ -1049,16 +1164,46 @@ impl Vfs {
 
     pub fn create_file(&mut self, cwd: &str, path: &str, mode: u16) -> Res<Ino> {
         let (p, name) = self.split_parent(cwd, path)?;
-        self.insert(p, &name, Kind::File(Vec::new()), mode)
+        self.insert(p, &name, Kind::File(Vec::new()), mode, None)
     }
 
-    /// Writes (or appends) a file, creating it when missing.
+    /// create_file with the new file owned by `uid` and `gid` from the start, and charged to
+    /// them (see [Vfs::mkdir_owned]).
+    pub fn create_file_owned(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Res<Ino> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        self.insert(p, &name, Kind::File(Vec::new()), mode, Some((uid, gid)))
+    }
+
+    /// Writes (or appends) a file, creating it when missing. A write that fails leaves nothing
+    /// behind: not the new contents, and not a file it would have created.
     pub fn write_file(&mut self, cwd: &str, path: &str, data: &[u8], append: bool) -> Res<()> {
-        let ino = match self.resolve(cwd, path, true) {
-            Ok(i) => i,
-            Err(Errno::NoEnt) => self.create_file(cwd, path, 0o644)?,
-            Err(e) => return Err(e),
-        };
+        match self.resolve(cwd, path, true) {
+            Ok(i) => self.write_ino(i, data, append),
+            Err(Errno::NoEnt) => {
+                let (p, name) = self.split_parent(cwd, path)?;
+                let ino = self.insert(p, &name, Kind::File(Vec::new()), 0o644, None)?;
+                self.write_ino(ino, data, append).inspect_err(|_| {
+                    // taking back our own entry: no permission is asked for that
+                    if let Ok(entries) = self.entries_mut(p) {
+                        entries.remove(&name);
+                    }
+                    let uid = self.node(ino).map_or(0, |n| n.uid);
+                    self.release(uid, 0, entry_cost(&name));
+                    self.drop_node(ino);
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_ino(&mut self, ino: Ino, data: &[u8], append: bool) -> Res<()> {
         let now = self.now;
         self.need(ino, Access::W)?;
         let (old, new_len) = match &self.node(ino)?.kind {
@@ -1076,7 +1221,7 @@ impl Vfs {
         if new_len > old {
             self.prepare_len(ino, old, new_len)?;
         } else {
-            self.release(old - new_len);
+            self.release(self.node(ino)?.uid, old - new_len, 0);
         }
         let n = self.node_mut(ino)?;
         if let Kind::File(d) = &mut n.kind {
@@ -1113,7 +1258,7 @@ impl Vfs {
         if len > old {
             self.prepare_len(ino, old, len)?;
         } else {
-            self.release(old - len);
+            self.release(self.node(ino)?.uid, old - len, 0);
         }
         let now = self.now;
         let n = self.node_mut(ino)?;
@@ -1144,7 +1289,7 @@ impl Vfs {
 
     pub fn symlink(&mut self, target: &str, cwd: &str, path: &str) -> Res<()> {
         let (p, name) = self.split_parent(cwd, path)?;
-        self.insert(p, &name, Kind::Symlink(target.to_string()), 0o777)
+        self.insert(p, &name, Kind::Symlink(target.to_string()), 0o777, None)
             .map(|_| ())
     }
 
@@ -1179,9 +1324,7 @@ impl Vfs {
             return Err(Errno::Exist);
         }
         self.need_dir_write(p)?;
-        let cost = entry_cost(&name);
-        self.check_metadata(cost)?;
-        self.metadata += cost;
+        self.charge(src_uid, 0, entry_cost(&name))?;
         self.entries_mut(p)?.insert(name, src);
         self.node_mut(src)?.nlink += 1;
         Ok(())
@@ -1209,8 +1352,7 @@ impl Vfs {
         };
         self.changes += 1;
         self.free.push(ino);
-        self.release(size);
-        self.release_metadata(inode_cost(&n.kind));
+        self.release(n.uid, size, inode_cost(&n.kind));
     }
 
     /// Marks an inode as open: it is not freed while pinned, even after its last name is removed.
@@ -1250,7 +1392,7 @@ impl Vfs {
         if len > old {
             self.prepare_len(ino, old, len)?;
         } else {
-            self.release(old - len);
+            self.release(self.node(ino)?.uid, old - len, 0);
         }
         let now = self.now;
         let n = self.node_mut(ino)?;
@@ -1315,7 +1457,7 @@ impl Vfs {
         }
         self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
-        self.release_metadata(entry_cost(&name));
+        self.release(self.node(ino)?.uid, 0, entry_cost(&name));
         let now = self.now;
         self.node_mut(p)?.mtime = now;
         self.drop_node(ino);
@@ -1334,7 +1476,7 @@ impl Vfs {
         }
         self.need_may_remove(p, ino)?;
         self.entries_mut(p)?.remove(&name);
-        self.release_metadata(entry_cost(&name));
+        self.release(self.node(ino)?.uid, 0, entry_cost(&name));
         let now = self.now;
         let pn = self.node_mut(p)?;
         pn.nlink = pn.nlink.saturating_sub(1);
@@ -1371,12 +1513,14 @@ impl Vfs {
                 }
             }
         }
-        let mut freed = entry_cost(&fname);
+        let owner = self.node(ino)?.uid;
+        // what a longer name costs the owner on top
+        let growth = entry_cost(&tname).saturating_sub(entry_cost(&fname));
         if let Some(&existing) = self.entries(tp)?.get(&tname) {
             if existing == ino {
                 return Ok(());
             }
-            freed += entry_cost(&tname);
+            let ex_owner = self.node(existing)?.uid;
             let ex_dir = matches!(self.node(existing)?.kind, Kind::Dir { .. });
             if ex_dir && self.pins.contains_key(&existing) {
                 return Err(Errno::Perm); // the root of a confinement is not replaced
@@ -1387,9 +1531,13 @@ impl Vfs {
                 (true, true) if !self.entries(existing)?.is_empty() => return Err(Errno::NotEmpty),
                 _ => {}
             }
+            // replacing an entry frees at least as much as it adds, unless the space it frees is
+            // somebody else's
+            if ex_owner != owner {
+                self.check_room(owner, 0, growth)?;
+            }
             self.entries_mut(tp)?.remove(&tname);
-            self.release_metadata(entry_cost(&tname));
-            freed -= entry_cost(&tname);
+            self.release(ex_owner, 0, entry_cost(&tname));
             if ex_dir {
                 let t = self.node_mut(tp)?;
                 t.nlink = t.nlink.saturating_sub(1);
@@ -1397,10 +1545,10 @@ impl Vfs {
             self.drop_node(existing);
         } else {
             // a longer name is growth; checked before anything has changed
-            self.check_metadata(entry_cost(&tname).saturating_sub(freed))?;
+            self.check_room(owner, 0, growth)?;
         }
-        self.release_metadata(freed);
-        self.metadata += entry_cost(&tname);
+        self.release(owner, 0, entry_cost(&fname));
+        self.book(owner, 0, entry_cost(&tname));
         self.entries_mut(fp)?.remove(&fname);
         self.entries_mut(tp)?.insert(tname, ino);
         if is_dir {
@@ -1440,16 +1588,9 @@ impl Vfs {
         if self.scope.is_some() {
             return Err(Errno::Perm);
         }
-        let now = self.now;
-        let n = self.node_mut(ino)?;
-        if let Some(u) = uid {
-            n.uid = u;
-        }
-        if let Some(g) = gid {
-            n.gid = g;
-        }
-        n.ctime = now;
-        Ok(())
+        let n = self.node(ino)?;
+        let (u, g) = (uid.unwrap_or(n.uid), gid.unwrap_or(n.gid));
+        self.set_owner(ino, u, g)
     }
 
     fn meta(&self, ino: Ino) -> Res<Meta> {
@@ -1469,11 +1610,37 @@ impl Vfs {
 
     /// Sets owner and group without any check (the creator of a new node, trusted setup code).
     pub fn set_owner(&mut self, ino: Ino, uid: u32, gid: u32) -> Res<()> {
+        let old = self.node(ino)?.uid;
+        if old != uid {
+            self.move_charges(ino, old, uid)?;
+        }
         let now = self.now;
         let n = self.node_mut(ino)?;
         n.uid = uid;
         n.gid = gid;
         n.ctime = now;
+        Ok(())
+    }
+
+    /// Moves what a node, its contents and its names are charged from one owner to another. Only
+    /// root and trusted code change owners, so this is not refused for lack of room.
+    fn move_charges(&mut self, ino: Ino, from: u32, to: u32) -> Res<()> {
+        let n = self.node(ino)?;
+        let bytes = match &n.kind {
+            Kind::File(d) => d.len(),
+            Kind::Symlink(t) => t.len(),
+            Kind::Dir { .. } => 0,
+        };
+        let mut cost = if ino == 0 { 0 } else { inode_cost(&n.kind) };
+        for node in self.nodes.iter().flatten() {
+            if let Kind::Dir { entries, .. } = &node.kind {
+                for (name, _) in entries.iter().filter(|(_, i)| **i == ino) {
+                    cost += entry_cost(name);
+                }
+            }
+        }
+        self.release(from, bytes, cost);
+        self.book(to, bytes, cost);
         Ok(())
     }
 

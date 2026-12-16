@@ -656,12 +656,9 @@ impl Server {
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
-                let ino = self
-                    .vfs
-                    .mkdir("/", self.path_arg(slot, path)?, 0o755)
-                    .map_err(fail)?;
+                let path = self.path_arg(slot, path)?;
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
+                    .mkdir_owned("/", path, 0o755, cred.uid(), cred.gid())
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
@@ -802,11 +799,9 @@ impl Server {
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;
                 let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
-                let ino = self.vfs.create_file("/", path, mode).map_err(fail)?;
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
-                    .map_err(fail)?;
-                ino
+                    .create_file_owned("/", path, mode, cred.uid(), cred.gid())
+                    .map_err(fail)?
             }
             Err(e) => return Err(fail(e)),
         };
