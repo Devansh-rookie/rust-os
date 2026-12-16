@@ -228,6 +228,10 @@ fn nothing_is_read_back_from_the_descriptor_table_or_the_available_ring() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "goes round the 16-bit indices: half an hour when interpreted"
+)]
 fn the_indices_wrap_with_one_descriptor() {
     let mut t = Rig::<1>::new();
     for i in 0..70_000u32 {
@@ -241,6 +245,10 @@ fn the_indices_wrap_with_one_descriptor() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "goes round the 16-bit indices: half an hour when interpreted"
+)]
 fn the_indices_wrap_with_chains_in_flight() {
     let mut t = Rig::<8>::new();
     for i in 0..30_000u32 {
@@ -265,6 +273,10 @@ fn the_indices_wrap_with_chains_in_flight() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "goes round the 16-bit indices: half an hour when interpreted"
+)]
 fn a_full_batch_across_the_wrap_is_not_mistaken_for_an_empty_ring() {
     let mut t = Rig::<64>::new();
     for i in 0..65_530u32 {
