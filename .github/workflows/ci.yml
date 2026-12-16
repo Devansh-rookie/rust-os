@@ -33,11 +33,24 @@ jobs:
       - run: cargo +stable test --workspace --exclude kernel
   # There is no older supported compiler: 1.95 and older fail to build the workspace, so the pinned toolchain is the
   # minimum and rust-toolchain.toml is the single place that names it.
+  # Undefined-behaviour check over the host-testable crates whose tests finish quickly under Miri (about 3 minutes
+  # in total). The others take minutes to hours each when interpreted and stay on the native run in `check`.
+  # Leaks are ignored: several tests Box::leak their buffers on purpose.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with: { components: "miri,rust-src" }
+      - name: Host tests under Miri
+        env: { MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-ignore-leaks" }
+        run: cargo +nightly miri test -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver
   # Boot tests: image profile x which virtio devices are present. A missing device is a named variant with
   # the kernel's explicit SKIPPED line, never a silent skip; a missing host tool fails the job.
+  # No `needs: check`: a lint failure must not hide whether the OS still boots.
   boot:
     runs-on: ubuntu-latest
-    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +73,6 @@ jobs:
         run: KTEST_PROFILE=${{ matrix.profile }} KTEST_SMP=4 sh scripts/ktest.sh
   faults:
     runs-on: ubuntu-latest
-    needs: check
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
