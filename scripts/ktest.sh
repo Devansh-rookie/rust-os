@@ -104,7 +104,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -131,7 +131,8 @@ feed() { printf "$1" >&3; }
 
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
-  await "login: " && feed 'ghost\n'
+  # counted from power-on: every boot self-test runs before the prompt
+  await "login: " 150 && feed 'ghost\n'
   await "Password: " && feed 'nosuchpassword\n'
   await "Login incorrect" 90
   for pw in wrongone wrongtwo wrongthree wrongfour; do
