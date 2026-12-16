@@ -34,12 +34,10 @@ const TIMEOUT_MS: u64 = 10_000;
 const STALE_WAIT_MS: u64 = 1_000;
 
 /// Gives up the CPU until the next timer tick. Whatever runs meanwhile (the idle thread, if nothing
-/// else) has interrupts enabled, also when the caller has them masked.
+/// else) has interrupts enabled, also when the caller has them masked. A killed caller sleeps too:
+/// it has to see its request through before it can die.
 fn sleep_tick() {
-    crate::sched::without_irq(|| {
-        crate::sched::set_blocked(Some(crate::irq::ticks() + 1));
-        crate::sched::block();
-    })
+    crate::sched::sleep_tick_uninterruptible();
 }
 
 const DESC_NEXT: u16 = 1;

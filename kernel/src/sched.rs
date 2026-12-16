@@ -1075,6 +1075,21 @@ pub fn set_blocked(deadline: Option<u64>) {
     })
 }
 
+/// Sleeps until the next timer tick, also when the calling thread has been killed. For waits that
+/// must run to completion before the thread may die, such as a disk request already handed to the
+/// device: [set_blocked] leaves a killed thread running, which would turn such a wait into a spin
+/// with interrupts masked. The caller bounds the wait itself.
+pub fn sleep_tick_uninterruptible() {
+    without_irq(|| {
+        {
+            let mut s = SCHED.lock();
+            let c = s.current();
+            s.threads[c].state = State::Sleeping(crate::irq::ticks() + 1);
+        }
+        schedule();
+    })
+}
+
 /// Records that the calling thread receives on `ep`, so the endpoint is told when it exits.
 pub fn note_serving(ep: &Arc<Mutex<crate::ipc::Endpoint>>) {
     with_current(|t| {
