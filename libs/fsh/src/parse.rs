@@ -114,7 +114,7 @@ fn take_group(chars: &[char], mut i: usize, out: &mut String) -> Result<usize, S
 }
 
 /// strict: constructs a host cannot honour are errors instead of being approximated (a lone `&`
-/// becomes `;` and `>&2` becomes plain stdout in the lenient mode used by the in-kernel terminal).
+/// becomes `;` and `>&2` becomes plain stdout in the lenient mode).
 fn tokenize(src: &str, strict: bool) -> Result<Vec<Tok>, String> {
     let chars: Vec<char> = src.chars().collect();
     let mut toks = Vec::new();
