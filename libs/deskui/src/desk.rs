@@ -3,7 +3,7 @@
 use crate::clock::Wall;
 use crate::gx::Gx;
 use crate::layout::{R, UserItem, contains, grow, union};
-use crate::login::{Field, Login, Notice, Pending};
+use crate::login::{Asked, Field, Login, Notice, Pending, Secret};
 use crate::paint::{monitor_bars, monitor_rows, monitor_strips};
 use crate::term::TermBuf;
 use crate::theme::*;
@@ -133,12 +133,35 @@ pub enum Event {
         name: String,
         cred: Cred,
     },
+    /// A name and password to check (only after [`Desk::set_remote_auth`]); the answer goes to
+    /// [`Desk::auth_result`]. `unlock` means the attempt is made on the lock screen: the session
+    /// exists already.
+    Authenticate {
+        name: String,
+        password: Secret,
+        unlock: bool,
+    },
+    /// The system's first password was chosen (only after [`Desk::set_remote_auth`]); the answer
+    /// goes to [`Desk::setup_result`].
+    SetPassword {
+        password: Secret,
+    },
     /// The session ended (its Terminal must be dropped).
     LoggedOut,
     Locked,
     Unlocked,
     Shutdown,
     Restart,
+}
+
+/// Who checks what is typed into the login and lock screens.
+enum Checker {
+    /// Nobody: there is no login screen.
+    None,
+    /// The desktop itself, against an account database it was given (tests, previews).
+    Local(Box<Authenticator>),
+    /// The desktop's owner: attempts go out as events and the answers come back.
+    Remote,
 }
 
 /// The signed-in user.
@@ -231,6 +254,8 @@ struct FormLook {
     focus: Field,
     notice: Option<Notice>,
     busy: bool,
+    /// The first password was typed once and is wanted again.
+    confirming: bool,
 }
 
 #[derive(PartialEq)]
@@ -273,7 +298,7 @@ pub struct Desk {
     mode: Mode,
     pub(crate) popup: Popup,
     user: Option<SessionUser>,
-    auth: Option<Authenticator>,
+    auth: Checker,
     pub(crate) login: Login,
     events: Vec<Event>,
     switcher: Option<Switcher>,
@@ -322,7 +347,7 @@ impl Desk {
             mode: Mode::Desktop,
             popup: Popup::None,
             user: None,
-            auth: None,
+            auth: Checker::None,
             login: Login::new(Vec::new()),
             events: Vec::new(),
             switcher: None,
@@ -373,7 +398,25 @@ impl Desk {
             .map(|u| u.name.clone())
             .collect();
         self.login = Login::new(users);
-        self.auth = Some(auth);
+        self.auth = Checker::Local(Box::new(auth));
+    }
+
+    /// Leaves the checking of passwords to the desktop's owner: an attempt is reported as
+    /// [`Event::Authenticate`] and waits for [`Desk::auth_result`]. No accounts are offered until
+    /// [`Desk::set_accounts`] names them.
+    pub fn set_remote_auth(&mut self) {
+        self.login = Login::new(Vec::new());
+        self.auth = Checker::Remote;
+    }
+
+    /// The accounts to offer on the login screen. With `setup`, no account has a password yet and
+    /// the screen asks for one to be chosen ([`Event::SetPassword`]).
+    pub fn set_accounts(&mut self, users: Vec<String>, setup: bool) {
+        if !matches!(self.auth, Checker::Remote) {
+            return;
+        }
+        self.login.set_accounts(users, setup);
+        self.damage_all();
     }
 
     /// Replaces the audio device behind the volume control.
@@ -405,7 +448,7 @@ impl Desk {
     /// Shows the login screen. Refused when no account database was installed: a login screen that
     /// cannot check anything would be a door without a lock.
     pub fn begin_login(&mut self) -> Result<(), NoAccounts> {
-        if self.auth.is_none() {
+        if matches!(self.auth, Checker::None) {
             return Err(NoAccounts);
         }
         self.user = None;
@@ -477,7 +520,7 @@ impl Desk {
     /// user having been asked (its shell exited): unsaved Editor text is kept for that user's next
     /// sign-in. Logging out from the menu or the lock screen asks first and then discards it.
     pub fn logout(&mut self) {
-        if self.auth.is_none() {
+        if matches!(self.auth, Checker::None) {
             return;
         }
         let Some(u) = &self.user else {
@@ -550,7 +593,7 @@ impl Desk {
     }
 
     fn end_session(&mut self) {
-        if self.user.is_none() || self.auth.is_none() {
+        if self.user.is_none() || matches!(self.auth, Checker::None) {
             return;
         }
         self.user = None;
@@ -1061,6 +1104,7 @@ impl Desk {
             focus: self.login.focus,
             notice: self.login.notice,
             busy: self.login.pending.is_some(),
+            confirming: self.login.confirming(),
         }
     }
 
@@ -1087,7 +1131,7 @@ impl Desk {
         if after.dots != before.dots {
             self.damage.add(rr(l.pass));
         }
-        if after.notice != before.notice {
+        if after.notice != before.notice || after.confirming != before.confirming {
             self.damage.add(rr(grow(l.notice, 4)));
         }
     }
@@ -1358,7 +1402,15 @@ impl Desk {
             self.login.notice = Some(Notice::EmptyName);
             return;
         }
-        let password = self.login.take_password();
+        let password = if self.login.setup() && self.mode == Mode::Login {
+            // the first password is typed twice before anything is asked
+            match self.login.chosen() {
+                Some(p) => p,
+                None => return,
+            }
+        } else {
+            self.login.take_password()
+        };
         self.login.notice = None;
         self.login.pending = Some(Pending {
             name,
@@ -1370,23 +1422,84 @@ impl Desk {
     /// Runs the pending attempt once its busy state is on screen.
     fn run_pending(&mut self) {
         let ready = self.login.pending.as_ref().is_some_and(|p| p.painted);
-        if !ready {
+        if !ready || self.login.awaiting.is_some() {
             return;
         }
+        let setup = self.login.setup() && self.mode == Mode::Login;
         let before = self.form_look();
-        let Some(mut p) = self.login.pending.take() else {
+        let Some(p) = self.login.pending.as_mut() else {
             return;
         };
-        let result = match self.auth.as_mut() {
-            None => Err(Notice::NoAccounts),
-            Some(a) => {
+        let result = match &mut self.auth {
+            Checker::None => Err(Notice::NoAccounts),
+            Checker::Local(a) => {
                 let mut scratch = vec![ZERO_BLOCK; a.scratch_blocks()];
                 let r = a.authenticate(&p.name, &p.password, self.now_ms, &mut scratch);
                 scratch.fill(ZERO_BLOCK);
                 r.map_err(|e| Notice::from_auth(e, self.now_ms))
             }
+            Checker::Remote => {
+                // the form stays busy until the answer arrives
+                let password = Secret::new(core::mem::take(&mut p.password));
+                let (asked, event) = if setup {
+                    (Asked::Setup, Event::SetPassword { password })
+                } else {
+                    let event = Event::Authenticate {
+                        name: p.name.clone(),
+                        password,
+                        unlock: self.mode == Mode::Locked,
+                    };
+                    (Asked::SignIn, event)
+                };
+                self.login.awaiting = Some(asked);
+                self.events.push(event);
+                return;
+            }
+        };
+        let Some(mut p) = self.login.pending.take() else {
+            return;
         };
         p.password.fill(0);
+        self.finish_attempt(p.name, result);
+        self.damage_form(&before);
+    }
+
+    /// The answer to [`Event::Authenticate`]: the account's credential, or why not. Ignored when no
+    /// attempt is waiting for one (the screen was reset meanwhile); returns whether it was taken.
+    pub fn auth_result(&mut self, result: Result<Cred, Notice>) -> bool {
+        if self.login.awaiting != Some(Asked::SignIn) {
+            return false;
+        }
+        let before = self.form_look();
+        self.login.awaiting = None;
+        let Some(p) = self.login.pending.take() else {
+            return false;
+        };
+        self.finish_attempt(p.name, result);
+        self.damage_form(&before);
+        true
+    }
+
+    /// The answer to [`Event::SetPassword`]. On success the screen becomes the ordinary login.
+    pub fn setup_result(&mut self, result: Result<(), Notice>) -> bool {
+        if self.login.awaiting != Some(Asked::Setup) {
+            return false;
+        }
+        self.login.awaiting = None;
+        self.login.pending = None;
+        match result {
+            Ok(()) => {
+                self.login
+                    .set_accounts(vec![authd::firstboot::ACCOUNT.into()], false);
+                self.login.notice = Some(Notice::PasswordSet);
+            }
+            Err(n) => self.login.notice = Some(n),
+        }
+        self.damage_all();
+        true
+    }
+
+    fn finish_attempt(&mut self, name: String, result: Result<Cred, Notice>) {
         match result {
             Err(n) => self.login.notice = Some(n),
             Ok(cred) if self.mode == Mode::Locked => {
@@ -1406,17 +1519,16 @@ impl Desk {
             }
             Ok(cred) => {
                 self.user = Some(SessionUser {
-                    name: p.name.clone(),
+                    name: name.clone(),
                     cred,
                 });
                 self.mode = Mode::Desktop;
                 self.login.reset();
                 self.wins.clear();
                 self.open_default_windows();
-                self.events.push(Event::LoggedIn { name: p.name, cred });
+                self.events.push(Event::LoggedIn { name, cred });
             }
         }
-        self.damage_form(&before);
     }
 
     /// Re-flows the desktop after the screen size changed.

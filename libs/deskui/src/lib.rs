@@ -29,6 +29,6 @@ pub use desk::{
     fmt_uptime,
 };
 pub use layout::UserItem;
-pub use login::{Field, Login, Notice};
+pub use login::{Field, Login, Notice, Secret};
 pub use term::TermBuf;
 pub use wm::Rect;

@@ -895,6 +895,7 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+#[cfg(feature = "dev-accounts")]
 /// (id, uid) of the live user processes named `name`, for the boot self-tests.
 pub fn live_named(name: &str) -> Vec<(u32, u32)> {
     without_irq(|| {

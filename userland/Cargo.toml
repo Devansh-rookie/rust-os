@@ -19,6 +19,10 @@ undocumented_unsafe_blocks = "deny"
 [lints]
 workspace = true
 
+[features]
+# Install and accept the public development accounts (set by the kernel's feature of the same name).
+dev-accounts = ["authd/dev-accounts"]
+
 [dependencies]
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }
 spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }

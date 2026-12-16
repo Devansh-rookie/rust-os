@@ -8,18 +8,22 @@ use crate::deskd::{self, Link};
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
-use alloc::vec::Vec;
-use authd::auth::Authenticator;
-use authd::defaults::{DEV_PARAMS, DEV_POLICY, dev_db};
-use authd::userdb::UserDb;
+use alloc::{string::String, vec::Vec};
 use deskproto::session::Gate;
-use deskproto::{FromDeskd, ToDeskd};
-use deskui::{Desk, Key, Kind, Mods, Net, Rect, Stats};
+use deskproto::{AuthReply, FromDeskd, SetupReply, ToDeskd};
+use deskui::{Desk, Key, Kind, Mods, Net, Notice, Rect, Stats};
+
+/// A request about signing in that the daemon has not answered yet.
+struct Asked {
+    id: u32,
+    unlock: bool,
+}
 
 pub struct Desktop {
     desk: Desk,
-    /// The account database (home directories for new sessions).
-    accounts: UserDb,
+    asked: Option<Asked>,
+    /// The sign-in the daemon granted: the identity to start its session under, and the home.
+    granted: Option<(u32, String)>,
     /// The link to the session daemon; `None` once it failed (the reason is on the Terminal).
     link: Option<Link>,
     /// The daemon finished starting the file service.
@@ -74,18 +78,16 @@ fn gather_stats() -> Stats {
 impl Desktop {
     pub fn new(w: i32, h: i32, scale: i32) -> Self {
         crate::sys::klog("desktop started");
-        let accounts =
-            dev_db().unwrap_or_else(|e| panic!("the default accounts do not parse: {e:?}"));
         let link = deskd::spawn().unwrap_or_else(|e| panic!("session daemon: {e}"));
-        let auth = Authenticator::new(accounts.clone(), DEV_POLICY, DEV_PARAMS)
-            .unwrap_or_else(|e| panic!("invalid password hashing parameters: {e:?}"));
+        // passwords are checked by the login service behind the daemon, not here
         let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
-        desk.set_authenticator(auth);
+        desk.set_remote_auth();
         desk.begin_login()
             .unwrap_or_else(|e| panic!("login screen: {e:?}"));
         Desktop {
             desk,
-            accounts,
+            asked: None,
+            granted: None,
             link: Some(link),
             daemon_ready: false,
             gate: Gate::new(),
@@ -124,6 +126,19 @@ impl Desktop {
                     self.daemon_ready = true;
                     crate::sys::klog("session daemon ready");
                 }
+                FromDeskd::Accounts { setup, users } => self.desk.set_accounts(users, setup),
+                FromDeskd::Auth { id, reply } => self.signed_in(id, reply),
+                FromDeskd::Setup { id, reply } => {
+                    if self.asked.take_if(|a| a.id == id).is_some() {
+                        self.desk.setup_result(match reply {
+                            SetupReply::Done => Ok(()),
+                            SetupReply::AlreadySet => Err(Notice::AlreadySet),
+                            SetupReply::TooShort => Err(Notice::TooShort),
+                            SetupReply::NoEntropy => Err(Notice::NoEntropy),
+                            SetupReply::Failed => Err(Notice::NotStored),
+                        });
+                    }
+                }
                 FromDeskd::Started { .. } => {
                     self.desk.term.reset();
                     self.desk.damage_kind(Kind::Terminal);
@@ -148,12 +163,45 @@ impl Desktop {
             }
         }
         if let Err(e) = status {
-            self.link = None;
-            self.gate.end();
-            self.desk.fs_abort();
-            self.terminal_note(&alloc::format!("desktop: {e}\n"));
-            crate::sys::klog(&e);
+            self.link_lost(&e);
         }
+    }
+
+    /// The daemon's answer to a sign-in request.
+    fn signed_in(&mut self, id: u32, reply: AuthReply) {
+        let Some(asked) = self.asked.take_if(|a| a.id == id) else {
+            return;
+        };
+        let result = match reply {
+            AuthReply::Granted { uid, gid, home } => match perm::Cred::new(uid, gid, &[]) {
+                Ok(cred) => {
+                    if !asked.unlock {
+                        self.granted = Some((id, home));
+                    }
+                    Ok(cred)
+                }
+                Err(_) => Err(Notice::BadAccount),
+            },
+            AuthReply::Denied => Err(Notice::Denied),
+            AuthReply::Locked { retry_after_ms } => Err(Notice::Locked {
+                until_ms: uptime_ms().saturating_add(retry_after_ms),
+            }),
+            AuthReply::Busy => Err(Notice::TableFull),
+            AuthReply::Failed => Err(Notice::Unavailable),
+        };
+        self.desk.auth_result(result);
+    }
+
+    fn link_lost(&mut self, why: &str) {
+        self.link = None;
+        self.asked = None;
+        self.granted = None;
+        self.gate.end();
+        self.desk.fs_abort();
+        self.desk.auth_result(Err(Notice::Unavailable));
+        self.desk.setup_result(Err(Notice::Unavailable));
+        self.terminal_note(&alloc::format!("desktop: {why}\n"));
+        crate::sys::klog(why);
     }
 
     /// Sends the file requests the applications made to the daemon.
@@ -182,11 +230,24 @@ impl Desktop {
             return;
         };
         if let Err(e) = link.send(m) {
-            self.link = None;
-            self.gate.end();
-            self.desk.fs_abort();
-            self.terminal_note(&alloc::format!("desktop: {e}\n"));
-            crate::sys::klog(&e);
+            self.link_lost(&e);
+        }
+    }
+
+    /// Puts what was typed on the login or lock screen to the daemon.
+    fn ask(&mut self, unlock: bool, message: impl FnOnce(u32) -> ToDeskd) {
+        if self.link.is_none() {
+            self.desk.auth_result(Err(Notice::Unavailable));
+            self.desk.setup_result(Err(Notice::Unavailable));
+            return;
+        }
+        let id = self.gate.next_id();
+        self.asked = Some(Asked { id, unlock });
+        let mut m = message(id);
+        self.send_daemon(&m);
+        if let ToDeskd::Auth { password, .. } | ToDeskd::Setup { password, .. } = &mut m {
+            password.fill(0);
+            core::hint::black_box(&password);
         }
     }
 
@@ -278,6 +339,20 @@ impl Desktop {
         for ev in self.desk.take_events() {
             match ev {
                 deskui::Event::LoggedIn { name, cred } => self.start_session(&name, cred),
+                deskui::Event::Authenticate {
+                    name,
+                    password,
+                    unlock,
+                } => self.ask(unlock, |id| ToDeskd::Auth {
+                    id,
+                    unlock,
+                    name,
+                    password: password.expose().to_vec(),
+                }),
+                deskui::Event::SetPassword { password } => self.ask(false, |id| ToDeskd::Setup {
+                    id,
+                    password: password.expose().to_vec(),
+                }),
                 deskui::Event::LoggedOut => self.end_session(),
                 deskui::Event::Locked | deskui::Event::Unlocked => {}
                 deskui::Event::Shutdown => self.power(false),
@@ -287,9 +362,9 @@ impl Desktop {
     }
 
     fn start_session(&mut self, name: &str, cred: perm::Cred) {
-        let home = match self.accounts.user(name) {
-            Some(u) => u.home.clone(),
-            None => panic!("{name} signed in but has no passwd entry"),
+        // a sign-in is only reported for an answer that left a grant, unless the link broke since
+        let Some((session, home)) = self.granted.take() else {
+            return;
         };
         crate::sys::klog(&alloc::format!("login: {name} (uid {})", cred.uid()));
         self.desk.term.reset();
@@ -306,14 +381,8 @@ impl Desktop {
         if self.link.is_none() {
             return;
         }
-        let session = self.gate.begin();
-        self.send_daemon(&ToDeskd::Start {
-            session,
-            uid: cred.uid(),
-            gid: cred.gid(),
-            groups: cred.supplementary().to_vec(),
-            home,
-        });
+        self.gate.begin(session);
+        self.send_daemon(&ToDeskd::Start { session });
     }
 
     fn end_session(&mut self) {

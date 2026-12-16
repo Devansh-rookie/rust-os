@@ -38,6 +38,9 @@ fn main() {
             "--target-dir",
         ])
         .arg(&target_dir);
+    if env::var_os("CARGO_FEATURE_DEV_ACCOUNTS").is_some() {
+        cmd.args(["--features", "userland/dev-accounts"]);
+    }
     for v in [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",

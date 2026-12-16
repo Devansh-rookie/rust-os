@@ -10,6 +10,9 @@ test = false
 bench = false
 
 [features]
+# Builds the user programs with the public development accounts (root/ferrite, ...). Never for a
+# release image: without it nobody can sign in until a first password is chosen at the machine.
+dev-accounts = []
 # Deliberately writes to read-only memory to prove W^X protection (expects a data abort).
 fault-test = []
 # Negative boot tests (see src/negtest.rs); scripts/fault-tests.sh builds and checks each.

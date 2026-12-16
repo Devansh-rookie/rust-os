@@ -30,12 +30,16 @@ impl Gate {
         Gate::default()
     }
 
-    /// Begins a new session and returns its identity, for the `Start` message.
-    pub fn begin(&mut self) -> u32 {
+    /// A new identity, for a sign-in request and then for the session it may be granted.
+    pub fn next_id(&mut self) -> u32 {
         // 0 names no session; a link does not live for four billion sign-ins
         self.last = self.last.checked_add(1).expect("session identities");
-        self.state = State::Starting(self.last);
         self.last
+    }
+
+    /// Notes that `Start { session }` is being sent: from now on only that session counts.
+    pub fn begin(&mut self, session: u32) {
+        self.state = State::Starting(session);
     }
 
     /// Ends the session on the desktop's own account (log out, a broken link). True if there was
@@ -53,7 +57,11 @@ impl Gate {
     /// Whether the desktop acts on `m`. Takes note of a session that started or ended.
     pub fn admit(&mut self, m: &FromDeskd) -> bool {
         match *m {
-            FromDeskd::Ready => true,
+            // not about a session (a sign-in answer is matched to its request by its identity)
+            FromDeskd::Ready
+            | FromDeskd::Accounts { .. }
+            | FromDeskd::Auth { .. }
+            | FromDeskd::Setup { .. } => true,
             FromDeskd::Started { session } => {
                 let ours = self.state == State::Starting(session);
                 if ours {
@@ -127,6 +135,11 @@ mod tests {
     use crate::FsRep;
     use alloc::vec::Vec;
 
+    fn begin(g: &mut Gate) -> u32 {
+        let id = g.next_id();
+        g.begin(id);
+        id
+    }
     fn started(session: u32) -> FromDeskd {
         FromDeskd::Started { session }
     }
@@ -149,11 +162,11 @@ mod tests {
     #[test]
     fn a_late_exit_of_the_previous_session_does_not_touch_the_next() {
         let mut g = Gate::new();
-        let bob = g.begin();
+        let bob = begin(&mut g);
         assert!(g.admit(&started(bob)));
         // bob logs out and root signs in before the daemon has read either command
         assert!(g.end());
-        let root = g.begin();
+        let root = begin(&mut g);
         assert_ne!(bob, root);
         // what the daemon still had to say about bob means nothing now
         assert!(!g.admit(&output(bob)));
@@ -170,7 +183,7 @@ mod tests {
     #[test]
     fn only_a_matching_started_opens_the_session() {
         let mut g = Gate::new();
-        let a = g.begin();
+        let a = begin(&mut g);
         assert!(!g.admit(&output(a)), "no output before Started");
         assert!(!g.admit(&started(a + 1)));
         assert!(!g.admit(&output(a + 1)));
@@ -182,13 +195,13 @@ mod tests {
     #[test]
     fn a_failed_start_leaves_no_session() {
         let mut g = Gate::new();
-        let a = g.begin();
+        let a = begin(&mut g);
         assert!(g.live());
         assert!(g.admit(&fail(a)));
         assert!(!g.live());
         assert!(!g.end(), "nothing to stop");
         // a failure inside a running session is shown and does not end it
-        let b = g.begin();
+        let b = begin(&mut g);
         assert!(g.admit(&started(b)));
         assert!(g.admit(&fail(b)));
         assert!(g.live());
@@ -197,7 +210,7 @@ mod tests {
     #[test]
     fn the_shells_exit_ends_the_session_once() {
         let mut g = Gate::new();
-        let a = g.begin();
+        let a = begin(&mut g);
         assert!(g.admit(&started(a)));
         assert!(g.admit(&exited(a)));
         assert!(!g.live());
@@ -213,7 +226,7 @@ mod tests {
         };
         let mut g = Gate::new();
         assert!(!g.admit(&reply));
-        let a = g.begin();
+        let a = begin(&mut g);
         assert!(!g.admit(&reply), "answers a request of an earlier session");
         assert!(g.admit(&started(a)));
         assert!(g.admit(&reply));

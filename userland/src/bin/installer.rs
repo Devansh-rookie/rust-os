@@ -1,8 +1,9 @@
 //! First-boot installer: creates the directory skeleton and the user database in the file service.
 //!
 //! Runs as root (handle 0 is a file-service session bound to root). Creates /etc, /home, /root,
-//! the home directories, and /etc/passwd, /etc/group and /etc/shadow from the documented
-//! development defaults in authd::defaults, then fixes owners and modes: shadow is 0600 owned by the
+//! the home directories, and /etc/passwd, /etc/group and /etc/shadow: from the documented
+//! development defaults in authd::defaults when built with `dev-accounts`, otherwise a root
+//! account without a password (authd::firstboot). Then fixes owners and modes: shadow is 0600 owned by the
 //! authd service account, so only authd and root can read the password hashes. It never overwrites
 //! anything: a file that exists already is an error (O_EXCL), and every step is checked.
 //!
@@ -15,10 +16,10 @@
 
 extern crate alloc;
 
-use alloc::{string::String, vec};
-use authd::argon2::ZERO_BLOCK;
-use authd::defaults::{self, AUTHD_GID, AUTHD_UID, DEV_PARAMS};
-use authd::phc::PasswordHash;
+#[cfg(feature = "dev-accounts")]
+use alloc::vec;
+use alloc::{string::String, vec::Vec};
+use authd::defaults::{AUTHD_GID, AUTHD_UID, Files};
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
 use userland::fs::{Fs, FsError};
@@ -35,6 +36,46 @@ static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
 /// Created last: its presence says the install finished.
 const MARKER: &str = "/etc/installed";
+
+/// The account files to install, the home directories they need under /home with their owners, and
+/// what to say about them.
+#[cfg(feature = "dev-accounts")]
+fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
+    use authd::argon2::ZERO_BLOCK;
+    use authd::defaults::{self, DEV_PARAMS};
+    use authd::phc::PasswordHash;
+    let t0 = uptime_ms();
+    let mut scratch = vec![ZERO_BLOCK; DEV_PARAMS.blocks()];
+    let files = defaults::render(|u, pw| {
+        PasswordHash::create(DEV_PARAMS, pw.as_bytes(), &u.salt, &mut scratch)
+    })
+    .unwrap_or_else(|e| {
+        print(&alloc::format!(
+            "installer: cannot render the account files: {e:?}\n"
+        ));
+        exit(1)
+    });
+    let homes = defaults::USERS
+        .iter()
+        .filter(|u| u.home.starts_with("/home/"))
+        .map(|u| (u.home, u.uid, u.gid))
+        .collect();
+    let what = alloc::format!(
+        "{} accounts (development passwords, see README); hashing took {} ms",
+        defaults::USERS.len(),
+        uptime_ms() - t0
+    );
+    (files, homes, what)
+}
+
+#[cfg(not(feature = "dev-accounts"))]
+fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
+    (
+        authd::firstboot::files(),
+        Vec::new(),
+        String::from("root (no password yet: the first sign-in asks for one)"),
+    )
+}
 
 fn fail(what: &str, e: FsError) -> ! {
     print(&alloc::format!("installer: {what}: {}\n", status_msg(e.0)));
@@ -94,33 +135,19 @@ pub extern "C" fn _start() -> ! {
         exit(1)
     }
 
-    let t0 = uptime_ms();
-    let mut scratch = vec![ZERO_BLOCK; DEV_PARAMS.blocks()];
-    let files = defaults::render(|u, pw| {
-        PasswordHash::create(DEV_PARAMS, pw.as_bytes(), &u.salt, &mut scratch)
-    })
-    .unwrap_or_else(|e| {
-        print(&alloc::format!(
-            "installer: cannot render the account files: {e:?}\n"
-        ));
-        exit(1)
-    });
-    let hashed = uptime_ms() - t0;
+    let (files, homes, what) = accounts();
 
     for dir in ["/etc", "/home", "/root"] {
         fs.mkdir(dir).unwrap_or_else(|e| fail(dir, e));
     }
     fs.chmod("/root", 0o700)
         .unwrap_or_else(|e| fail("/root", e));
-    for u in defaults::USERS
-        .iter()
-        .filter(|u| u.home.starts_with("/home/"))
-    {
-        fs.mkdir(u.home).unwrap_or_else(|e| fail(u.home, e));
+    for (home, uid, gid) in homes {
+        fs.mkdir(home).unwrap_or_else(|e| fail(home, e));
         // private before it is handed over: users do not read each other's files
-        fs.chmod(u.home, 0o700).unwrap_or_else(|e| fail(u.home, e));
-        fs.chown(u.home, Some(u.uid), Some(u.gid))
-            .unwrap_or_else(|e| fail(u.home, e));
+        fs.chmod(home, 0o700).unwrap_or_else(|e| fail(home, e));
+        fs.chown(home, Some(uid), Some(gid))
+            .unwrap_or_else(|e| fail(home, e));
     }
     write_file(&fs, "/etc/passwd", &files.passwd, 0o644, None);
     write_file(&fs, "/etc/group", &files.group, 0o644, None);
@@ -134,12 +161,8 @@ pub extern "C" fn _start() -> ! {
 
     write_file(&fs, MARKER, "installed\n", 0o644, None);
 
-    let accounts = defaults::USERS.len();
-    let mut msg = String::new();
-    msg += "installer: created /etc/passwd, /etc/group and /etc/shadow for ";
-    msg += &alloc::format!(
-        "{accounts} accounts (development passwords, see README); hashing took {hashed} ms\n"
-    );
-    print(&msg);
+    print(&alloc::format!(
+        "installer: created /etc/passwd, /etc/group and /etc/shadow for {what}\n"
+    ));
     exit(0)
 }

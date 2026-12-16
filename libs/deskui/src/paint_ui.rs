@@ -570,12 +570,13 @@ impl Desk {
         );
         // the sign-in button
         let b = l.button;
-        let label = if busy {
-            "Signing in..."
-        } else if locked {
-            "Unlock"
-        } else {
-            "Sign in"
+        let setup = self.login.setup() && !locked;
+        let label = match (busy, locked, setup) {
+            (true, _, false) => "Signing in...",
+            (true, _, true) => "Saving...",
+            (false, true, _) => "Unlock",
+            (false, false, true) => "Set password",
+            (false, false, false) => "Sign in",
         };
         c.rrect_grad_aa(
             b.0,
@@ -611,9 +612,20 @@ impl Desk {
         let (text, col) = match self.login.notice {
             Some(notice) => (
                 notice.text(self.now_ms),
-                if notice.is_lock() { WARN } else { ERROR },
+                match notice {
+                    crate::login::Notice::PasswordSet => TEXT,
+                    n if n.is_lock() => WARN,
+                    _ => ERROR,
+                },
             ),
             None if locked => (String::from("Enter your password to unlock"), TEXT_FAINT),
+            None if setup && self.login.confirming() => {
+                (String::from("Type the password again"), TEXT_FAINT)
+            }
+            None if setup => (
+                String::from("No password is set yet. Choose one for root"),
+                TEXT_FAINT,
+            ),
             None => (
                 String::from("Choose an account and enter its password"),
                 TEXT_FAINT,

@@ -2,11 +2,15 @@
 //!
 //! Started by the kernel at boot with two stream capabilities: handle 0 is the pipe the desktop
 //! sends [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from. The daemon
-//! starts the file service, runs the installer (the system files and the accounts), and says
-//! [`FromDeskd::Ready`]. On `Start` it binds a file-service identity for the signed-in user, starts
-//! `sh -t HOME` with the user's session and two pipes for the terminal, and relays: keystrokes to
-//! the shell, the shell's output to the desktop. The desktop's file manager and editor send file
-//! requests that the daemon carries out in a second session of the same user. The shell runs as
+//! starts the file service, runs the installer (the system files and the accounts), starts the
+//! login service authd and says [`FromDeskd::Ready`].
+//!
+//! It checks no passwords itself: a sign-in at the desktop (`Auth`) is put to authd, the same
+//! service and the same /etc/shadow as the text login, and a granted one comes back as
+//! file-service sessions that authd bound to the user's identity. On `Start` the daemon starts
+//! `sh -t HOME` with one of them and two pipes for the terminal, and relays: keystrokes to the
+//! shell, the shell's output to the desktop. The desktop's file manager and editor send file
+//! requests that the daemon carries out in the other session of the same user. The shell runs as
 //! the user's uid and heads a job of its own. On `Stop`, on a new `Start` and when the shell ends,
 //! that whole job is killed (background programs and what they started included), the shell is
 //! collected and the user's identity is revoked. The file service lives for the whole boot, so
@@ -19,8 +23,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec, vec::Vec};
+use authd::userdb::UserDb;
+use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
-use deskproto::{Framer, FromDeskd, FsRep, FsReq, Message, ToDeskd, chunks};
+use deskproto::{
+    AuthReply, Framer, FromDeskd, FsRep, FsReq, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
+};
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
 use userland::fs::{Control, Fs, FsError};
@@ -35,8 +43,11 @@ const TICK_MS: u64 = 10;
 /// then, so this is the time those processes take to die.
 const LAST_OUTPUT_MS: u64 = 500;
 const INSTALLER_BADGE: u64 = 1;
-/// Badges of user sessions start here (below are the installer's).
-const USER_BADGE_BASE: u64 = 1000;
+/// The badge the daemon reads the account names with, before authd takes over.
+const READER_BADGE: u64 = 2;
+/// How long to wait for authd to take a request, and for its answer (one Argon2 hash and more).
+const AUTHD_SEND_MS: u64 = 10_000;
+const AUTHD_ANSWER_MS: u64 = 60_000;
 
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
@@ -67,14 +78,99 @@ fn fail(session: u32, why: &str) {
     });
 }
 
+/// Overwrites a password that has done its job.
+fn wipe(b: &mut [u8]) {
+    b.fill(0);
+    core::hint::black_box(b);
+}
+
+/// What authd answered. `cap` is the session capability of a granted login, owned by the receiver.
+enum Answer {
+    Granted {
+        session: u64,
+        uid: u32,
+        home: String,
+        cap: u64,
+    },
+    Refused(Status, u64),
+    /// No answer, or one that does not make sense.
+    Failed,
+}
+
+fn ask(authd: u64, req: &Request) -> Answer {
+    let reply_ep = ep_create();
+    if reply_ep < 0 {
+        return Answer::Failed;
+    }
+    let reply_ep = reply_ep as u64;
+    let tx = cap_derive(reply_ep, R_SEND | R_GRANT);
+    if tx < 0 {
+        cap_close(reply_ep);
+        return Answer::Failed;
+    }
+    let mut m = [0u8; MAX_MSG];
+    let sent = match req.encode(&mut m) {
+        Ok(n) => send_timeout(authd, &m[..n], tx as u64, AUTHD_SEND_MS),
+        Err(_) => -1,
+    };
+    wipe(&mut m);
+    cap_close(tx as u64);
+    if sent < 0 {
+        cap_close(reply_ep);
+        return Answer::Failed;
+    }
+    let mut b = [0u8; MAX_MSG];
+    let (n, cap, _) = recv_full(reply_ep, &mut b, AUTHD_ANSWER_MS);
+    cap_close(reply_ep);
+    if n < 0 {
+        return Answer::Failed;
+    }
+    let a = match Reply::decode(&b[..n as usize]) {
+        Ok(r) if r.status == Status::Ok && cap >= 0 => {
+            return Answer::Granted {
+                session: r.value,
+                uid: r.uid,
+                home: String::from(r.home),
+                cap: cap as u64,
+            };
+        }
+        Ok(r) if r.status != Status::Ok => Answer::Refused(r.status, r.value),
+        _ => Answer::Failed,
+    };
+    if cap >= 0 {
+        cap_close(cap as u64); // a capability that came with a refusal is not wanted
+    }
+    a
+}
+
+fn logout(authd: u64, session: u64) {
+    if !matches!(
+        ask(authd, &Request::Logout { session }),
+        Answer::Refused(Status::LoggedOut, _)
+    ) {
+        uprintln!("deskd: cannot revoke the session identity");
+    }
+}
+
+/// A sign-in that authd granted and that no session has been started for yet.
+struct Grant {
+    /// The identity of the sign-in request, and of the session it is for.
+    id: u32,
+    /// authd's name for the login session.
+    login: u64,
+    uid: u32,
+    home: String,
+    /// File-service sessions of the user: one for the shell, one for the daemon.
+    shell_cap: u64,
+    fs_cap: u64,
+}
+
 struct Session {
     /// The identity the desktop gave the session; every message about it carries this.
     id: u32,
     shell: i64,
-    /// The file-service badges of the shell's session and of the daemon's own (a badge can be
-    /// attached by one client only).
-    badge: u64,
-    fs_badge: u64,
+    /// authd's name for the login session both file-service sessions belong to.
+    login: u64,
     /// The identity the user's file requests run under (a second session next to the shell's).
     fs: Fs,
     /// The capability `fs` was connected with.
@@ -87,11 +183,64 @@ struct Session {
 }
 
 struct Daemon {
-    ep: u64,
-    control: Control,
+    /// Send capability for authd's requests.
+    authd: u64,
     vfsd: i64,
-    next_badge: u64,
+    authd_pid: i64,
+    /// (name, primary group) of the accounts, for telling the desktop who signed in.
+    groups: Vec<(String, u32)>,
+    /// What the login screen starts with.
+    setup: bool,
+    users: Vec<String>,
+    grant: Option<Grant>,
     session: Option<Session>,
+}
+
+/// The account database as the login screen needs it: read as root through a session of its own,
+/// before authd takes the file service's control channel over.
+fn read_accounts(ep: u64, control: &Control) -> UserDb {
+    if control.bind(READER_BADGE, 0, 0, &[]).is_err() {
+        die("cannot bind the account reader")
+    }
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, READER_BADGE);
+    if cap < 0 {
+        die("cannot derive the account reader capability")
+    }
+    let Ok(fs) = Fs::connect(cap as u64) else {
+        die("cannot open the account reader session")
+    };
+    let read = |path: &str| -> String {
+        let Ok(f) = fs.open(path, O_READ) else {
+            die("cannot open an account file")
+        };
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            match f.read(data.len() as u64, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) if data.len() < 64 * 1024 => data.extend_from_slice(&chunk[..n]),
+                _ => die("cannot read an account file"),
+            }
+        }
+        if f.close().is_err() {
+            die("cannot close an account file")
+        }
+        String::from_utf8(data).unwrap_or_else(|_| die("an account file is not valid UTF-8"))
+    };
+    let (passwd, group, shadow) = (read("/etc/passwd"), read("/etc/group"), read("/etc/shadow"));
+    fs.close();
+    cap_close(cap as u64);
+    if control.unbind(READER_BADGE).is_err() {
+        die("cannot retire the account reader session")
+    }
+    #[allow(unused_mut)]
+    let Ok(mut db) = UserDb::parse(&passwd, &group, &shadow) else {
+        die("the account files do not parse")
+    };
+    wipe(&mut shadow.into_bytes());
+    #[cfg(not(feature = "dev-accounts"))]
+    authd::firstboot::lock_development_hashes(&mut db);
+    db
 }
 
 fn is_dir(kind: u8) -> bool {
@@ -197,71 +346,173 @@ impl Daemon {
         if control.unbind(INSTALLER_BADGE).is_err() {
             die("cannot retire the installer session")
         }
+        let db = read_accounts(ep, &control);
+        if control
+            .bind(AUTHD_BADGE, AUTHD_UID, AUTHD_GID, &[])
+            .is_err()
+        {
+            die("cannot bind the login service")
+        }
+        let auth_ep = ep_create();
+        if auth_ep < 0 {
+            die("no endpoint for the login service")
+        }
+        let auth_ep = auth_ep as u64;
+        let authd_pid = spawn("authd", auth_ep, R_RECV);
+        if authd_pid < 0 {
+            die("cannot start the login service")
+        }
+        // from here on the control channel is authd's: the daemon does not use it again
+        if send_timeout(auth_ep, BOOT_MSG, root as u64, 10_000) != 0 {
+            die("the login service did not take its bootstrap message")
+        }
+        cap_close(root as u64);
+        let users = db
+            .users()
+            .iter()
+            .filter(|u| u.hash.is_some())
+            .take(MAX_USERS)
+            .map(|u| u.name.clone())
+            .collect();
         Daemon {
-            ep,
-            control,
+            authd: auth_ep,
             vfsd,
-            next_badge: USER_BADGE_BASE,
+            authd_pid,
+            groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
+            setup: authd::firstboot::password_needed(&db),
+            users,
+            grant: None,
             session: None,
         }
     }
 
-    fn start(&mut self, id: u32, uid: u32, gid: u32, groups: &[u32], home: &str) {
+    fn drop_grant(&mut self) {
+        if let Some(g) = self.grant.take() {
+            cap_close(g.shell_cap);
+            cap_close(g.fs_cap);
+            logout(self.authd, g.login);
+        }
+    }
+
+    /// Puts a name and password to authd.
+    fn sign_in(&mut self, id: u32, unlock: bool, name: &str, password: &[u8]) -> AuthReply {
+        if !unlock {
+            self.drop_grant();
+        }
+        let (login, uid, home, cap) = match ask(
+            self.authd,
+            &Request::Login {
+                user: name,
+                password,
+            },
+        ) {
+            Answer::Granted {
+                session,
+                uid,
+                home,
+                cap,
+            } => (session, uid, home, cap),
+            Answer::Refused(Status::Denied, _) => return AuthReply::Denied,
+            Answer::Refused(Status::Locked, ms) => return AuthReply::Locked { retry_after_ms: ms },
+            Answer::Refused(Status::Busy, _) => return AuthReply::Busy,
+            _ => return AuthReply::Failed,
+        };
+        let gid = match self.groups.iter().find(|(n, _)| n == name) {
+            Some((_, gid)) => *gid,
+            None => uid,
+        };
+        if unlock {
+            // only the answer was wanted
+            cap_close(cap);
+            logout(self.authd, login);
+            return AuthReply::Granted { uid, gid, home };
+        }
+        match ask(self.authd, &Request::Share { session: login }) {
+            Answer::Granted { cap: fs_cap, .. } => {
+                self.grant = Some(Grant {
+                    id,
+                    login,
+                    uid,
+                    home: home.clone(),
+                    shell_cap: cap,
+                    fs_cap,
+                });
+                AuthReply::Granted { uid, gid, home }
+            }
+            _ => {
+                cap_close(cap);
+                logout(self.authd, login);
+                AuthReply::Failed
+            }
+        }
+    }
+
+    fn set_first_password(&mut self, password: &[u8]) -> SetupReply {
+        match ask(self.authd, &Request::SetFirst { password }) {
+            Answer::Refused(Status::SetupDone, _) => {
+                self.setup = false;
+                self.users = vec![String::from(authd::firstboot::ACCOUNT)];
+                SetupReply::Done
+            }
+            Answer::Refused(Status::Denied, _) => SetupReply::AlreadySet,
+            Answer::Refused(Status::TooShort, _) => SetupReply::TooShort,
+            Answer::Refused(Status::NoEntropy, _) => SetupReply::NoEntropy,
+            _ => SetupReply::Failed,
+        }
+    }
+
+    fn accounts(&self) -> FromDeskd {
+        FromDeskd::Accounts {
+            setup: self.setup,
+            users: self.users.clone(),
+        }
+    }
+
+    fn start(&mut self, id: u32) {
         let fail = |why: &str| fail(id, why);
         // a session that was never stopped must not outlive the sign-in that replaces it, also
         // when the new one then fails to start
         self.end();
-        let (badge, fs_badge) = (self.next_badge, self.next_badge + 1);
-        self.next_badge += 2;
-        if self.control.bind(badge, uid, gid, groups).is_err() {
-            return fail("cannot bind the user's identity at the file service");
+        if !self.grant.as_ref().is_some_and(|g| g.id == id) {
+            return fail("nobody has signed in for this session");
         }
-        if self.control.bind(fs_badge, uid, gid, groups).is_err() {
-            let _ = self.control.unbind(badge);
-            return fail("cannot bind the user's identity at the file service");
-        }
-        let undo = |d: &Daemon| {
-            let _ = d.control.unbind(badge);
-            let _ = d.control.unbind(fs_badge);
+        let Grant {
+            login,
+            uid,
+            home,
+            shell_cap: theirs,
+            fs_cap: mine,
+            ..
+        } = self.grant.take().expect("checked above");
+        let authd = self.authd;
+        let undo = move || {
+            cap_close(theirs);
+            cap_close(mine);
+            logout(authd, login);
         };
-        let mine = cap_derive_badged(self.ep, R_SEND | R_GRANT, fs_badge);
-        let theirs = cap_derive_badged(self.ep, R_SEND | R_GRANT, badge);
-        if mine < 0 || theirs < 0 {
-            for c in [mine, theirs] {
-                if c >= 0 {
-                    cap_close(c as u64);
-                }
-            }
-            undo(self);
-            return fail("cannot derive the session capabilities");
-        }
-        let Ok(fs) = Fs::connect(mine as u64) else {
-            cap_close(theirs as u64);
-            cap_close(mine as u64);
-            undo(self);
+        let Ok(fs) = Fs::connect(mine) else {
+            undo();
             return fail("cannot open the user's file-service session");
         };
         let (Ok((in_r, in_w)), Ok((out_r, out_w))) = (pipe(), pipe()) else {
-            cap_close(theirs as u64);
             fs.close();
-            cap_close(mine as u64);
-            undo(self);
+            undo();
             return fail("cannot create the terminal pipes");
         };
         let shell = spawn_caps_user(
             "sh",
-            &["-t", home],
+            &["-t", &home],
             // the shell passes its stream capabilities on to the programs it starts, so it needs the
             // right to grant them (as the console capabilities it mints for itself have)
             &[
-                (theirs as u64, R_SEND),
+                (theirs, R_SEND),
                 (in_r, R_RECV | R_GRANT),
                 (out_w, R_SEND | R_GRANT),
             ],
             uid,
         );
         // the shell has its own copies now: ours must go, or the pipes never report end of file
-        for c in [theirs as u64, in_r, out_w] {
+        for c in [in_r, out_w] {
             cap_close(c);
         }
         if shell < 0 {
@@ -269,17 +520,16 @@ impl Daemon {
                 cap_close(c);
             }
             fs.close();
-            cap_close(mine as u64);
-            undo(self);
+            undo();
             return fail("cannot start the shell");
         }
+        cap_close(theirs);
         self.session = Some(Session {
             id,
             shell,
-            badge,
-            fs_badge,
+            login,
             fs,
-            fs_cap: mine as u64,
+            fs_cap: mine,
             to_shell: in_w,
             from_shell: out_r,
             pending: Vec::new(),
@@ -293,11 +543,7 @@ impl Daemon {
         cap_close(s.from_shell);
         s.fs.close();
         cap_close(s.fs_cap);
-        for b in [s.badge, s.fs_badge] {
-            if self.control.unbind(b).is_err() {
-                uprintln!("deskd: cannot revoke the session identity");
-            }
-        }
+        logout(self.authd, s.login);
     }
 
     /// Ends the session, if there is one: the shell and everything it started are killed, the
@@ -318,13 +564,25 @@ impl Daemon {
 
     fn handle(&mut self, m: ToDeskd) {
         match m {
-            ToDeskd::Start {
-                session,
-                uid,
-                gid,
-                groups,
-                home,
-            } => self.start(session, uid, gid, &groups, &home),
+            ToDeskd::Auth {
+                id,
+                unlock,
+                name,
+                mut password,
+            } => {
+                let reply = self.sign_in(id, unlock, &name, &password);
+                wipe(&mut password);
+                send(&FromDeskd::Auth { id, reply });
+            }
+            ToDeskd::Setup { id, mut password } => {
+                let reply = self.set_first_password(&password);
+                wipe(&mut password);
+                if reply == SetupReply::Done {
+                    send(&self.accounts());
+                }
+                send(&FromDeskd::Setup { id, reply });
+            }
+            ToDeskd::Start { session } => self.start(session),
             ToDeskd::Input(b) => {
                 // without a session this was typed at one that has just ended
                 if let Some(s) = &mut self.session {
@@ -332,7 +590,10 @@ impl Daemon {
                 }
             }
             // the shell may have ended by itself while the request was on its way
-            ToDeskd::Stop => self.end(),
+            ToDeskd::Stop => {
+                self.end();
+                self.drop_grant();
+            }
             ToDeskd::Fs { id, req } => {
                 let rep = match &self.session {
                     Some(s) => serve(&s.fs, req),
@@ -397,6 +658,7 @@ pub extern "C" fn _start() -> ! {
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
     let mut d = Daemon::boot();
     send(&FromDeskd::Ready);
+    send(&d.accounts());
     let mut framer = Framer::new();
     let mut buf = [0u8; 512];
     let mut more = false;
@@ -420,6 +682,7 @@ pub extern "C" fn _start() -> ! {
         } else if n == 0 {
             // the desktop is gone: stop everything
             d.end();
+            kill(d.authd_pid);
             kill(d.vfsd);
             exit(0)
         } else if n != ETIMEDOUT {
