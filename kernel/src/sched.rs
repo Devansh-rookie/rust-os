@@ -1111,19 +1111,24 @@ pub fn exit_current(code: u64) -> ! {
 
 /// Kills a process on behalf of `caller`: a process may kill the processes it spawned, except a
 /// utility, which acts for the shell that started it: it may kill that shell's other children, but
-/// never the shell and never itself. A program that is confined only because what started it is
-/// confined acts for nobody but itself.
+/// never the shell and never itself, and only processes of its own user
+/// ([sandbox::may_end_sibling]). A program that is confined only because what started it is confined
+/// acts for nobody but itself.
 pub fn kill_child(caller: u32, child: u32) -> bool {
     let allowed = without_irq(|| {
         let s = SCHED.lock();
-        let scope = match s.threads.iter().find(|t| t.id == caller) {
-            Some(t) if t.acts_for_parent => t.parent,
-            Some(_) => Some(caller),
-            None => None,
+        let find = |id: u32| s.threads.iter().find(|t| t.id == id);
+        let (Some(c), Some(t)) = (find(caller), find(child)) else {
+            return false;
         };
         child != caller
-            && scope.is_some()
-            && s.threads.iter().any(|t| t.id == child && t.parent == scope)
+            && if c.acts_for_parent {
+                c.parent.is_some()
+                    && t.parent == c.parent
+                    && sandbox::may_end_sibling(&c.ident, &t.ident)
+            } else {
+                t.parent == Some(caller)
+            }
     });
     allowed && kill(child)
 }

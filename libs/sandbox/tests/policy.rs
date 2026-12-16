@@ -253,3 +253,21 @@ fn the_chosen_uid_is_inherited_and_limits_still_apply() {
     };
     assert_eq!(spawn_check_as(&SYS, "sh", &full, 1000), Err(Deny::Reserve));
 }
+
+#[test]
+fn a_utility_ends_only_its_own_users_unprivileged_siblings() {
+    let id = |class, uid| Identity {
+        class,
+        uid,
+        depth: 1,
+    };
+    let utility = session(2);
+    for class in [Class::Session, Class::App, Class::Helper] {
+        assert!(may_end_sibling(&utility, &id(class, 1000)));
+        assert!(!may_end_sibling(&utility, &id(class, 1001)));
+        assert!(!may_end_sibling(&utility, &id(class, 0)));
+    }
+    // a system service is out of reach, also for a utility that runs with its uid
+    assert!(!may_end_sibling(&utility, &id(Class::System, 1000)));
+    assert!(!may_end_sibling(&id(Class::Session, 0), &Identity::KERNEL));
+}
