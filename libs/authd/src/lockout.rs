@@ -5,8 +5,19 @@
 //! checked (and without extending the lock), so guessing during a lock gains nothing. A success
 //! resets the count. Time is a caller-supplied millisecond counter; it is only compared, never
 //! assumed to start at zero, and a clock that steps backwards cannot shorten a lock.
+//!
+//! The table treats every name alike, whether an account of that name exists or not (anything else
+//! would tell a caller which names are real), and running out of room never buys guesses:
+//! - to make room the unlocked names with the fewest failures are forgotten, but their count stays
+//!   behind in a fixed array of counters indexed by a hash of the name, and a name that comes back
+//!   starts from there, so flooding the table with names cannot reset a count (a name that shares
+//!   a counter with a forgotten one can start higher, never lower);
+//! - while every slot is locked, failures of names without a slot are counted together in one
+//!   backoff that all such names share.
+//!
+//! Both of those wear off by one failure for every `max_delay_ms` that passes.
 
-use alloc::{collections::BTreeMap, string::String};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
@@ -73,9 +84,30 @@ impl State {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TableFull;
 
+/// Counters for names the table has forgotten.
+const BUCKETS: usize = 1024;
+
+fn bucket(name: &str) -> usize {
+    // FNV-1a. It need not be secret: making another name collide only raises a count, which
+    // anybody can do by failing that name directly.
+    let h = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    (h % BUCKETS as u64) as usize
+}
+
 #[derive(Debug, Default)]
 pub struct Table {
     map: BTreeMap<String, State>,
+    /// What forgotten names leave behind: the largest failure count forgotten in each hash bucket.
+    /// Empty until the first name is forgotten.
+    forgotten: Vec<u8>,
+    /// Failures for which there was no slot, all names together.
+    overflow: State,
+    /// When `forgotten` or `overflow` last grew or wore off.
+    worn_at: u64,
+    /// The table size of the policy last used.
+    cap: usize,
 }
 
 impl Table {
@@ -95,21 +127,67 @@ impl Table {
     }
 
     pub fn check(&self, name: &str, now: u64) -> Result<(), Locked> {
-        self.state(name).check(now)
+        match self.map.get(name) {
+            Some(s) => s.check(now),
+            None if self.map.len() >= self.cap
+                && self.map.values().all(|s| s.check(now).is_err()) =>
+            {
+                self.overflow.check(now)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn wear(&mut self, now: u64, p: &Policy) {
+        let steps = now.saturating_sub(self.worn_at) / p.max_delay_ms.max(1);
+        if steps > 0 {
+            let n = u32::try_from(steps).unwrap_or(u32::MAX);
+            let less = u8::try_from(n).unwrap_or(u8::MAX);
+            for c in &mut self.forgotten {
+                *c = c.saturating_sub(less);
+            }
+            self.overflow.failures = self.overflow.failures.saturating_sub(n);
+            self.worn_at = now;
+        }
     }
 
     pub fn record_failure(&mut self, name: &str, now: u64, p: &Policy) -> Result<(), TableFull> {
+        self.wear(now, p);
+        self.cap = p.max_tracked;
         if !self.map.contains_key(name) && self.map.len() >= p.max_tracked {
-            // make room by forgetting names that are not locked right now (they lose their failure
-            // count); locked names are never evicted, so a lock cannot be flushed by name flooding
-            self.map.retain(|_, s| s.check(now).is_err());
-            if self.map.len() >= p.max_tracked {
+            // locked names are never evicted, so a lock cannot be flushed by name flooding; of the
+            // others, those with the fewest failures go, and their count stays behind as the floor
+            let unlocked = self.map.values().filter(|s| s.check(now).is_ok());
+            let Some(fewest) = unlocked.map(|s| s.failures).min() else {
+                self.overflow.record_failure(now, p);
+                self.worn_at = now;
                 return Err(TableFull);
+            };
+            if self.forgotten.is_empty() {
+                self.forgotten.resize(BUCKETS, 0);
             }
+            let forgotten = &mut self.forgotten;
+            let left = u8::try_from(fewest).unwrap_or(u8::MAX);
+            self.map.retain(|n, s| {
+                let keep = s.check(now).is_err() || s.failures > fewest;
+                if !keep {
+                    let c = &mut forgotten[bucket(n)];
+                    *c = (*c).max(left);
+                }
+                keep
+            });
+            self.worn_at = now;
         }
+        let before = self
+            .forgotten
+            .get(bucket(name))
+            .map_or(0, |&c| u32::from(c));
         self.map
             .entry(String::from(name))
-            .or_default()
+            .or_insert(State {
+                failures: before,
+                locked_until: 0,
+            })
             .record_failure(now, p);
         Ok(())
     }
@@ -222,6 +300,83 @@ mod tests {
         t.record_success("alice");
         assert!(t.check("alice", 0).is_ok());
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn a_flood_of_new_names_does_not_reset_a_count() {
+        let mut t = Table::new();
+        for _ in 0..3 {
+            t.record_failure("root", 0, &P).unwrap();
+        }
+        for i in 0..100 {
+            t.record_failure(&alloc::format!("junk{i}"), 0, &P).unwrap();
+        }
+        assert!(t.len() <= P.max_tracked);
+        t.record_failure("root", 0, &P).unwrap();
+        assert!(t.check("root", 0).is_err(), "the fourth failure locks");
+    }
+
+    #[test]
+    fn a_name_that_is_evicted_comes_back_with_its_count() {
+        let mut t = Table::new();
+        for n in ["root", "a", "b", "c"] {
+            for _ in 0..3 {
+                t.record_failure(n, 0, &P).unwrap();
+            }
+        }
+        t.record_failure("d", 0, &P).unwrap();
+        assert_eq!(t.state("root").failures(), 0, "root was evicted");
+        t.record_failure("root", 0, &P).unwrap();
+        assert!(t.check("root", 0).is_err(), "the fourth failure locks");
+    }
+
+    #[test]
+    fn what_eviction_left_behind_wears_off_one_step_per_longest_lock() {
+        let fill = |t: &mut Table| {
+            for n in ["a", "b", "c", "d"] {
+                for _ in 0..3 {
+                    t.record_failure(n, 0, &P).unwrap();
+                }
+            }
+            t.record_failure("e", 0, &P).unwrap();
+        };
+        let mut t = Table::new();
+        fill(&mut t);
+        t.record_failure("a", P.max_delay_ms - 1, &P).unwrap();
+        assert_eq!(t.state("a").failures(), 4);
+        let mut t = Table::new();
+        fill(&mut t);
+        t.record_failure("a", P.max_delay_ms, &P).unwrap();
+        assert_eq!(t.state("a").failures(), 3);
+        let mut t = Table::new();
+        fill(&mut t);
+        t.record_failure("a", 100 * P.max_delay_ms, &P).unwrap();
+        assert_eq!(t.state("a").failures(), 1);
+    }
+
+    #[test]
+    fn failures_that_find_no_room_share_one_backoff() {
+        let mut t = Table::new();
+        let long = Policy {
+            base_delay_ms: 8000,
+            ..P
+        };
+        for n in ["a", "b", "c", "d"] {
+            for _ in 0..4 {
+                t.record_failure(n, 0, &long).unwrap();
+            }
+        }
+        for i in 0..4 {
+            let n = alloc::format!("new{i}");
+            assert!(t.check(&n, 0).is_ok());
+            assert_eq!(t.record_failure(&n, 0, &long), Err(TableFull));
+        }
+        // past the free attempts, every name without a slot waits, whether tried before or not
+        assert!(t.check("new0", 0).is_err());
+        assert!(t.check("never-tried", 0).is_err());
+        assert_eq!(t.len(), 4);
+        // once a slot can be had again, so can an attempt
+        assert!(t.check("never-tried", 8000).is_ok());
     }
 
     #[test]
