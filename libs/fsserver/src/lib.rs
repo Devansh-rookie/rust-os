@@ -555,7 +555,7 @@ impl Server {
         }
     }
 
-    /// ReplaceFrom, and with `expect` (inode number, owner) ReplaceFromIf.
+    /// ReplaceFrom, and with `expect` (file id, owner) ReplaceFromIf.
     fn replace_from(
         &mut self,
         slot: usize,
@@ -584,7 +584,7 @@ impl Server {
         if matches!(node.kind, Kind::Dir { .. }) {
             return Err(Reply::err(EISDIR));
         }
-        let found = (target as u64, node.uid);
+        let found = (self.vfs.file_id(target).map_err(fail)?, node.uid);
         // before the comparison: who may not write the file learns nothing about which it is
         self.vfs
             .check_access(&cred, target, Access::W)
@@ -708,7 +708,8 @@ impl Server {
                 self.unconfined(slot)?;
                 let h = self.handle_of(slot, handle, 0)?;
                 let st = self.vfs.stat_ino(h.ino).map_err(fail)?;
-                Ok(Reply::new(OK, h.ino as u64, st.uid as u64))
+                let id = self.vfs.file_id(h.ino).map_err(fail)?;
+                Ok(Reply::new(OK, id, st.uid as u64))
             }
             Request::Ident { path } => {
                 self.unconfined(slot)?;
@@ -718,7 +719,8 @@ impl Server {
                     .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let st = self.vfs.stat_ino(ino).map_err(fail)?;
-                Ok(Reply::new(OK, ino as u64, st.uid as u64))
+                let id = self.vfs.file_id(ino).map_err(fail)?;
+                Ok(Reply::new(OK, id, st.uid as u64))
             }
             Request::Truncate { handle, len } => {
                 let h = self.handle_of(slot, handle, O_WRITE)?;

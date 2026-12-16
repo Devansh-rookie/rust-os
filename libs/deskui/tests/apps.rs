@@ -93,6 +93,17 @@ impl Fs {
                 f.extend_from_slice(&data);
                 FsRep::Wrote(data.len() as u32)
             }
+            FsReq::Stage { path, data, .. } => match self.0.get_mut(&path) {
+                Some(f) => {
+                    f.extend_from_slice(&data);
+                    FsRep::Wrote(data.len() as u32)
+                }
+                None => FsRep::Err(-2),
+            },
+            FsReq::Abort { path } => {
+                self.0.remove(&path);
+                FsRep::Done
+            }
             FsReq::Mkdir { path } => {
                 self.0.insert(path, Vec::new());
                 FsRep::Done
@@ -308,4 +319,51 @@ fn a_reply_to_the_previous_session_is_not_given_to_the_next_one() {
         d.files().busy(),
         "bob's listing still waits for its own answer"
     );
+}
+
+/// Answers the desktop's requests until it has none left, except that a save over a file is
+/// refused: the name stands for another file by now.
+fn pump_replaced(fs: &mut Fs, d: &mut Desk) {
+    for _ in 0..100 {
+        let reqs = d.take_fs_requests();
+        if reqs.is_empty() {
+            return;
+        }
+        for (id, r) in reqs {
+            let rep = match r {
+                FsReq::Commit { over: Some(_), .. } => FsRep::Err(-116),
+                r => fs.serve(r),
+            };
+            d.fs_reply(id, rep);
+        }
+    }
+    panic!("the requests do not end");
+}
+
+#[test]
+fn text_whose_file_was_replaced_is_saved_as_a_copy_in_the_home() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    fs.0.insert("/home/alice/notes.txt".into(), b"old".to_vec());
+    d.open(Kind::Files);
+    fs.pump(&mut d);
+    assert!(d.key(Key::Enter, Mods::default()));
+    fs.pump(&mut d);
+    typed(&mut d, "!");
+    fs.0.insert("/home/alice/notes.txt".into(), b"new".to_vec());
+    assert!(d.key(Key::Char('s'), CTRL));
+    pump_replaced(&mut fs, &mut d);
+    assert!(d.editor().dirty);
+    assert_eq!(d.editor().text(), "!old");
+    let status = &d.editor().status;
+    assert!(
+        status.contains("replaced") && status.contains("copy in /home/alice"),
+        "{status}"
+    );
+    assert!(d.key(Key::Char('s'), CTRL));
+    pump_replaced(&mut fs, &mut d);
+    assert_eq!(fs.0["/home/alice/notes.txt"], b"new");
+    assert_eq!(fs.0["/home/alice/notes-2.txt"], b"!old");
+    assert_eq!(d.editor().status, "Saved /home/alice/notes-2.txt");
+    assert!(!d.editor().dirty);
 }

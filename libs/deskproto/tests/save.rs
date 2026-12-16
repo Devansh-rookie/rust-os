@@ -223,10 +223,9 @@ impl Desk {
             FsRep::Done => {}
             other => return other,
         }
-        let wrote = self.ask(FsReq::Write {
+        let wrote = self.ask(FsReq::Stage {
             path: path(),
             offset: 0,
-            truncate: true,
             data: text.as_bytes().to_vec(),
         });
         assert_eq!(wrote, FsRep::Wrote(text.len() as u32));
@@ -244,7 +243,7 @@ impl Desk {
             self.doc = Some((to.into(), file));
             return FsRep::Done;
         }
-        assert_eq!(self.ask(FsReq::Remove { path: path() }), FsRep::Done);
+        assert_eq!(self.ask(FsReq::Abort { path: path() }), FsRep::Done);
         done
     }
 }
@@ -368,12 +367,11 @@ fn until_the_commit_the_target_is_untouched() {
     d.file("/srv/board", "old", (0, 0), 0o666);
     let temp = || String::from("/srv/.save~00");
     assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
-    for (offset, truncate) in [(0, true), (4, false)] {
+    for offset in [0, 4] {
         let data = b"half".to_vec();
-        let req = FsReq::Write {
+        let req = FsReq::Stage {
             path: temp(),
             offset,
-            truncate,
             data,
         };
         assert_eq!(d.ask(req), FsRep::Wrote(4));
@@ -475,6 +473,23 @@ fn a_file_the_user_took_away_from_a_directory_of_their_own_can_be_saved_again() 
 }
 
 #[test]
+fn a_file_that_was_removed_and_made_again_under_the_same_name() {
+    let mut d = Desk::new();
+    d.file("/home/alice/notes", "text", (1000, 100), 0o644);
+    assert_eq!(d.load("/home/alice/notes"), FsRep::Data(b"text".to_vec()));
+    // rm notes; echo new > notes: same name, same owner, and the inode the old file had
+    let slot = d.fs.s.vfs().resolve("/", "/home/alice/notes", true);
+    d.remove("/home/alice/notes");
+    d.file("/home/alice/notes", "new", (1000, 100), 0o644);
+    assert_eq!(d.fs.s.vfs().resolve("/", "/home/alice/notes", true), slot);
+    assert_eq!(
+        d.save("/home/alice/notes", "text and more", true),
+        FsRep::Err(ESTALE)
+    );
+    assert_eq!(d.look("/home/alice/notes").0, "new");
+}
+
+#[test]
 fn a_new_file_that_was_swapped_before_the_second_save() {
     let mut d = Desk::new();
     d.bobs_dir("/srv/bob", 0o777);
@@ -505,7 +520,7 @@ fn the_text_is_not_written_where_somebody_else_could_put_another_file() {
     assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
     assert_eq!(d.names("/srv/bob"), ["notes"]);
     assert_eq!(d.names("/home/alice"), [".save~00"]);
-    assert_eq!(d.ask(FsReq::Remove { path: temp() }), FsRep::Done);
+    assert_eq!(d.ask(FsReq::Abort { path: temp() }), FsRep::Done);
     assert!(d.names("/home/alice").is_empty());
 }
 
@@ -583,10 +598,9 @@ fn a_directory_that_is_swapped_from_above_during_a_save() {
         fs.write("/srv/bob/mine/.save~00", 0, true, b"").unwrap();
         fs.chmod("/srv/bob/mine/.save~00", 0o666).unwrap();
     });
-    let req = FsReq::Write {
+    let req = FsReq::Stage {
         path: temp(),
         offset: 0,
-        truncate: true,
         data: b"private".to_vec(),
     };
     assert_eq!(d.ask(req), FsRep::Wrote(7));
@@ -709,4 +723,105 @@ fn a_file_gone_from_a_directory_that_others_can_swap_is_not_made_anew() {
         FsRep::Err(ESTALE)
     );
     assert!(d.names("/srv/bob/mine").is_empty());
+}
+
+#[test]
+fn deleting_a_file_named_like_the_temporary_file_does_not_touch_a_save() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    d.file("/shared/.save~00", "bobs", BOB, 0o666);
+    let temp = || String::from("/shared/.save~00");
+    let chunk = |offset, text: &str| FsReq::Stage {
+        path: temp(),
+        offset,
+        data: text.as_bytes().to_vec(),
+    };
+    assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
+    assert_eq!(d.ask(chunk(0, "priv")), FsRep::Wrote(4));
+    // Delete in the Files app, between two chunks: it is about the file that is listed
+    assert_eq!(d.ask(FsReq::Remove { path: temp() }), FsRep::Done);
+    assert!(d.names("/shared").is_empty());
+    assert_eq!(d.names("/home/alice"), [".save~00"]);
+    d.bob(|fs| {
+        fs.write("/shared/.save~00", 0, true, b"bait").unwrap();
+        fs.chmod("/shared/.save~00", 0o666).unwrap();
+    });
+    assert_eq!(d.ask(chunk(4, "ate")), FsRep::Wrote(3));
+    assert_eq!(d.look("/shared/.save~00").0, "bait");
+    let done = d.ask(FsReq::Commit {
+        from: temp(),
+        to: "/home/alice/mine".into(),
+        over: None,
+    });
+    assert!(matches!(done, FsRep::Saved(_)), "{done:?}");
+    assert_eq!(d.look("/home/alice/mine").0, "private");
+}
+
+#[test]
+fn a_save_without_its_temporary_file_reaches_nothing() {
+    let mut d = Desk::new();
+    d.bobs_dir("/shared", 0o777);
+    let temp = || String::from("/shared/.save~00");
+    let chunk = |offset| FsReq::Stage {
+        path: temp(),
+        offset,
+        data: b"private".to_vec(),
+    };
+    let commit = || FsReq::Commit {
+        from: temp(),
+        to: "/home/alice/mine".into(),
+        over: None,
+    };
+    let bait = |d: &mut Desk| {
+        d.bob(|fs| {
+            fs.write("/shared/.save~00", 0, true, b"bait").unwrap();
+            fs.chmod("/shared/.save~00", 0o666).unwrap();
+        });
+    };
+    let refused = |d: &mut Desk| {
+        assert_eq!(d.ask(chunk(7)), FsRep::Err(ENOENT));
+        assert_eq!(d.ask(commit()), FsRep::Err(ENOENT));
+        assert_eq!(d.ask(FsReq::Abort { path: temp() }), FsRep::Done);
+        assert_eq!(d.look("/shared/.save~00").0, "bait");
+        assert!(!d.names("/home/alice").contains(&"mine".into()));
+    };
+    bait(&mut d);
+    refused(&mut d);
+    // the daemon's state of the save went with its session
+    assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
+    assert_eq!(d.ask(chunk(0)), FsRep::Wrote(7));
+    d.sign_in_again();
+    refused(&mut d);
+    // the user removed the file itself, and another one has its name
+    d.fs.unlink("/home/alice/.save~00").unwrap();
+    assert_eq!(d.ask(FsReq::Create { path: temp() }), FsRep::Done);
+    d.fs.unlink("/home/alice/.save~00").unwrap();
+    d.fs.write("/home/alice/.save~00", 0, true, b"other")
+        .unwrap();
+    refused(&mut d);
+    assert_eq!(d.look("/home/alice/.save~00").0, "other");
+}
+
+#[test]
+fn what_earlier_sessions_left_behind_is_cleared_away() {
+    let mut d = Desk::new();
+    for n in 0..100 {
+        match n {
+            5 => d.fs.mkdir("/home/alice/.save~05").unwrap(),
+            7 => d.file("/home/alice/.save~07", "not hers", BOB, 0o644),
+            _ => d.fs.create(&format!("/home/alice/.save~{n:02}")).unwrap(),
+        }
+    }
+    d.file(
+        "/home/alice/.save~notes",
+        "a name of another kind",
+        (1000, 100),
+        0o600,
+    );
+    d.sign_in_again();
+    assert_eq!(d.save("/home/alice/fresh", "text", true), FsRep::Done);
+    let mut names = d.names("/home/alice");
+    names.sort();
+    assert_eq!(names, [".save~05", ".save~07", ".save~notes", "fresh"]);
+    assert_eq!(d.look("/home/alice/.save~07").0, "not hers");
 }

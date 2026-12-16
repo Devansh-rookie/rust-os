@@ -3,10 +3,11 @@
 //! run it against the real file service.
 //!
 //! The Editor loads a document with `Load`, which also tells it which file it got, and saves in
-//! three steps: `Create` a temporary file, `Write` the text to it, `Commit` it under the target's
-//! name. Whether the user may save is a question about the target alone, and the commit keeps it
-//! that way: an existing file takes the temporary file's contents and stays the same file, with
-//! its owner, group and mode.
+//! three steps: `Create` a temporary file, `Stage` the text in it, `Commit` it under the target's
+//! name (or `Abort`). Only these reach the temporary file, and they reach nothing else: every
+//! other request means the path it says. Whether the user may save is a question about the target
+//! alone, and the commit keeps it that way: an existing file takes the temporary file's contents
+//! and stays the same file, with its owner, group and mode.
 //!
 //! Other users may be able to change what a name stands for, between any two requests and while
 //! the user is signed out. So the temporary file is kept in the user's home, whose path only the
@@ -50,6 +51,19 @@ pub trait UserFs {
 /// How many names are tried for a temporary file in the home directory.
 const MAX_ASIDE: u32 = 100;
 
+fn aside_name(home: &str, n: u32) -> String {
+    format!("{}/.save~{n:02}", home.trim_end_matches('/'))
+}
+
+/// The temporary file of a save in progress.
+struct Aside {
+    /// The name it was asked for under.
+    asked: String,
+    /// The name it really has.
+    real: String,
+    file: Ident,
+}
+
 /// The document that is being loaded.
 struct Loading {
     path: String,
@@ -63,9 +77,9 @@ pub struct Files {
     /// The user the session acts as.
     uid: u32,
     loading: Option<Loading>,
-    /// The temporary file of the save in progress: the name it was asked for under, and the name
-    /// it really has.
-    aside: Option<(String, String)>,
+    aside: Option<Aside>,
+    /// What earlier sessions left of their saves has been cleared away.
+    swept: bool,
 }
 
 impl Files {
@@ -75,6 +89,7 @@ impl Files {
             uid,
             loading: None,
             aside: None,
+            swept: false,
         }
     }
 
@@ -102,10 +117,12 @@ impl Files {
         true
     }
 
-    fn real<'a>(&'a self, path: &'a str) -> &'a str {
+    /// The temporary file of the save that asked for it as `path`; ENOENT when that save has
+    /// none (any more). Never `path` itself: that can be anybody's file.
+    fn staged<F: UserFs>(&self, fs: &mut F, path: &str) -> Result<String, i32> {
         match &self.aside {
-            Some((asked, real)) if asked == path => real,
-            _ => path,
+            Some(a) if a.asked == path && fs.ident(&a.real) == Ok(a.file) => Ok(a.real.clone()),
+            _ => Err(ENOENT),
         }
     }
 
@@ -129,19 +146,28 @@ impl Files {
                 offset,
                 truncate,
                 data,
-            } => FsRep::Wrote(fs.write(self.real(&path), offset, truncate, &data)? as u32),
+            } => FsRep::Wrote(fs.write(&path, offset, truncate, &data)? as u32),
+            FsReq::Stage { path, offset, data } => {
+                let real = self.staged(fs, &path)?;
+                FsRep::Wrote(fs.write(&real, offset, false, &data)? as u32)
+            }
+            FsReq::Abort { path } => {
+                if let Ok(real) = self.staged(fs, &path) {
+                    fs.unlink(&real)?;
+                }
+                self.finished(&path);
+                FsRep::Done
+            }
             FsReq::Mkdir { path } => {
                 fs.mkdir(&path)?;
                 FsRep::Done
             }
             FsReq::Remove { path } => {
-                let real = String::from(self.real(&path));
-                if fs.stat(&real)?.1 {
-                    fs.rmdir(&real)?;
+                if fs.stat(&path)?.1 {
+                    fs.rmdir(&path)?;
                 } else {
-                    fs.unlink(&real)?;
+                    fs.unlink(&path)?;
                 }
-                self.finished(&path);
                 FsRep::Done
             }
             FsReq::Create { path } => {
@@ -149,7 +175,7 @@ impl Files {
                 FsRep::Done
             }
             FsReq::Commit { from, to, over } => {
-                let real = String::from(self.real(&from));
+                let real = self.staged(fs, &from)?;
                 let file = self.commit(fs, &real, &to, over)?;
                 self.finished(&from);
                 FsRep::Saved(file)
@@ -159,7 +185,7 @@ impl Files {
 
     /// The temporary file asked for as `path` is gone.
     fn finished(&mut self, path: &str) {
-        if matches!(&self.aside, Some((asked, _)) if asked == path) {
+        if matches!(&self.aside, Some(a) if a.asked == path) {
             self.aside = None;
         }
     }
@@ -193,26 +219,37 @@ impl Files {
     }
 
     fn create<F: UserFs>(&mut self, fs: &mut F, path: String) -> Result<(), i32> {
-        match self.aside.take() {
-            Some((asked, real)) if asked == path => {
-                self.aside = Some((asked, real));
+        if let Some(old) = &self.aside {
+            let live = self.staged(fs, &old.asked);
+            if old.asked == path && live.is_ok() {
                 return Err(EEXIST);
             }
             // a save that was given up without removing its temporary file
-            Some((_, old)) => {
-                let _ = fs.unlink(&old);
+            if let Ok(real) = live {
+                let _ = fs.unlink(&real);
             }
-            None => {}
+            self.aside = None;
         }
         // a home that others can rearrange is no place for text that is nobody else's business
         if !self.private(fs, &self.home) {
             return Err(EACCES);
         }
+        if !self.swept {
+            self.sweep(fs);
+            self.swept = true;
+        }
         for n in 0..MAX_ASIDE {
-            let real = format!("{}/.save~{n:02}", self.home.trim_end_matches('/'));
+            let real = aside_name(&self.home, n);
             match fs.create(&real) {
                 Ok(()) => {
-                    self.aside = Some((path, real));
+                    let file = fs.ident(&real).inspect_err(|_| {
+                        let _ = fs.unlink(&real);
+                    })?;
+                    self.aside = Some(Aside {
+                        asked: path,
+                        real,
+                        file,
+                    });
                     return Ok(());
                 }
                 Err(EEXIST) => {}
@@ -220,6 +257,19 @@ impl Files {
             }
         }
         Err(EEXIST)
+    }
+
+    /// Removes the temporary files of saves that were cut off, which would otherwise use up the
+    /// names for good. Called before the session's first save, when none of them can be its own.
+    fn sweep<F: UserFs>(&self, fs: &mut F) {
+        for n in 0..MAX_ASIDE {
+            let name = aside_name(&self.home, n);
+            if fs.ident(&name).is_ok_and(|f| f.uid == self.uid)
+                && matches!(fs.stat(&name), Ok((_, false, _)))
+            {
+                let _ = fs.unlink(&name);
+            }
+        }
     }
 
     /// Gives the finished file `from` the name `to`, and says which file `to` is then. Until the

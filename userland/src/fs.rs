@@ -178,7 +178,7 @@ impl Fs {
         let r = Request::ReplaceFromIf { from, to, ino, uid };
         self.call(r).map(|_| ())
     }
-    /// (inode number, owning uid) of the file a path names.
+    /// (file id, owning uid) of the file a path names (see [Request::Ident]).
     pub fn ident(&self, path: &str) -> Res<(u64, u32)> {
         let r = self.call(Request::Ident { path })?;
         Ok((r.a, r.b as u32))

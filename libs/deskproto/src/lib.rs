@@ -47,8 +47,9 @@ pub enum ProtoError {
 /// Which file a name stood for when it was loaded or saved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ident {
+    /// The file service's id for the file, which no later file gets (inode numbers are used again).
     pub ino: u64,
-    /// The owner: inode numbers are used again.
+    /// The owner: a file that has changed hands is not the file that was opened.
     pub uid: u32,
 }
 
@@ -86,7 +87,7 @@ pub enum FsReq {
     Create {
         path: String,
     },
-    /// Makes the finished file `from` what `to` names, in one step, and answers with
+    /// Makes the finished temporary file created as `from` what `to` names, in one step, and answers with
     /// [FsRep::Saved]. With `over`, the document was loaded from or saved as that file: the file
     /// takes the contents and keeps its owner, group and mode, and nothing happens (ESTALE) if
     /// `to` names another file by now. Without `over` anything at `to` is EEXIST.
@@ -102,6 +103,18 @@ pub enum FsReq {
         path: String,
         offset: u64,
         len: u32,
+    },
+    /// Writes to the temporary file that was created as `path`, answered with [FsRep::Wrote];
+    /// ENOENT if there is no such file any more. Nothing else is ever written by it.
+    Stage {
+        path: String,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Gives up the save whose temporary file was created as `path`, and removes that file if it
+    /// is still there. Nothing else is ever removed by it.
+    Abort {
+        path: String,
     },
 }
 
@@ -403,6 +416,16 @@ impl FsReq {
                 w.u64(*offset);
                 w.u32(*len);
             }
+            FsReq::Stage { path, offset, data } => {
+                w.u8(10);
+                w.str(path);
+                w.u64(*offset);
+                w.bytes(data);
+            }
+            FsReq::Abort { path } => {
+                w.u8(11);
+                w.str(path);
+            }
         }
     }
 
@@ -457,6 +480,14 @@ impl FsReq {
                 }
                 FsReq::Load { path, offset, len }
             }
+            10 => {
+                let (path, offset, data) = (r.path()?, r.u64()?, r.bytes()?);
+                if data.len() > MAX_DATA {
+                    return Err(ProtoError::Malformed);
+                }
+                FsReq::Stage { path, offset, data }
+            }
+            11 => FsReq::Abort { path: r.path()? },
             _ => return Err(ProtoError::Malformed),
         })
     }
@@ -948,6 +979,18 @@ mod tests {
                     offset: 1 << 40,
                     len: 800,
                 },
+            },
+            ToDeskd::Fs {
+                id: 17,
+                req: FsReq::Stage {
+                    path: p(),
+                    offset: 1 << 40,
+                    data: vec![1; 800],
+                },
+            },
+            ToDeskd::Fs {
+                id: 18,
+                req: FsReq::Abort { path: p() },
             },
         ]
     }

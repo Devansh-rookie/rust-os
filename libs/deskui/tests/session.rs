@@ -1222,7 +1222,7 @@ fn kept_text_is_saved_over_the_file_it_was_loaded_from() {
     assert!(matches!(req, FsReq::Create { .. }), "{req:?}");
     d.fs_reply(id, FsRep::Done);
     let (id, req) = next(&mut d);
-    assert!(matches!(req, FsReq::Write { .. }), "{req:?}");
+    assert!(matches!(req, FsReq::Stage { .. }), "{req:?}");
     d.fs_reply(id, FsRep::Wrote(5));
     let (_, req) = next(&mut d);
     let FsReq::Commit { to, over, .. } = req else {

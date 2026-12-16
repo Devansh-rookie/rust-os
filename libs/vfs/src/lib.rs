@@ -150,6 +150,11 @@ pub struct Vfs {
     /// user and primary group.
     pub cred: Option<Cred>,
     nodes: Vec<Option<Node>>,
+    /// Beside each slot of `nodes`, which of the files that have had the slot is in it (see
+    /// [Vfs::file_id]). Not part of a saved tree.
+    ids: Vec<u64>,
+    next_id: u64,
+    id_base: u64,
     free: Vec<Ino>,
     /// Current time (seconds), set by the caller; stamped on changes.
     pub now: u64,
@@ -269,6 +274,9 @@ impl Vfs {
         Vfs {
             cred: None,
             nodes: vec![Some(root)],
+            ids: vec![0],
+            next_id: 1,
+            id_base: 0,
             free: Vec::new(),
             now: 0,
             capacity: DEFAULT_CAPACITY,
@@ -501,6 +509,9 @@ impl Vfs {
         };
         let (mut names, mut subdirs) = (Vec::new(), Vec::new());
         let (mut seen, mut stack, mut free) = (Vec::new(), Vec::new(), Vec::new());
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(n).map_err(|_| oom)?;
+        ids.extend(0..n as u64);
         names.try_reserve_exact(n).map_err(|_| oom)?;
         subdirs.try_reserve_exact(n).map_err(|_| oom)?;
         seen.try_reserve_exact(n).map_err(|_| oom)?;
@@ -624,6 +635,9 @@ impl Vfs {
             cred: None,
             scope: None,
             nodes,
+            ids,
+            next_id: n as u64,
+            id_base: 0,
             free,
             now,
             capacity,
@@ -648,6 +662,21 @@ impl Vfs {
         }
         v.changes = 0; // nothing differs from what was saved
         Ok(v)
+    }
+
+    /// A number for the node in slot `ino` that no other node of this Vfs has or will have, unlike
+    /// the inode number, which the next node created can get. It stands for the node only as long
+    /// as this Vfs lives: a saved tree does not contain it (see [Vfs::set_id_base]).
+    pub fn file_id(&self, ino: Ino) -> Res<u64> {
+        self.node(ino)?;
+        Ok(self.id_base.wrapping_add(self.ids[ino]))
+    }
+
+    /// Where the numbers [Vfs::file_id] gives start. A service whose clients can outlive it sets
+    /// this to something else every time it starts, so a number from before a restart is not the
+    /// number of a file after it.
+    pub fn set_id_base(&mut self, base: u64) {
+        self.id_base = base;
     }
 
     pub fn node(&self, ino: Ino) -> Res<&Node> {
@@ -683,11 +712,15 @@ impl Vfs {
             ctime: self.now,
             nlink,
         };
+        let id = self.next_id;
+        self.next_id += 1;
         if let Some(i) = self.free.pop() {
             self.nodes[i] = Some(node);
+            self.ids[i] = id;
             i
         } else {
             self.nodes.push(Some(node));
+            self.ids.push(id);
             self.nodes.len() - 1
         }
     }

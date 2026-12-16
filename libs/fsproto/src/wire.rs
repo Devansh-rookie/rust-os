@@ -144,8 +144,9 @@ pub enum Request<'a> {
         ino: u64,
         uid: u32,
     },
-    /// Which file a path names. Reply: a = its inode number, b = the uid owning it. Numbers are
-    /// used again after a file is gone, so only the two together say "the same file".
+    /// Which file a path names. Reply: a = its file id (not the inode number: an id is not given
+    /// to another file, also after this one is gone, nor known again after the service has
+    /// restarted), b = the uid owning it.
     Ident {
         path: &'a str,
     },

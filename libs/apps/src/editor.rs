@@ -2,7 +2,7 @@
 use crate::xfer::{Loader, MAX_FILE, Saver, Step, XferError};
 use alloc::{format, string::String, vec, vec::Vec};
 use deskproto::{FsRep, FsReq, Ident, MAX_PATH};
-use fsproto::wire::{EEXIST, ENAMETOOLONG};
+use fsproto::wire::{EEXIST, ENAMETOOLONG, ESTALE};
 
 /// Longest line in characters (the window scrolls sideways).
 pub const MAX_LINE: usize = 400;
@@ -94,6 +94,9 @@ pub struct Editor {
     /// all; without one it takes only a name that is free. It stays with the text when the text
     /// outlives its session.
     file: Option<Ident>,
+    /// The user's home directory, if the Editor was told: where the text goes once it can no
+    /// longer be saved over its file.
+    home: Option<String>,
     io: Io,
 }
 
@@ -135,8 +138,13 @@ impl Editor {
             edits: 0,
             untitled: false,
             file: None,
+            home: None,
             io: Io::Idle,
         }
+    }
+
+    pub fn set_home(&mut self, home: &str) {
+        self.home = Some(home.into());
     }
 
     /// An empty document nobody named: it is saved as `path` if that is free, otherwise under
@@ -236,7 +244,22 @@ impl Editor {
     }
 
     fn not_saved(&mut self, why: XferError) -> Option<FsReq> {
-        self.status = format!("Not saved: {}", why.message());
+        self.status = match &self.home {
+            // the name stands for another file now, and always will for this text: the next save
+            // makes a new file of the user's own, under a name that is free
+            Some(home) if why == XferError::Fs(ESTALE) => {
+                let dir = home.trim_end_matches('/');
+                let name = &self.path[self.path.rfind('/').map_or(0, |i| i + 1)..];
+                let mut to = format!("{dir}/{name}");
+                if to.len() > MAX_PATH {
+                    to = format!("{dir}/untitled.txt");
+                }
+                let status = format!("File was replaced. Ctrl+S saves a copy in {home}");
+                (self.path, self.untitled, self.file) = (to, true, None);
+                status
+            }
+            _ => format!("Not saved: {}", why.message()),
+        };
         None
     }
 
@@ -254,7 +277,7 @@ impl Editor {
             Phase::Creating { tried, data } => match rep {
                 FsRep::Done => match Saver::start(&temp, data) {
                     Ok((saver, r)) => (Phase::Writing(saver), r),
-                    Err(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+                    Err(e) => (Phase::Cleaning(e), FsReq::Abort { path: temp.clone() }),
                 },
                 FsRep::Err(EEXIST) => {
                     let Some(next) = temp_name(&path, tried + 1) else {
@@ -278,7 +301,7 @@ impl Editor {
                         over: self.file,
                     },
                 ),
-                Step::Failed(e) => (Phase::Cleaning(e), FsReq::Remove { path: temp.clone() }),
+                Step::Failed(e) => (Phase::Cleaning(e), FsReq::Abort { path: temp.clone() }),
             },
             Phase::Committing => {
                 let why = match rep {
@@ -312,7 +335,7 @@ impl Editor {
                     };
                     (Phase::Committing, r)
                 } else {
-                    (Phase::Cleaning(why), FsReq::Remove { path: temp.clone() })
+                    (Phase::Cleaning(why), FsReq::Abort { path: temp.clone() })
                 }
             }
             // whether or not the temporary file could be removed, the first failure is the news

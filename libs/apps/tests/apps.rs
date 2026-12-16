@@ -93,12 +93,22 @@ impl Fake {
                 let file = self.ident(&path);
                 FsRep::Loaded { file, data }
             }
-            FsReq::Write {
-                path,
-                offset,
-                truncate,
-                data,
-            } => {
+            req @ (FsReq::Write { .. } | FsReq::Stage { .. }) => {
+                let (path, offset, truncate, data) = match req {
+                    FsReq::Write {
+                        path,
+                        offset,
+                        truncate,
+                        data,
+                    } => (path, offset, truncate, data),
+                    FsReq::Stage { path, offset, data } => {
+                        if !self.files.contains_key(&path) {
+                            return FsRep::Err(ENOENT);
+                        }
+                        (path, offset, false, data)
+                    }
+                    _ => unreachable!(),
+                };
                 if path.ends_with("/secret") {
                     return FsRep::Err(EACCES);
                 }
@@ -132,6 +142,10 @@ impl Fake {
                 } else {
                     FsRep::Err(ENOENT)
                 }
+            }
+            FsReq::Abort { path } => {
+                self.files.remove(&path);
+                FsRep::Done
             }
             FsReq::Create { path } => {
                 if self.files.contains_key(&path) || self.dirs.contains(&path) {
@@ -472,7 +486,7 @@ fn a_save_of_several_chunks_writes_one_snapshot() {
     let text: String = (0..30).map(|_| format!("{}\n", "y".repeat(100))).collect();
     e.set_text(text.as_bytes()).unwrap();
     let mut second = e.save().unwrap();
-    while !matches!(second, FsReq::Write { offset: 1.., .. }) {
+    while !matches!(second, FsReq::Stage { offset: 1.., .. }) {
         let rep = fs.serve(second);
         second = e.reply(rep).expect("a second chunk");
     }
@@ -691,4 +705,36 @@ fn chunks_of_two_different_files_are_not_one_document() {
     assert!(e.reply(FsRep::Loaded { file, data }).is_none());
     assert_eq!(e.text(), "");
     assert_eq!(e.path, "/x");
+}
+
+#[test]
+fn text_whose_file_was_replaced_goes_to_a_free_name_in_the_home() {
+    let mut fs = Fake::new();
+    fs.dirs.push("/shared".into());
+    fs.files.insert("/shared/a.txt".into(), b"old".to_vec());
+    let mut e = Editor::new("/x");
+    e.set_home("/home/alice");
+    let r = e.open("/shared/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    e.type_char('!');
+    fs.inos.remove("/shared/a.txt");
+    fs.files.insert("/shared/a.txt".into(), b"bait".to_vec());
+    fs.ident("/shared/a.txt");
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert!(e.dirty, "{}", e.status);
+    assert_eq!(e.text(), "!old");
+    assert_eq!(
+        e.status,
+        "File was replaced. Ctrl+S saves a copy in /home/alice"
+    );
+    // the home has a file of that name already, which is not touched either
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/shared/a.txt"], b"bait");
+    assert_eq!(fs.files["/home/alice/a.txt"], b"hello\nworld\n");
+    assert_eq!(fs.files["/home/alice/a-2.txt"], b"!old");
+    assert_eq!(e.status, "Saved /home/alice/a-2.txt");
+    assert!(!e.dirty);
+    assert!(!fs.files.keys().any(|p| p.contains(".save~")));
 }
