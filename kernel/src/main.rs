@@ -143,6 +143,12 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
+        if sys::login() {
+            // the login on the serial console is the session: stay up, asleep, until the machine is stopped
+            loop {
+                sched::sleep_ms(1000);
+            }
+        }
         virtio_blk::shutdown_flush();
         semihosting::exit(0)
     };
@@ -170,8 +176,12 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         if !damaged.is_empty() {
             disp.present(&canvas, &damaged);
         }
-        // sleep until the next timer tick (10 ms) or input interrupt
-        irq::wait();
+        // block until the next timer tick (10 ms; input is polled), leaving the CPU to other
+        // threads: waiting in wfi would keep this System thread runnable
+        sched::without_irq(|| {
+            sched::set_blocked(Some(irq::ticks() + 1));
+            sched::block();
+        });
     }
 }
 
