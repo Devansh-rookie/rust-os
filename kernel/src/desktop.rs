@@ -139,6 +139,7 @@ impl Desktop {
         let mut msgs = Vec::new();
         let lost = daemon.poll(&mut msgs);
         let coming = daemon.coming();
+        let disk_unusable = daemon.disk_unusable();
         for m in msgs {
             if !self.gate.admit(&m) {
                 continue; // about a session that is over
@@ -217,8 +218,13 @@ impl Desktop {
         if let Some(why) = lost {
             self.link_lost(&why);
         } else if was_coming && !coming {
-            say("the session daemon keeps failing; sign-in is disabled");
-            self.desk.close_login(Notice::ServiceLost);
+            if disk_unusable {
+                say("the disk cannot be used; sign-in is disabled");
+                self.desk.close_login(Notice::DiskUnusable);
+            } else {
+                say("the session daemon keeps failing; sign-in is disabled");
+                self.desk.close_login(Notice::ServiceLost);
+            }
         }
     }
 

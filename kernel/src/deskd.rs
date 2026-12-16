@@ -136,6 +136,8 @@ pub struct Supervisor {
     /// False once a daemon said it has no disk, in an image without the development accounts: the
     /// accounts died with it, and its successor would offer the next person to set a password.
     restartable: bool,
+    /// The last daemon that said anything about the disk said it cannot use it.
+    no_disk: bool,
 }
 
 enum Phase {
@@ -155,7 +157,13 @@ impl Supervisor {
             phase: Phase::Up(link),
             restarts: Restarts::default(),
             restartable: true,
+            no_disk: false,
         })
+    }
+
+    /// Whether it was the disk that ended the last daemon, and no other one will be tried.
+    pub fn disk_unusable(&self) -> bool {
+        self.no_disk && !self.coming()
     }
 
     /// Whether a daemon is running or one will be.
@@ -195,21 +203,33 @@ impl Supervisor {
         match &mut self.phase {
             Phase::Up(link) => {
                 let status = link.poll(out);
+                let mut no_disk = false;
                 for m in out.iter() {
                     match m {
                         FromDeskd::Ready { persistent } => {
                             self.restarts.ready(now);
-                            if !persistent && !cfg!(feature = "dev-accounts") {
+                            self.no_disk = false;
+                            if *persistent {
+                                self.restarts.served_from_disk();
+                            } else if !cfg!(feature = "dev-accounts") {
                                 self.restartable = false;
                             }
                         }
-                        // it ends on purpose after this, and so would the next one
-                        FromDeskd::NoDisk => {
-                            self.phase = Phase::Off;
-                            return None;
-                        }
+                        FromDeskd::NoDisk => no_disk = true,
                         _ => {}
                     }
+                }
+                if no_disk {
+                    // the daemon ends on purpose after this
+                    self.no_disk = true;
+                    if self.restarts.no_disk_is_final() {
+                        self.phase = Phase::Off;
+                        return None;
+                    }
+                    // the desktop is told that this daemon is lost, not that the disk is
+                    out.retain(|m| !matches!(m, FromDeskd::NoDisk));
+                    self.abandon();
+                    return Some(String::from("the session daemon cannot use the disk"));
                 }
                 let why = status.err()?;
                 self.abandon();
