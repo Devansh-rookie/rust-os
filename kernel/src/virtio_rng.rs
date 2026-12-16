@@ -40,6 +40,7 @@ pub fn seed() -> Result<[u8; SEED_LEN], RngError> {
     let mut q = match t.queue::<1>(0) {
         Ok(q) => q,
         Err(e) => {
+            virtio::wr(base, 0x70, 0);
             frame::free(buf_pa);
             return Err(match e {
                 QueueError::NoMemory => RngError::NoMemory,

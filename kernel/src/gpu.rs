@@ -16,6 +16,13 @@ pub struct Gpu {
     res: u32,
     /// Id for the next resource. Ids are not reused, also not after a failed mode set.
     next_res: u32,
+    /// Size of the mode `res` was set with.
+    dims: (u32, u32),
+    /// The resource of a mode set that timed out, or 0. The device may still carry out the request,
+    /// so before anything else is sent the scanout is put back on `res` and this one destroyed.
+    orphan: u32,
+    /// The queue fault has been reported.
+    said_fault: bool,
 }
 
 impl Gpu {
@@ -31,6 +38,9 @@ impl Gpu {
             cmd,
             res: 0,
             next_res: 1,
+            dims: (0, 0),
+            orphan: 0,
+            said_fault: false,
         })
     }
 
@@ -47,6 +57,15 @@ impl Gpu {
     /// still owns the command page, and its late answer must not pass for the answer to a newer one:
     /// it is taken off the queue here and dropped.
     fn idle(&mut self) -> bool {
+        if let Some(f) = self.q.fault() {
+            if !self.said_fault {
+                self.said_fault = true;
+                crate::println!(
+                    "virtio-gpu: {f:?} from the device; the display is not updated any more"
+                );
+            }
+            return false;
+        }
         if self.q.outstanding() != 0 {
             let Ok(Some(_)) = self.q.pop() else {
                 return false;
@@ -89,6 +108,12 @@ impl Gpu {
         if !self.idle() {
             return None;
         }
+        if self.orphan != 0 {
+            let r = core::mem::take(&mut self.orphan);
+            if !self.drop_orphan(r) {
+                return None;
+            }
+        }
         // SAFETY: zeroing the private command page region before building a request.
         unsafe { core::ptr::write_bytes(self.cmd as *mut u8, 0, req_len) };
         self.put32(0, ty);
@@ -120,9 +145,14 @@ impl Gpu {
         let r = self.next_res;
         self.next_res += 1;
         if self.scanout_new(r, w, h, backing).is_none() {
-            self.unref(r);
+            if self.q.outstanding() != 0 {
+                self.orphan = r;
+            } else {
+                self.unref(r);
+            }
             return false;
         }
+        self.dims = (w, h);
         let old = core::mem::replace(&mut self.res, r);
         if old != 0 {
             self.unref(old);
@@ -149,6 +179,26 @@ impl Gpu {
         self.put32(36, h);
         self.put32(44, r);
         self.command(48)
+    }
+
+    /// Undoes what a timed-out mode set may have done after all. False while that has to wait for
+    /// the device again.
+    fn drop_orphan(&mut self, r: u32) -> bool {
+        if self.header(48, 0x103).is_none() {
+            self.orphan = r;
+            return false;
+        }
+        let (w, h) = self.dims;
+        self.put32(32, w);
+        self.put32(36, h);
+        self.put32(44, self.res);
+        self.command(48);
+        if self.q.outstanding() != 0 {
+            self.orphan = r;
+            return false;
+        }
+        self.unref(r);
+        self.q.outstanding() == 0
     }
 
     fn unref(&mut self, r: u32) {

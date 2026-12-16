@@ -8,6 +8,7 @@ pub const MAX_H: u32 = 2160;
 pub const MIN_W: u32 = 640;
 pub const MIN_H: u32 = 400;
 
+#[allow(clippy::large_enum_variant)] // there is one of these, in a static
 enum Backend {
     Gpu(Gpu),
     Ramfb,
