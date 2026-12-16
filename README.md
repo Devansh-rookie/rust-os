@@ -13,19 +13,31 @@ kernel tests; nothing else is needed.
 | What | Command | What it proves |
 |---|---|---|
 | Host unit tests of all `no_std` libraries | `cargo hosttest` | parsers, filesystem, crypto-free logic, network stack, compositor, permissions |
-| Full headless boot test | `sh scripts/ktest.sh` | boots the kernel in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum |
-| Same, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh`, `KTEST_NO_RNG=1 sh scripts/ktest.sh` | the explicit "device missing" paths (without virtio-rng TCP fails closed) |
+| Full headless boot test | `sh scripts/ktest.sh` | boots the test kernel (features `selftest,dev-accounts`) in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum; then boots the same disk again (files and accounts survive) and a kernel without the development accounts (first password, kept across a reboot) |
+| Product boot test | `sh scripts/desktop-test.sh` | boots kernels built without the self-tests, headless: sign in, lock, unlock and log out at the desktop (driven over QMP), disks that cannot be used, the console login, and that no test code is in the images; needs `python3` |
+| Same as the boot test, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh`, `KTEST_NO_RNG=1 sh scripts/ktest.sh` | the explicit "device missing" paths (without virtio-rng TCP fails closed) |
 | Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
-| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running the EL0 `sh`, Files, Text Editor, Calculator, Settings |
-| Build only | `cargo kbuild` | |
+| Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running the EL0 `sh`, Files, Text Editor, Calculator, Settings; with the development accounts and a disk kept in `target/disk.img`. The runner asks QEMU for a Cocoa window (macOS) |
+| Build only | `cargo kbuild`, `cargo kbuild-selftest` | the product kernel with the development accounts; the test kernel |
 
-Heavy commands are best run one at a time; the boot test takes about a minute after the first build.
+Heavy commands are best run one at a time.
 
-### Trying the login and shell by hand
-`ferrite.login=1` (QEMU `-append`) starts the text login on the serial console; the first-boot installer creates `/etc/passwd`, `/etc/group`
-and `/etc/shadow`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the installer runs once); without one it is in memory and the accounts are recreated at every boot.
+The kernel has two cargo features that matter here; the aliases in `.cargo/config.toml` set them. `dev-accounts` builds in the public accounts
+listed below (`kbuild`, `krun` and `kbuild-selftest` enable it). `selftest` adds the boot self-tests, the scripted scenarios and the programs they
+run, including the `init` demo supervisor (only `kbuild-selftest` and the fault-test features enable it). A build with neither is the product: it boots
+straight to the desktop or the console login.
 
-**Development accounts (public, development only; fixed salts because there is no entropy source yet):**
+### Signing in
+
+The desktop shows a login screen. `ferrite.login=1` (QEMU `-append`) starts the text login on the serial console instead. Both check the same
+`/etc/shadow` through `authd`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the accounts are
+installed once); without one it is in memory and is gone at power off.
+
+An image built without `dev-accounts` has one login account, root, and no built-in password. The login screen, or the console login, asks for root's
+first password (at least 8 bytes) and stores it with a random salt, which needs `virtio-rng-device`. If a disk is attached but the file service cannot use
+it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory.
+
+**Development accounts (public, `dev-accounts` builds only; the salts are fixed):**
 
 | user | password | uid:gid |
 |---|---|---|
@@ -37,27 +49,40 @@ and `/etc/shadow`. With a virtio-blk disk the file service keeps its tree there 
 Passwords use Argon2id (4 MiB, 2 passes; below the 19 MiB recommendation because a user image window is 8 MiB). The 4th wrong attempt locks the
 name for 3 s, then 6 s, 12 s, ...
 
+### Running a release image
+
+`sh scripts/release.sh` builds HEAD without any feature into `dist/`: `ferrite-<version>-kernel.bin`, a blank `ferrite-<version>-disk.img` and
+`SHA256SUMS`. With the desktop in a window:
+
+```sh
+qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -serial stdio
+```
+
+or in a terminal, with the login on the serial console:
+
+```sh
+qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -nographic -append ferrite.login=1
+```
+
 ## Status
 
 Working and tested:
 - **Boot and memory:** higher-half kernel (TTBR1), W^X, no identity map, per-page audit at boot, frame allocator, heap, kernel stack guard pages.
-- **Processes:** EL0 programs from ELF, preemptive round-robin scheduler, kill, wait, timeouts, supervisor (`init`) with readiness and restart backoff.
-- **IPC and capabilities:** endpoints, badges, rights that only shrink, shared memory, bounded tables, leak checks at the end of the boot test.
+- **Processes:** EL0 programs from ELF, built in or read from the filesystem (`run /path args`; the execute bit is checked by the shell only, there is no `chmod` utility, and a normal boot puts nothing in `/bin`), preemptive scheduler on all CPUs, kill, wait, timeouts.
+- **IPC and capabilities:** endpoints, badges, rights that only shrink, shared memory, bounded tables, leak checks at the end of the boot test. Console input is a capability (console output is not), `ps` shows a process only the processes of its own uid, and every process has a syscall filter that can only narrow.
+- **Resource limits:** memory pages per job, processes per job, a kernel heap reserve (unprivileged processes get ENOMEM before the heap runs out) and filesystem space per user.
 - **File service:** `vfsd` with sessions per badge, bounded handle tables, access modes, shared-buffer transfers, permissions checked per path component.
-- **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks.
-- **Storage:** `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write) and a virtio-blk driver, as libraries; not yet mounted by `vfsd`.
-- **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP (NewReno, window scaling, RFC 5961, randomised ISNs from virtio-rng) with capability-style sockets, loopback, and the `nc`, `wget` (http, and https with an explicit `--pin`, `--ca-ed25519` or `--insecure`) and `host` tools (host-tested, boot-tested against QEMU user networking). No UDP sockets, IPv6 or SACK; TLS 1.3 client only, Ed25519 certificates only.
-- **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS (host-tested, boot-tested against QEMU user networking). No TCP or sockets yet.
-- **GUI:** the compositor and widget toolkit exist as host-tested libraries and render a checksummed scene headlessly. The on-screen desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering)
-  boots to a graphical login (development accounts below, Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
-  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out. The Terminal runs the EL0 `sh` on pipes as the signed-in user (identity bound at the file service by the session daemon `deskd`), and Files, Text Editor, Calculator and Settings work on the same file service.
-  Limits: the compositor and the desktop are not connected (the desktop is drawn by the kernel); the apps have no rename, copy or selection, and their settings are not saved; no audio driver, no battery on QEMU, no password change; power buttons use PSCI and are untested.
+- **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks, home directories with mode 0700.
+- **Storage:** a virtio-blk driver and `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write). `vfsd` keeps its tree on the disk as one snapshot file in an `ffs` volume, saved before a change is answered; the tree is limited to 1 MiB.
+- **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP (NewReno, window scaling, RFC 5961, randomised ISNs from virtio-rng) with capability-style sockets, loopback, and the `nc`, `wget` (http, and https with an explicit `--pin`, `--ca-ed25519` or `--insecure`) and `host` tools (host-tested, boot-tested against QEMU user networking). Without virtio-rng TCP and DNS are off. No UDP sockets, IPv6 or SACK; TLS 1.3 client only, Ed25519 certificates only.
+- **GUI:** the desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering) boots to a graphical login (Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
+  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out (logging out of a locked session takes the password). The Terminal runs the EL0 `sh` on pipes as the signed-in user, and Files, Text Editor, Calculator and Settings work on the same file service through the session daemon `deskd`; files survive a reboot when there is a disk. If `vfsd`, `authd` or `deskd` dies, the desktop starts them again, up to five times in a row (the services of the `ferrite.login=1` console login are not supervised). The Editor saves a file in one step and refuses to save if the file was replaced since it was opened.
+  Limits: the compositor (`libs/wm`) and the desktop are not connected (the desktop is drawn by the kernel); the apps have no rename, copy or selection, and their settings are not saved; no audio driver, no battery on QEMU, no password change; the PSCI calls behind the power buttons are boot-tested, clicking the buttons is not.
 
-Not done (see the roadmap for the plan): persistent root filesystem, TLS, per-CPU run queues and priority inheritance for the SMP scheduler, graphical session on the new compositor and apps, memory
-quotas, KASLR/PAC/BTI, CI matrix with fuzzing and Miri. Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes (docs/SMP.md); the classes are weak by design (short aging) and have no host-independent test of their effect.
+Not done (see the roadmap for the plan): a root filesystem larger than the 1 MiB snapshot, a TLS server, per-CPU run queues and priority inheritance for the SMP scheduler, a graphical session on the new compositor, capability-only access to files and services for applications (docs/SANDBOXING.md), KASLR/PAC/BTI. Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes (docs/SMP.md); the classes are weak by design (short aging) and have no host-independent test of their effect.
 
 ## Layout
-`kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, manifest, net, wm, widget, gfx, kvm, elf, fdt, ...);
+`kernel/` kernel; `libs/` host-testable `no_std` crates (vfs, ffs, fsproto, fsserver, authd, perm, manifest, net, wm, gfx, kvm, elf, fdt, virtq, ...; `fsh` is only the shell parser that `ush` uses);
 `userland/` separate workspace of EL0 programs (vfsd, sh, login, installer, authd, ping, ...); `scripts/` boot and fault tests; `docs/` roadmap,
 architecture, dependency policy; `fuzz/` cargo-fuzz targets.
 
