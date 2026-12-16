@@ -620,3 +620,17 @@ fn a_non_root_user_gets_a_refusal_too() {
     }
     assert!(s.vfs().exists("/", "/etc") && s.vfs().exists("/", "/tmp"));
 }
+
+#[test]
+fn a_private_create_is_readable_by_its_owner_only() {
+    let mut t = T::new();
+    let mode =
+        |t: &mut T, path: &str| StatInfo::from_reply(&t.call(A, Request::Stat { path })).mode;
+    t.open(A, "/p", O_WRITE | O_CREATE | O_EXCL | O_PRIVATE);
+    assert_eq!(mode(&mut t, "/p"), 0o600);
+    t.open(A, "/q", O_WRITE | O_CREATE);
+    assert_eq!(mode(&mut t, "/q"), 0o644);
+    // only a file the open creates
+    t.open(A, "/q", O_WRITE | O_CREATE | O_PRIVATE);
+    assert_eq!(mode(&mut t, "/q"), 0o644);
+}

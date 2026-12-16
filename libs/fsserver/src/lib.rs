@@ -801,7 +801,8 @@ impl Server {
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;
-                let ino = self.vfs.create_file("/", path, 0o644).map_err(fail)?;
+                let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
+                let ino = self.vfs.create_file("/", path, mode).map_err(fail)?;
                 self.vfs
                     .set_owner(ino, cred.uid(), cred.gid())
                     .map_err(fail)?;

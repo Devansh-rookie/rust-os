@@ -1402,3 +1402,24 @@ fn ls_lists_a_directory_of_any_size() {
         "the listing is incomplete or out of order"
     );
 }
+
+#[test]
+fn cp_to_a_new_name_keeps_the_mode_of_the_source() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", b"contents");
+    // group and others never get write permission they did not ask for by chmod
+    for (mode, want) in [
+        (0o600, 0o600),
+        (0o644, 0o644),
+        (0o400, 0o400),
+        (0o750, 0o750),
+        (0o666, 0o644),
+    ] {
+        t.chmod("/src", mode);
+        t.out("cp /src /d/new");
+        assert_eq!(t.file("/d/new"), b"contents");
+        assert_eq!(t.sys.stat("/d/new").unwrap().mode, want, "{mode:o}");
+        t.out("rm /d/new");
+    }
+}

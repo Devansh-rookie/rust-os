@@ -515,7 +515,7 @@ fn create_temp<S: Sys>(cx: &mut Cx<'_, S>, to: &str) -> Res<(String, S::File)> {
         } else {
             format!("{dir}.cp~{i:x}")
         };
-        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL) {
+        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
             Ok(f) => return Ok((path, f)),
             Err(EEXIST) => {}
             Err(e) => return Err(e),
@@ -563,17 +563,25 @@ fn replace_file<S: Sys>(
     res
 }
 
-/// Copies one file. A target that existed is untouched if the copy fails, and one that did not
-/// exist does not exist afterwards.
-fn copy_file<S: Sys>(cx: &mut Cx<'_, S>, from: &str, to: &str) -> Result<(), CopyErr> {
+/// Copies one file, whose mode is `src_mode`. A target that existed is untouched if the copy
+/// fails, and one that did not exist does not exist afterwards.
+fn copy_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    from: &str,
+    to: &str,
+    src_mode: u16,
+) -> Result<(), CopyErr> {
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
         Ok(st) => replace_file(cx, &src, to, st.mode),
-        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL) {
-            Ok(dst) => copy_into(cx, &src, dst).inspect_err(|_| {
-                let _ = cx.sys.unlink(to);
-            }),
+        // private until it is complete, then readable by whoever could read the source
+        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
+            Ok(dst) => copy_into(cx, &src, dst)
+                .and_then(|()| cx.sys.chmod(to, src_mode & 0o755).map_err(CopyErr::Target))
+                .inspect_err(|_| {
+                    let _ = cx.sys.unlink(to);
+                }),
             Err(e) => Err(CopyErr::Target(e)),
         },
         Err(e) => Err(CopyErr::Target(e)),
@@ -631,7 +639,7 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 2;
     };
     for (arg, from, to) in jobs {
-        match cx.sys.stat(&from) {
+        let mode = match cx.sys.stat(&from) {
             Ok(s) if s.kind == b'd' => {
                 cx.err(
                     "cp",
@@ -640,19 +648,19 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 ok = false;
                 continue;
             }
-            Ok(_) => {}
+            Ok(s) => s.mode,
             Err(e) => {
                 cx.err_path("cp", &arg, e);
                 ok = false;
                 continue;
             }
-        }
+        };
         if from == to {
             cx.err("cp", &format!("{arg}: source and target are the same file"));
             ok = false;
             continue;
         }
-        if let Err(why) = copy_file(cx, &from, &to) {
+        if let Err(why) = copy_file(cx, &from, &to, mode) {
             match why {
                 CopyErr::Source(e) => cx.err_path("cp", &arg, e),
                 CopyErr::Target(e) => cx.err_path("cp", &to, e),

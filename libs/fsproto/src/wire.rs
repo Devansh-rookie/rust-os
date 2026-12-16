@@ -18,7 +18,10 @@ pub const O_CREATE: u32 = 4;
 pub const O_TRUNC: u32 = 8;
 pub const O_APPEND: u32 = 16;
 pub const O_EXCL: u32 = 32;
-const O_ALL: u32 = 63;
+/// A file this open creates gets mode 0600 instead of 0644: nobody else can open it before its
+/// creator has decided who may read it. No effect on a file that exists.
+pub const O_PRIVATE: u32 = 64;
+const O_ALL: u32 = 127;
 
 pub const OK: i32 = 0;
 /// ReadDir: no entry at that index.
@@ -854,7 +857,7 @@ mod tests {
         let mut b = [0u8; MAX_MSG];
         assert_eq!(
             Request::Open {
-                flags: 64,
+                flags: 128,
                 path: "/"
             }
             .encode(&mut b)
@@ -862,7 +865,7 @@ mod tests {
             Some(WireError::BadFlags)
         );
         assert_eq!(
-            Request::decode(&[OP_OPEN, 64, 0, 0, 0, 1, b'/']).err(),
+            Request::decode(&[OP_OPEN, 128, 0, 0, 0, 1, b'/']).err(),
             Some(WireError::BadFlags)
         );
     }
