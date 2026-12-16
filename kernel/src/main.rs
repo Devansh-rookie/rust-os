@@ -404,6 +404,12 @@ fn kill_selftest() {
     while irq::ticks() == t1 {
         irq::wait();
     }
+    // every CPU takes its own tick: with more than one, another CPU's may still be due here, or that
+    // CPU may be in the middle of tearing a victim down
+    let slack = if cpu::configured() > 1 { 2 } else { 0 };
+    while sched::pending_teardown() != 0 && irq::ticks() <= t1 + slack {
+        irq::wait();
+    }
     assert_eq!(
         sched::pending_teardown(),
         0,
@@ -411,7 +417,7 @@ fn kill_selftest() {
     );
     let last = sched::LAST_EXIT_TICK.load(core::sync::atomic::Ordering::Relaxed);
     assert!(
-        (t1..=t1 + 1).contains(&last),
+        (t1..=t1 + 1 + slack).contains(&last),
         "the last victim exited at tick {last}, the kill was at tick {t1}"
     );
     for &id in &ids[SPINNERS - VICTIMS..] {
