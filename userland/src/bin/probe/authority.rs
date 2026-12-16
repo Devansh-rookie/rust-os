@@ -369,13 +369,13 @@ fn console_input() {
             "a process without the console capability made itself one",
         );
     }
-    if spawn_args("sandbox-probe", &["no-console"], NO_CAP, 0) < 0 || reap() != 0 {
+    if spawn_args("sandbox-probe", &["no-console"], NO_CAP, 0) < 0 || reap() != HELD as i64 {
         fail(
             232,
             "a child of a process without the console capability can read the console",
         );
     }
-    if spawn_user("sandbox-probe", &["no-console"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+    if spawn_user("sandbox-probe", &["no-console"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
         fail(
             233,
             "a user's program that was not given the console can read it",
@@ -546,9 +546,9 @@ fn without_console() -> bool {
         && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
 }
 
-/// Mode `no-console`, also run by hand from a session's shell (`run sandbox-probe no-console`): this
-/// process and a program it starts must both be refused console input. With a second argument the
-/// success status is [HELD] instead of 0.
+/// Mode `no-console`, also run from a session's shell (`run sandbox-probe no-console`): this process
+/// and a program it starts must both be refused console input. Exits with [HELD] if they are, and
+/// says so unless it was given a second argument.
 pub fn no_console(quiet: bool) -> ! {
     let ok = without_console()
         && spawn_args("sandbox-probe", &["no-console-child"], NO_CAP, 0) >= 0
@@ -557,11 +557,10 @@ pub fn no_console(quiet: bool) -> ! {
         uprintln!("sandbox-probe: FAILED: console input was not refused");
         exit(1)
     }
-    if quiet {
-        exit(HELD)
+    if !quiet {
+        uprintln!("sandbox-probe: console input refused, also to what this program starts");
     }
-    uprintln!("sandbox-probe: console input refused, also to what this program starts");
-    exit(0)
+    exit(HELD)
 }
 
 /// Mode `console-holder`: started with console input as handle 0, without the right to grant it.

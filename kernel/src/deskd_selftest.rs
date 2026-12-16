@@ -462,11 +462,11 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     );
     let out = command(link, "echo hi from the desktop shell");
     assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
-    // the probe checks that it and a program it starts are refused console input
+    // the probe checks that it and a program it starts are refused console input, and exits with 42
     command(link, "run sandbox-probe no-console");
     let out = command(link, "echo status=$?");
     checks.expect(
-        out.contains("status=0"),
+        out.contains("status=42"),
         "a program started from the desktop's shell cannot read the serial console",
     );
 
