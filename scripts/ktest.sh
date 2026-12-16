@@ -378,6 +378,7 @@ echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
 echo "$out" | grep -q "exec-probe: programs from memory OK"
 echo "$out" | grep -q "selftest: programs from memory OK"
+echo "$out" | grep -q "selftest: kernel heap exhaustion OK"
 [ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"

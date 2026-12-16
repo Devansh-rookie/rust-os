@@ -452,6 +452,10 @@ pub static PROGRAMS: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/exec-probe.elf")),
     ),
     (
+        "heap-probe",
+        include_bytes!(concat!(env!("OUT_DIR"), "/heap-probe.elf")),
+    ),
+    (
         "installer",
         include_bytes!(concat!(env!("OUT_DIR"), "/installer.elf")),
     ),

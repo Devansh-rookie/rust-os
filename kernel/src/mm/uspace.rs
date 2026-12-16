@@ -84,6 +84,10 @@ impl Drop for Shm {
     }
 }
 
+/// Shared-memory mappings one address space can hold at a time. A mapping costs kernel heap but,
+/// unlike the object itself, no quota page, and one object can be mapped any number of times.
+pub const MAX_SHM_MAPPINGS: usize = 1024;
+
 /// Window of user addresses where shared memory can be mapped.
 pub const SHM_BASE: usize = USER_BASE + 0x1000_0000;
 pub const SHM_END: usize = USER_BASE + 0x2000_0000;
@@ -288,6 +292,9 @@ impl AddrSpace {
         }
         if (0..shm.frames.len()).any(|i| self.translate(va + i * PAGE).is_some()) {
             return Err(MapError::Overlap);
+        }
+        if self.pins.len() >= MAX_SHM_MAPPINGS || self.pins.try_reserve(1).is_err() {
+            return Err(MapError::OutOfMemory);
         }
         let perm = if writable {
             Perm::ReadWrite

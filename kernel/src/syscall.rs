@@ -421,6 +421,9 @@ const STREAM_MAX: u64 = 64 * 1024;
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    if crate::mm::heap::refuses(f.x[8]) {
+        return f.x[0] = ENOMEM;
+    }
     f.x[0] = match f.x[8] {
         SYS_WRITE => {
             let (fd, ptr, len) = (a0, a1, a2);

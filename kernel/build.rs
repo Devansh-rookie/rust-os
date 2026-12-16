@@ -94,6 +94,7 @@ fn main() {
         "argcheck",
         "args-demo",
         "exec-probe",
+        "heap-probe",
         "installer",
         "authd",
         "login",

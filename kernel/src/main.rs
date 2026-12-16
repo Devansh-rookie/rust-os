@@ -54,6 +54,9 @@ impl IrqSafeHeap {
     pub fn used(&self) -> usize {
         sched::without_irq(|| self.0.lock().used())
     }
+    pub fn free(&self) -> usize {
+        sched::without_irq(|| self.0.lock().free())
+    }
 }
 
 // SAFETY: forwards to LockedHeap (which upholds the GlobalAlloc contract) with IRQs masked.
@@ -350,6 +353,8 @@ fn user_selftest() {
     primitives_selftest();
     confinement_selftest();
     exec_selftest();
+    settle();
+    mm::heap::selftest();
     settle();
     assert_eq!(
         mm::frame::free_count(),
