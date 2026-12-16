@@ -331,7 +331,13 @@ fn usable_host(ip: Ipv4) -> bool {
 }
 
 impl Client {
-    /// `seed` seeds transaction ids; it is not a secret (see ROADMAP: no CSPRNG yet).
+    /// Takes new randomness for the transaction ids that follow.
+    pub fn reseed(&mut self, seed: u32) {
+        self.rng = seed | 1;
+    }
+
+    /// `seed` seeds transaction ids; it is not a secret (they are broadcast), and nothing else
+    /// may be derived from it.
     pub fn new(mac: Mac, seed: u32) -> Self {
         Client {
             mac,

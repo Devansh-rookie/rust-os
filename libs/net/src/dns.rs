@@ -6,6 +6,7 @@
 //! CNAME chains in the answer section are followed (at most [`MAX_CNAME`] links). A records that
 //! point at this host or at a special-purpose range (see [`usable_answer`]) are skipped, so a name
 //! cannot be rebound to services listening on loopback.
+use crate::rng::ChaCha20Rng;
 use crate::{Error, Ipv4};
 
 pub const PORT: u16 = 53;
@@ -215,11 +216,20 @@ pub struct Resolver {
     active: bool,
     sends: u8,
     next_at: u64,
-    rng: u32,
+    rng: ChaCha20Rng,
 }
 
 impl Resolver {
+    /// A resolver with reproducible transaction ids and ports, for tests and fuzzing only.
     pub fn new(seed: u32) -> Self {
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(&seed.to_le_bytes());
+        Self::seeded(key)
+    }
+
+    /// A resolver whose transaction ids and source ports are keyed by `seed`, which must come
+    /// from a real entropy source: they are all that stands between a query and a forged answer.
+    pub fn seeded(seed: [u8; 32]) -> Self {
         Resolver {
             name: [0; MAX_NAME],
             name_len: 0,
@@ -228,17 +238,8 @@ impl Resolver {
             active: false,
             sends: 0,
             next_at: 0,
-            rng: seed | 1,
+            rng: ChaCha20Rng::from_seed(seed),
         }
-    }
-
-    fn rand(&mut self) -> u32 {
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        x
     }
 
     pub fn is_active(&self) -> bool {
@@ -256,8 +257,8 @@ impl Resolver {
         let n = validate_name(name)?;
         self.name[..n].copy_from_slice(&name[..n]);
         self.name_len = n;
-        self.id = self.rand() as u16;
-        self.src_port = 49152 + (self.rand() % 16384) as u16;
+        self.id = self.rng.next_u32() as u16;
+        self.src_port = 49152 + (self.rng.next_u32() % 16384) as u16;
         self.active = true;
         self.sends = 0;
         self.next_at = now;

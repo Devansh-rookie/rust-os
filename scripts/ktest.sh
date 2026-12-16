@@ -386,6 +386,7 @@ fi
 # TCP: with an entropy source the loopback tests run even without a NIC; without one TCP fails closed
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
+  echo "$out" | grep -q "^net: DNS disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
   ! echo "$out" | grep -q "selftest: tcp OK"
 else

@@ -4,6 +4,7 @@ mod tcp_common;
 
 use common::world::World;
 use common::*;
+use net::stack::Completion;
 use net::{Error, Event, arp, dhcp, dns, eth, virtio_net};
 use tcp_common::{A_IP, B_IP, Duo};
 
@@ -276,4 +277,125 @@ fn a_reset_socket_cannot_be_reused_after_its_error_was_read() {
     );
     assert_eq!(d.a.bind(c, [0; 4], 1234), Err(Error::InvalidState));
     assert_eq!(d.a.listen(c, 1), Err(Error::InvalidState));
+}
+
+/// H8: a result belongs to the query that produced it, however late its owner collects it.
+#[test]
+fn a_dns_answer_goes_to_the_query_that_asked_for_it() {
+    let mut w = bound();
+    let bank = w.stack.resolve(w.now, "bank.example").unwrap();
+    assert_eq!(w.stack.take_dns(bank), Completion::Pending);
+    w.run(200);
+    // another caller runs a whole query before the first one has woken up
+    w.dns_answer = Some([6, 6, 6, 6]);
+    let evil = w.stack.resolve(w.now, "evil.example").unwrap();
+    assert_ne!(bank, evil);
+    w.run(200);
+    let done = |addr| Completion::Done(Ok(dns::Answer { addr, ttl: 300 }));
+    assert_eq!(w.stack.take_dns(bank), done([93, 184, 216, 34]));
+    assert_eq!(w.stack.take_dns(bank), Completion::Gone, "handed out once");
+    assert_eq!(w.stack.take_dns(evil), done([6, 6, 6, 6]));
+}
+
+/// H8: only the owner of the query in flight can cancel it.
+#[test]
+fn cancelling_a_finished_dns_query_leaves_the_running_one_alone() {
+    let mut w = bound();
+    let first = w.stack.resolve(w.now, "one.example").unwrap();
+    w.run(200);
+    let second = w.stack.resolve(w.now, "two.example").unwrap();
+    w.stack.cancel_resolve(first);
+    assert_eq!(w.stack.take_dns(first), Completion::Gone);
+    assert_eq!(w.stack.take_dns(second), Completion::Pending);
+    w.run(200);
+    assert!(matches!(w.stack.take_dns(second), Completion::Done(Ok(_))));
+}
+
+/// H13: the same for echo requests.
+#[test]
+fn a_ping_result_goes_to_the_request_that_sent_it() {
+    let mut w = bound();
+    let first = w.stack.ping(w.now, GW, 1000).unwrap();
+    assert_eq!(w.stack.take_ping(first), Completion::Pending);
+    w.run(200);
+    w.answer_ping = false;
+    let second = w.stack.ping(w.now, GW, 100).unwrap();
+    w.stack.cancel_ping(first + 100); // not a request in flight: no effect
+    assert_eq!(w.stack.take_ping(second), Completion::Pending);
+    w.run(400);
+    assert_eq!(
+        w.stack.take_ping(second),
+        Completion::Done(Err(Error::Timeout))
+    );
+    assert!(matches!(w.stack.take_ping(first), Completion::Done(Ok(_))));
+    assert_eq!(w.stack.take_ping(first), Completion::Gone);
+}
+
+#[test]
+fn a_cancelled_ping_frees_the_slot_for_the_next_caller() {
+    let mut w = bound();
+    w.answer_ping = false;
+    let first = w.stack.ping(w.now, GW, 10_000).unwrap();
+    assert_eq!(w.stack.ping(w.now, GW, 100), Err(Error::Busy));
+    w.stack.cancel_ping(first);
+    assert_eq!(w.stack.take_ping(first), Completion::Gone);
+    w.stack.ping(w.now, GW, 100).unwrap();
+}
+
+/// L6, the part the parser cannot know: an answer naming our own address also reaches local
+/// listeners.
+#[test]
+fn a_dns_answer_naming_our_own_address_is_refused() {
+    let mut w = bound();
+    w.dns_answer = Some(IP);
+    let t = w.stack.resolve(w.now, "me.example").unwrap();
+    w.run(200);
+    assert_eq!(w.stack.take_dns(t), Completion::Done(Err(Error::NoAddress)));
+}
+
+/// (transaction id, source port) of every DNS query the stack sent.
+fn queries(w: &World) -> Vec<(u16, u16)> {
+    w.sent
+        .iter()
+        .filter(|f| f[12..14] == [8, 0] && f[23] == 17 && f[36..38] == [0, 53])
+        .map(|f| {
+            (
+                u16::from_be_bytes([f[42], f[43]]),
+                u16::from_be_bytes([f[34], f[35]]),
+            )
+        })
+        .collect()
+}
+
+/// M8: DNS transaction ids and ports are unguessable without a real seed, so there are none.
+#[test]
+fn no_entropy_no_dns() {
+    let mut w = World::new();
+    w.stack = net::Stack::new(US, 42);
+    w.run(100);
+    assert!(w.stack.configured(), "DHCP does not need the seed");
+    assert_eq!(w.stack.resolve(w.now, "example.com"), Err(Error::NoEntropy));
+    assert_eq!(w.stack.seed_rng([7; 32]), Err(Error::NoEntropy));
+    assert_eq!(w.stack.resolve(w.now, "example.com"), Err(Error::NoEntropy));
+}
+
+/// M8: DNS ids and ports come from the installed seed alone. Neither the constructor's seed nor
+/// the DHCP transaction id, which is broadcast on the LAN, says anything about them.
+#[test]
+fn dns_ids_and_ports_depend_only_on_the_entropy_seed() {
+    let run = |basic: u32, entropy: u8| {
+        let mut w = World::new();
+        w.stack = net::Stack::new(US, basic);
+        w.stack.seed_rng(tcp_common::seed(entropy)).unwrap();
+        w.run(100);
+        for _ in 0..3 {
+            w.stack.resolve(w.now, "example.com").unwrap();
+            w.run(200);
+        }
+        let q = queries(&w);
+        assert_eq!(q.len(), 3);
+        q
+    };
+    assert_eq!(run(42, 1), run(0xdead_beef, 1));
+    assert_ne!(run(42, 1), run(42, 2));
 }

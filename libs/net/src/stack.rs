@@ -3,7 +3,9 @@
 //! The caller owns the device and the clock. It passes each received frame to [`Stack::rx`] and
 //! calls [`Stack::poll`] regularly (at least whenever [`Stack::next_deadline`] passes); both hand
 //! frames to transmit to a callback. Results (lease, ping outcome, DNS answer) come back as
-//! [`Event`]s from a bounded queue.
+//! [`Event`]s from a bounded queue. Ping and DNS outcomes are also kept for the request they
+//! belong to ([`Stack::take_ping`], [`Stack::take_dns`]), which is what callers that share the
+//! stack must use.
 //!
 //! Policy, in one place:
 //! - frames not addressed to our MAC or to broadcast are dropped; VLAN, IPv6 and 802.3 frames too;
@@ -16,6 +18,7 @@
 //! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS query in flight (its random
 //!   source port, from the configured server); everything else is counted and dropped, no ICMP
 //!   error is generated;
+//! - names can be resolved only after [`Stack::seed_rng`]; DHCP works without it;
 //! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
 //!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer;
 //! - an immediate answer to a received packet (echo reply, RST, SYN-ACK) to an on-link sender we
@@ -25,6 +28,7 @@ use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
 use crate::dns::{self, Answer, Resolver};
 use crate::eth::{self, MAX_FRAME};
+use crate::rng::{self, ChaCha20Rng};
 use crate::tcp::{self, Tcp};
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, udp};
 
@@ -32,6 +36,8 @@ const ETH_IP: usize = eth::HEADER_LEN;
 const IP_UDP: usize = ETH_IP + ipv4::HEADER_LEN;
 const UDP_DATA: usize = IP_UDP + udp::HEADER_LEN;
 pub const EVENT_QUEUE: usize = 8;
+/// Finished requests of each kind whose outcome can wait for its owner at the same time.
+pub const DONE_SLOTS: usize = 8;
 const PING_ID: u16 = 0x4645;
 const PING_DATA: usize = 32;
 
@@ -68,6 +74,51 @@ pub struct Stats {
     pub events_dropped: u32,
 }
 
+/// What the owner of a request learns when asking for its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion<T> {
+    /// The request is still running.
+    Pending,
+    /// The request finished; the outcome is handed out once.
+    Done(T),
+    /// There is no such request: it was cancelled, its outcome was already taken, or the outcome
+    /// went unclaimed until newer ones displaced it.
+    Gone,
+}
+
+/// Outcomes waiting for their owners, oldest first. When full, the oldest is given up.
+struct Done<K, T> {
+    slots: [Option<(K, T)>; DONE_SLOTS],
+}
+
+impl<K: Copy + PartialEq, T: Copy> Done<K, T> {
+    fn new() -> Self {
+        Done {
+            slots: [None; DONE_SLOTS],
+        }
+    }
+
+    fn put(&mut self, key: K, value: T) {
+        if let Some(free) = self.slots.iter_mut().find(|s| s.is_none()) {
+            *free = Some((key, value));
+            return;
+        }
+        self.slots.copy_within(1.., 0);
+        self.slots[DONE_SLOTS - 1] = Some((key, value));
+    }
+
+    fn take(&mut self, key: K) -> Option<T> {
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.is_some_and(|(k, _)| k == key))?;
+        let (_, value) = self.slots[i].take()?;
+        // keep the rest in order, with the free slot at the end
+        self.slots[i..].rotate_left(1);
+        Some(value)
+    }
+}
+
 struct Ping {
     dst: Ipv4,
     seq: u16,
@@ -83,9 +134,14 @@ pub struct Stack {
     dns: Option<Ipv4>,
     arp: Cache,
     dhcp: Client,
-    resolver: Resolver,
+    /// `None` until [`Stack::seed_rng`].
+    resolver: Option<Resolver>,
+    /// Identifies the DNS query in flight, or the last one.
+    dns_ticket: u64,
+    dns_done: Done<u64, Result<Answer, Error>>,
     ping: Option<Ping>,
     ping_seq: u16,
+    ping_done: Done<u16, Result<PingOk, Error>>,
     tcp: Option<Tcp>,
     ip_id: u16,
     buf: [u8; MAX_FRAME],
@@ -98,7 +154,7 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// `seed` feeds transaction ids and ports (not a secret).
+    /// `seed` feeds IP ids and, until [`Stack::seed_rng`], DHCP transaction ids (not a secret).
     pub fn new(mac: Mac, seed: u32) -> Self {
         Stack {
             mac,
@@ -108,9 +164,12 @@ impl Stack {
             dns: None,
             arp: Cache::new(),
             dhcp: Client::new(mac, seed ^ 0x9e37_79b9),
-            resolver: Resolver::new(seed ^ 0x85eb_ca6b),
+            resolver: None,
+            dns_ticket: 0,
+            dns_done: Done::new(),
             ping: None,
             ping_seq: 0,
+            ping_done: Done::new(),
             tcp: None,
             ip_id: seed as u16,
             buf: [0; MAX_FRAME],
@@ -121,6 +180,22 @@ impl Stack {
             last_drop: None,
             dhcp_failed_reported: false,
         }
+    }
+
+    /// Installs randomness from a real entropy source. It keys the DNS transaction ids and source
+    /// ports (until then [`Stack::resolve`] fails with `NoEntropy`) and, through an independent
+    /// draw, reseeds the DHCP transaction ids. A seed that fails [`rng::seed_looks_random`] is
+    /// refused with `NoEntropy`.
+    pub fn seed_rng(&mut self, seed: [u8; 32]) -> Result<(), Error> {
+        if !rng::seed_looks_random(&seed) {
+            return Err(Error::NoEntropy);
+        }
+        let mut master = ChaCha20Rng::from_seed(seed);
+        let mut dns_seed = [0u8; 32];
+        master.fill(&mut dns_seed);
+        self.resolver = Some(Resolver::seeded(dns_seed));
+        self.dhcp.reseed(master.next_u32());
+        Ok(())
     }
 
     pub fn mac(&self) -> Mac {
@@ -171,6 +246,12 @@ impl Stack {
     }
 
     fn push_event(&mut self, e: Event) {
+        match e {
+            Event::Ping { seq, result } => self.ping_done.put(seq, result),
+            // one query at a time: an outcome always belongs to the latest ticket
+            Event::Dns(r) => self.dns_done.put(self.dns_ticket, r),
+            _ => {}
+        }
         if self.ev_len == EVENT_QUEUE {
             // the consumer is not reading: keep the newest, count the loss
             self.ev_head = (self.ev_head + 1) % EVENT_QUEUE;
@@ -185,7 +266,7 @@ impl Stack {
     pub fn next_deadline(&self) -> Option<u64> {
         [
             self.dhcp.next_deadline(),
-            self.resolver.deadline(),
+            self.resolver.as_ref().and_then(Resolver::deadline),
             self.ping.as_ref().map(|p| p.deadline),
             self.tcp.as_ref().and_then(Tcp::next_deadline),
         ]
@@ -528,12 +609,19 @@ impl Stack {
             }
             return Ok(());
         }
-        if self.resolver.is_active()
-            && uh.dst_port == self.resolver.src_port()
+        let (ours, server) = (self.ip, self.dns);
+        if let Some(res) = self.resolver.as_mut()
+            && res.is_active()
+            && uh.dst_port == res.src_port()
             && uh.src_port == dns::PORT
-            && Some(ih.src) == self.dns
+            && Some(ih.src) == server
         {
-            if let Some(r) = self.resolver.handle(data) {
+            if let Some(r) = res.handle(data) {
+                // our own address reaches local listeners just like loopback does
+                let r = match r {
+                    Ok(a) if a.addr == ours => Err(Error::NoAddress),
+                    r => r,
+                };
                 self.push_event(Event::Dns(r));
             }
             return Ok(());
@@ -558,7 +646,8 @@ impl Stack {
     // ---- requests ----
 
     /// Starts one echo request to `dst`; returns its sequence number. The outcome arrives as
-    /// [`Event::Ping`] (reply, `Timeout`, or `ArpFailed`). One request at a time.
+    /// [`Event::Ping`] and through [`Stack::take_ping`] (reply, `Timeout`, or `ArpFailed`). One
+    /// request at a time.
     pub fn ping(&mut self, now: u64, dst: Ipv4, timeout_ms: u64) -> Result<u16, Error> {
         if self.ping.is_some() {
             return Err(Error::Busy);
@@ -573,6 +662,8 @@ impl Stack {
             return Err(Error::NoRoute);
         }
         self.ping_seq = self.ping_seq.wrapping_add(1);
+        // after a wrap, an unclaimed outcome of the old request with this number must not be ours
+        while self.ping_done.take(self.ping_seq).is_some() {}
         self.ping = Some(Ping {
             dst,
             seq: self.ping_seq,
@@ -582,17 +673,59 @@ impl Stack {
         Ok(self.ping_seq)
     }
 
-    /// Starts a DNS A query for `name` against the server the lease named.
-    pub fn resolve(&mut self, now: u64, name: &str) -> Result<(), Error> {
+    /// The outcome of the echo request [`Stack::ping`] numbered `seq`.
+    pub fn take_ping(&mut self, seq: u16) -> Completion<Result<PingOk, Error>> {
+        if let Some(r) = self.ping_done.take(seq) {
+            return Completion::Done(r);
+        }
+        match &self.ping {
+            Some(p) if p.seq == seq => Completion::Pending,
+            _ => Completion::Gone,
+        }
+    }
+
+    /// Abandons the echo request `seq`, whether it is still running or has an unclaimed outcome.
+    /// Other requests are not affected.
+    pub fn cancel_ping(&mut self, seq: u16) {
+        if self.ping.as_ref().is_some_and(|p| p.seq == seq) {
+            self.ping = None;
+        }
+        self.ping_done.take(seq);
+    }
+
+    /// Starts a DNS A query for `name` against the server the lease named; returns the ticket
+    /// that identifies it to [`Stack::take_dns`] and [`Stack::cancel_resolve`]. One query at a
+    /// time.
+    pub fn resolve(&mut self, now: u64, name: &str) -> Result<u64, Error> {
         if !self.configured() || self.dns.is_none() {
             return Err(Error::NotConfigured);
         }
-        self.resolver.start(name.as_bytes(), now)
+        let res = self.resolver.as_mut().ok_or(Error::NoEntropy)?;
+        res.start(name.as_bytes(), now)?;
+        self.dns_ticket = self.dns_ticket.wrapping_add(1);
+        Ok(self.dns_ticket)
     }
 
-    /// Abandons the outstanding DNS query, if any.
-    pub fn cancel_resolve(&mut self) {
-        self.resolver.cancel();
+    /// The outcome of the DNS query `ticket`.
+    pub fn take_dns(&mut self, ticket: u64) -> Completion<Result<Answer, Error>> {
+        if let Some(r) = self.dns_done.take(ticket) {
+            return Completion::Done(r);
+        }
+        if ticket == self.dns_ticket && self.resolver.as_ref().is_some_and(Resolver::is_active) {
+            return Completion::Pending;
+        }
+        Completion::Gone
+    }
+
+    /// Abandons the DNS query `ticket`, whether it is still running or has an unclaimed outcome.
+    /// A query with another ticket is not affected.
+    pub fn cancel_resolve(&mut self, ticket: u64) {
+        if ticket == self.dns_ticket
+            && let Some(res) = self.resolver.as_mut()
+        {
+            res.cancel();
+        }
+        self.dns_done.take(ticket);
     }
 
     // ---- timers ----
@@ -797,12 +930,19 @@ impl Stack {
         }
     }
 
-    fn poll_dns(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
-        if !self.resolver.is_active() {
-            return;
+    fn fail_dns(&mut self, e: Error) {
+        if let Some(res) = self.resolver.as_mut() {
+            res.cancel();
         }
+        self.push_event(Event::Dns(Err(e)));
+    }
+
+    fn poll_dns(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
+        let Some(res) = self.resolver.as_mut().filter(|r| r.is_active()) else {
+            return;
+        };
         let Some(server) = self.dns else {
-            self.resolver.cancel();
+            res.cancel();
             self.push_event(Event::Dns(Err(Error::NotConfigured)));
             return;
         };
@@ -811,18 +951,19 @@ impl Stack {
             Ok(m) => m,
             Err(Error::NeedArp) => return,
             Err(e) => {
-                self.resolver.cancel();
-                self.push_event(Event::Dns(Err(e)));
+                self.fail_dns(e);
                 return;
             }
         };
-        match self.resolver.poll(now, &mut self.buf[UDP_DATA..]) {
+        let Some(res) = self.resolver.as_mut() else {
+            return;
+        };
+        let sp = res.src_port();
+        match res.poll(now, &mut self.buf[UDP_DATA..]) {
             Ok(Some(n)) => {
-                let sp = self.resolver.src_port();
                 if let Err(e) = self.send_udp_in_place(self.ip, server, mac, (sp, dns::PORT), n, tx)
                 {
-                    self.resolver.cancel();
-                    self.push_event(Event::Dns(Err(e)));
+                    self.fail_dns(e);
                 }
             }
             Ok(None) => {}

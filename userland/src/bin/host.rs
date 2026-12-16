@@ -29,6 +29,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 EPERM => "network access denied",
                 ENODEV => "no network device",
                 ENETDOWN => "network is down: no DHCP lease",
+                ENOTSUP => "name lookups are disabled: no entropy source",
                 _ => "lookup failed",
             };
             uprintln!("host: {name}: {why} (error {e})");
