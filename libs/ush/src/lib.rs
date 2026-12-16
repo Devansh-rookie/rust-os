@@ -127,8 +127,9 @@ pub trait Procs: Sys {
     /// Starts a program of the kernel's built-in set with these arguments (already checked against
     /// the limits of [spawnargs]); returns its pid.
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
-    /// Starts the executable `image` (the bytes of a program file) as a process of its own, with
-    /// `argv` as its arguments; `argv[0]` is the file's absolute path. Returns its pid.
+    /// Starts the executable `image` (the bytes of a program file) as a process of its own.
+    /// `argv[0]` is the file's absolute path; the program receives the arguments after it. Returns
+    /// its pid.
     fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64>;
     /// Waits for any child: (pid, exit status). ECHILD when there is none.
     fn wait_any(&mut self) -> Res<(u64, i64)>;

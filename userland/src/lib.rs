@@ -609,7 +609,8 @@ pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
 }
 
 /// Starts a program from the bytes of an executable file, as [spawn_args] starts an embedded one.
-/// `argv[0]` must be the file's absolute path; it is also the new process's name.
+/// `argv[0]` must be the file's absolute path and becomes the new process's name; the program
+/// receives the arguments after it.
 pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     match spawnargs::encode(argv, &mut blob) {

@@ -3,7 +3,7 @@
 //! uses the system calls directly.
 //!
 //! It prints who it is running as and what it was given, and exits with status 7. With `probe` as
-//! its first argument after the path it prints nothing and reports through its exit status:
+//! its first argument it prints nothing and reports through its exit status:
 //! bits 0..2 its class, bit 2 "the block device is refused", bit 3 "the network is refused",
 //! bit 4 "the console is refused", bits 8.. its uid.
 #![no_std]
@@ -76,7 +76,7 @@ pub extern "C" fn _start(ptr: *const u8, len: usize) -> ! {
     };
     let (class, id) = syscall(SYS_SANDBOX_INFO, 0, 0, 0);
     let uid = id & 0xffff_ffff;
-    if args.split(|b| *b == 0).nth(1) == Some(b"probe".as_slice()) {
+    if args.split(|b| *b == 0).next() == Some(b"probe".as_slice()) {
         let mut info = [0u8; 64];
         let blk = syscall(SYS_BLK_OPEN, 0, 0, 0).0 == EPERM;
         let net = syscall(SYS_NET_INFO, info.as_mut_ptr() as u64, info.len() as u64, 0).0 == EPERM;
@@ -94,11 +94,12 @@ pub extern "C" fn _start(ptr: *const u8, len: usize) -> ! {
     line.put(b" class ");
     line.number(class as u64);
     line.put(b", arguments");
-    let body = args.strip_suffix(&[0]).unwrap_or(args);
-    for arg in body.split(|b| *b == 0) {
-        line.put(b" [");
-        line.put(arg);
-        line.put(b"]");
+    if let Some(body) = args.strip_suffix(&[0]) {
+        for arg in body.split(|b| *b == 0) {
+            line.put(b" [");
+            line.put(arg);
+            line.put(b"]");
+        }
     }
     line.put(b"\n");
     syscall(SYS_WRITE, 1, line.buf.as_ptr() as u64, line.len as u64);

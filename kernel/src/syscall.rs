@@ -65,8 +65,9 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 /// endpoint, because then no answer can come.
 pub const SYS_RECV_REPLY: u64 = 32;
 /// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
-/// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = arguments (spawnargs blob; the first is the
-/// absolute path of the program and becomes the process name), a4 = capability to give the child as
+/// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
+/// absolute path of the program (it becomes the process name) and whose remaining strings are the
+/// arguments the program receives, a4 = capability to give the child as
 /// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET]. The child is what
 /// SYS_SPAWN would start for the same caller: same policy, uid, quotas and confinement.
 pub const SYS_SPAWN_IMAGE: u64 = 35;
@@ -241,7 +242,9 @@ fn spawn_image(f: &Frame) -> u64 {
         return EFAULT;
     };
     let net = child_net_ok(name, a5 & SPAWN_NO_NET != 0);
-    start_program(name, &image, caps, &args, net, sched::Origin::Process)
+    // the program sees the arguments after its path, as an embedded program sees those after its name
+    let rest = &args[name.len() + 1..];
+    start_program(name, &image, caps, rest, net, sched::Origin::Process)
 }
 
 /// Like [deadline_arg], but 0 means "only look": the deadline has already passed, so a socket call
