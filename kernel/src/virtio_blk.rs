@@ -565,6 +565,33 @@ fn take_dev() -> Result<BlockDev, BlkError> {
     r
 }
 
+#[cfg(feature = "dev-accounts")]
+/// The idle device, taken out of service for a boot self-test: whoever asks for it waits, as behind
+/// a slow request, until this is dropped.
+pub struct Held(Option<BlockDev>);
+
+#[cfg(feature = "dev-accounts")]
+pub fn hold() -> Option<Held> {
+    crate::sched::without_irq(take_dev)
+        .ok()
+        .map(|d| Held(Some(d)))
+}
+
+#[cfg(feature = "dev-accounts")]
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0.take() {
+            crate::sched::without_irq(|| *DEV.lock() = Slot::Idle(dev));
+        }
+    }
+}
+
+#[cfg(feature = "dev-accounts")]
+/// How many threads are waiting for the device.
+pub fn waiters() -> usize {
+    WAITERS.load(Ordering::Relaxed)
+}
+
 /// Runs f on the device. IRQs stay masked while this thread runs, so a kill cannot tear it down
 /// from the timer interrupt with the device taken out; they are served whenever it sleeps.
 fn with_dev<R>(f: impl FnOnce(&mut BlockDev) -> Result<R, BlkError>) -> Result<R, BlkError> {

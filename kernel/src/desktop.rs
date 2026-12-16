@@ -4,7 +4,7 @@
 //! crate; the shell runs in EL0 (`sh -t`) under the session daemon `deskd`, which this file talks
 //! to over two pipes in the host-tested `deskproto` framing (see `deskd.rs`). This file feeds the
 //! desktop events, time and numbers, and acts on what it reports (sign-in, sign-out, power).
-use crate::deskd::{self, Link};
+use crate::deskd::Supervisor;
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
@@ -24,8 +24,8 @@ pub struct Desktop {
     asked: Option<Asked>,
     /// The sign-in the daemon granted: the identity to start its session under, and the home.
     granted: Option<(u32, String)>,
-    /// The link to the session daemon; `None` once it failed (the reason is on the Terminal).
-    link: Option<Link>,
+    /// The session daemon and what restarts it; `None` where there is to be none.
+    daemon: Option<Supervisor>,
     /// The daemon finished starting the file service.
     daemon_ready: bool,
     /// The file service keeps its files on the disk.
@@ -94,20 +94,20 @@ impl Desktop {
             .unwrap_or_else(|e| panic!("login screen: {e:?}"));
         // with `ferrite.login=1` the console login has the disk, the file service and the accounts:
         // a second set of services here would be a second system, in memory and without a password
-        let link = if crate::sys::login() {
+        let daemon = if crate::sys::login() {
             desk.close_login(Notice::ConsoleLogin);
             say("sign-in is on the serial console");
             None
         } else {
             // also for a disk the boot could not bring up: the daemon must know it is there
             let disk = crate::virtio_blk::attached();
-            Some(deskd::spawn(disk).unwrap_or_else(|e| panic!("session daemon: {e}")))
+            Some(Supervisor::start(disk).unwrap_or_else(|e| panic!("session daemon: {e}")))
         };
         Desktop {
             desk,
             asked: None,
             granted: None,
-            link,
+            daemon,
             daemon_ready: false,
             persistent: false,
             gate: Gate::new(),
@@ -132,11 +132,13 @@ impl Desktop {
 
     /// Takes what the session daemon sent: the shell's output, the end of the session, replies.
     fn pump_daemon(&mut self) {
-        let Some(link) = self.link.as_mut() else {
+        let Some(daemon) = self.daemon.as_mut() else {
             return;
         };
+        let was_coming = daemon.coming();
         let mut msgs = Vec::new();
-        let status = link.poll(&mut msgs);
+        let lost = daemon.poll(&mut msgs);
+        let coming = daemon.coming();
         for m in msgs {
             if !self.gate.admit(&m) {
                 continue; // about a session that is over
@@ -145,7 +147,7 @@ impl Desktop {
                 FromDeskd::NoDisk => {
                     // the daemon ends after this, on purpose
                     say("the disk cannot be used; sign-in is disabled");
-                    self.link = None;
+                    self.daemon = None;
                     self.asked = None;
                     self.granted = None;
                     self.gate.end();
@@ -168,6 +170,7 @@ impl Desktop {
                     } else {
                         "ready for sign-in"
                     });
+                    self.desk.reopen_login();
                     self.desk.set_accounts(users, setup);
                 }
                 FromDeskd::Auth { id, reply } => self.signed_in(id, reply),
@@ -210,8 +213,11 @@ impl Desktop {
                 FromDeskd::Fs { id, rep } => self.desk.fs_reply(id, rep),
             }
         }
-        if let Err(e) = status {
-            self.link_lost(&e);
+        if let Some(why) = lost {
+            self.link_lost(&why);
+        } else if was_coming && !coming {
+            say("the session daemon keeps failing; sign-in is disabled");
+            self.desk.close_login(Notice::ServiceLost);
         }
     }
 
@@ -240,16 +246,23 @@ impl Desktop {
         self.desk.auth_result(result);
     }
 
+    /// The daemon is gone, and with it the session and the file service: whoever was signed in is
+    /// signed out, and the login screen waits for the next daemon if there will be one.
     fn link_lost(&mut self, why: &str) {
-        self.link = None;
+        self.daemon_ready = false;
         self.asked = None;
         self.granted = None;
         self.gate.end();
         self.desk.fs_abort();
-        self.desk.auth_result(Err(Notice::Unavailable));
-        self.desk.setup_result(Err(Notice::Unavailable));
         self.terminal_note(&alloc::format!("desktop: {why}\n"));
         crate::sys::klog(why);
+        if self.daemon.as_ref().is_some_and(Supervisor::coming) {
+            say("the session daemon stopped; starting it again");
+            self.desk.close_login(Notice::Restarting);
+        } else {
+            say("the session daemon stopped; sign-in is disabled");
+            self.desk.close_login(Notice::ServiceLost);
+        }
     }
 
     /// Sends the file requests the applications made to the daemon.
@@ -274,17 +287,18 @@ impl Desktop {
 
     /// Sends a message to the daemon; a failed link is reported once and dropped.
     fn send_daemon(&mut self, m: &ToDeskd) {
-        let Some(link) = self.link.as_mut() else {
+        let Some(daemon) = self.daemon.as_mut().filter(|d| d.up()) else {
             return;
         };
-        if let Err(e) = link.send(m) {
+        if let Err(e) = daemon.send(m) {
+            daemon.abandon();
             self.link_lost(&e);
         }
     }
 
     /// Puts what was typed on the login or lock screen to the daemon.
     fn ask(&mut self, unlock: bool, message: impl FnOnce(u32) -> ToDeskd) {
-        if self.link.is_none() {
+        if !self.daemon.as_ref().is_some_and(Supervisor::up) {
             self.desk.auth_result(Err(Notice::Unavailable));
             self.desk.setup_result(Err(Notice::Unavailable));
             return;
@@ -426,7 +440,7 @@ impl Desktop {
             "Ferrite OS {} - starting the shell for {name}{wait}\n",
             env!("CARGO_PKG_VERSION")
         ));
-        if self.link.is_none() {
+        if !self.daemon.as_ref().is_some_and(Supervisor::up) {
             return;
         }
         self.gate.begin(session);

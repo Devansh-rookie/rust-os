@@ -432,6 +432,9 @@ else
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi
 echo "$out" | grep -q "selftest: user mode OK"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  echo "$out" | grep -q "selftest: service supervision OK"
+fi
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
 echo "$out" | grep -q "Hello Ferrite"
 # Second boot on the same disk image: the accounts the installer made and the files alice wrote are

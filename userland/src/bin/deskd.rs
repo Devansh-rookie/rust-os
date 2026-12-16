@@ -40,6 +40,8 @@ const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
 /// How long the daemon waits for the desktop between looks at the shell's output.
 const TICK_MS: u64 = 10;
+/// How long it waits between looks at its services while nobody is signed in.
+const IDLE_TICK_MS: u64 = 200;
 /// How long the last output of a shell that has ended is waited for. Its job has been killed by
 /// then, so this is the time those processes take to die.
 const LAST_OUTPUT_MS: u64 = 500;
@@ -121,7 +123,8 @@ fn ask(authd: u64, req: &Request) -> Answer {
         return Answer::Failed;
     }
     let mut b = [0u8; MAX_MSG];
-    let (n, cap, _) = recv_full(reply_ep, &mut b, AUTHD_ANSWER_MS);
+    // ends at once if authd dies before it has answered
+    let (n, cap) = recv_reply(reply_ep, &mut b, AUTHD_ANSWER_MS);
     cap_close(reply_ep);
     if n < 0 {
         return Answer::Failed;
@@ -362,6 +365,17 @@ impl UserFs for UserSession<'_> {
 }
 
 impl Daemon {
+    /// `pid` is a child that has been collected. Without one of its services the daemon ends: the
+    /// desktop's supervisor kills what is left and starts over with a new daemon.
+    fn collected(&self, pid: i64) {
+        if pid == self.vfsd {
+            die("the file service stopped")
+        }
+        if pid == self.authd_pid {
+            die("the login service stopped")
+        }
+    }
+
     fn boot(disk: bool) -> Daemon {
         let ep = ep_create();
         if ep < 0 {
@@ -618,6 +632,7 @@ impl Daemon {
             if p == s.shell || p < 0 {
                 break; // collected now, or there is no such child any more
             }
+            self.collected(p);
         }
         self.teardown(s);
     }
@@ -667,6 +682,11 @@ impl Daemon {
     /// Moves keystrokes into the shell's pipe and a bounded amount of its output out; reports the
     /// shell's end. True if more output is waiting.
     fn pump(&mut self) -> bool {
+        if self.session.is_none() {
+            let (p, _) = wait_timeout(0);
+            self.collected(p);
+            return false;
+        }
         let Some(s) = &mut self.session else {
             return false;
         };
@@ -705,6 +725,7 @@ impl Daemon {
             send(&FromDeskd::Exited { session: id, code });
             return false;
         } else if p >= 0 {
+            self.collected(p);
             uprintln!("deskd: unexpected child {p} exited");
         }
         drained == Drained::More
@@ -732,7 +753,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     loop {
         // with output waiting, only look whether a command has arrived
         let wait_ms = match (&d.session, more) {
-            (None, _) => FOREVER,
+            (None, _) => IDLE_TICK_MS,
             (Some(_), false) => TICK_MS,
             (Some(_), true) => 0,
         };

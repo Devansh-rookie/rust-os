@@ -434,6 +434,15 @@ impl Desk {
         self.damage_all();
     }
 
+    /// Puts a form that [Desk::close_login] took out of service back into service, for the accounts
+    /// that are set next.
+    pub fn reopen_login(&mut self) {
+        if self.login.closed.take().is_some() {
+            self.login.reset();
+            self.damage_all();
+        }
+    }
+
     /// Replaces the audio device behind the volume control.
     pub fn set_audio(&mut self, dev: Box<dyn AudioDevice>) {
         self.mixer = Mixer::new(dev);

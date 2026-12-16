@@ -248,6 +248,20 @@ fn a_closed_login_screen_takes_nothing_and_keeps_its_reason() {
 }
 
 #[test]
+fn a_reopened_login_screen_signs_in_again() {
+    let mut s = Screen::new(&["alice"], false);
+    s.d.close_login(Notice::Restarting);
+    assert!(s.enter("pw").is_empty());
+    s.d.reopen_login();
+    s.d.set_accounts(vec!["alice".into()], false);
+    assert_eq!(s.d.login_notice(), None);
+    s.enter("pw");
+    assert!(s.d.login_busy());
+    s.d.auth_result(Ok(alice()));
+    assert!(s.d.user().is_some());
+}
+
+#[test]
 fn closing_the_login_screen_ends_an_open_session() {
     let mut s = Screen::new(&["alice"], false);
     s.enter("pw");

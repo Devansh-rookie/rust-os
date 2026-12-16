@@ -19,6 +19,7 @@ use alloc::{string::String, vec::Vec};
 
 pub mod files;
 pub mod session;
+pub mod supervise;
 
 /// Longest payload of one frame.
 pub const MAX_PAYLOAD: usize = 1000;

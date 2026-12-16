@@ -989,6 +989,33 @@ pub fn kill_job(caller: u32, job: u32) -> Option<usize> {
     found.then_some(marked)
 }
 
+/// Asks every process of the jobs that `owner` started to die, whether `owner` is still there or
+/// not: what a supervisor does before it starts a replacement for `owner`. Returns how many of them,
+/// and of `owner` itself, have not finished dying yet.
+pub fn kill_owned_by(owner: u32) -> usize {
+    let (left, victims) = without_irq(|| {
+        let s = SCHED.lock();
+        let (mut left, mut victims) = (0, Vec::new());
+        for t in s.threads.iter() {
+            if (t.id != owner && t.job_owner != Some(owner))
+                || t.state == State::Dead
+                || t.space.is_none()
+            {
+                continue;
+            }
+            left += 1;
+            if !t.killed {
+                victims.push(t.id);
+            }
+        }
+        (left, victims)
+    });
+    for id in victims {
+        kill(id);
+    }
+    left
+}
+
 /// Hands the running thread's id and name to f, for the fatal fault report. Never blocks and never
 /// allocates (the fault may have hit inside the scheduler or the heap); false when the scheduler lock
 /// is held and the thread cannot be named.

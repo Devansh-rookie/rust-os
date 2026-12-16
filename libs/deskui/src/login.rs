@@ -89,6 +89,10 @@ pub enum Notice {
     DiskUnusable,
     /// The sign-in of this boot is the one on the serial console.
     ConsoleLogin,
+    /// The session service ended and is being started again.
+    Restarting,
+    /// The session service ended and is not coming back in this boot.
+    ServiceLost,
 }
 
 impl Notice {
@@ -134,6 +138,8 @@ impl Notice {
             Notice::PasswordSet => "Password set. Sign in as root".into(),
             Notice::DiskUnusable => "The disk cannot be used. Sign-in is disabled".into(),
             Notice::ConsoleLogin => "Sign in on the serial console".into(),
+            Notice::Restarting => "The session service stopped. Starting it again".into(),
+            Notice::ServiceLost => "The session service stopped. Restart the computer".into(),
         }
     }
 
