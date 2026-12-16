@@ -105,12 +105,17 @@ fn sign_in(link: &mut deskd::Link, id: u32, unlock: bool, name: &str, password: 
     seen.iter().find_map(answer).expect("answer present")
 }
 
+/// Whether `text` ends in the shell's prompt (root's is `# `).
+fn at_prompt(text: &str) -> bool {
+    text.ends_with("$ ") || text.ends_with("# ")
+}
+
 /// Starts the shell of a granted sign-in and waits for its prompt.
 fn start(link: &mut deskd::Link, session: u32) {
     send(link, &ToDeskd::Start { session });
     let mut seen = Vec::new();
     until(link, 20_000, "the shell prompt", &mut seen, |s| {
-        s.contains(&FromDeskd::Started { session }) && text(s).ends_with("$ ")
+        s.contains(&FromDeskd::Started { session }) && at_prompt(&text(s))
     });
 }
 
@@ -119,7 +124,7 @@ fn command(link: &mut deskd::Link, line: &str) -> String {
     send(link, &ToDeskd::Input(format!("{line}\n").into_bytes()));
     let mut seen = Vec::new();
     until(link, 60_000, line, &mut seen, |s| {
-        text(s).contains('\n') && text(s).ends_with("$ ")
+        text(s).contains('\n') && at_prompt(&text(s))
     });
     text(&seen)
 }
@@ -327,7 +332,6 @@ pub fn persistence(reboot: bool) {
 /// An image without the development accounts: nobody gets in until a first password is chosen.
 #[cfg(not(feature = "dev-accounts"))]
 fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
-    use deskproto::SetupReply;
     assert_eq!(
         accounts,
         FromDeskd::Accounts {
@@ -346,6 +350,17 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
             "{name} signed in to an image without built-in passwords"
         );
     }
+    "no built-in password"
+}
+
+/// The first password of an image without the development accounts, chosen through the daemon as
+/// the login screen does. Runs once the kernel has its entropy source (the salt is random), on a
+/// daemon of its own whose files are in memory: the password is gone with it.
+#[cfg(not(feature = "dev-accounts"))]
+pub fn first_password() {
+    use deskproto::SetupReply;
+    let (mut link, _) = open_link(false);
+    let link_ref = &mut link;
     let setup = |link: &mut deskd::Link, id: u32, password: &str| {
         send(
             link,
@@ -368,37 +383,38 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         );
         seen.iter().find_map(answer).expect("answer present")
     };
-    assert_eq!(setup(link, 1, "short"), SetupReply::TooShort);
-    // the file service of this daemon is in memory: the password is gone with it
+    assert_eq!(setup(link_ref, 1, "short"), SetupReply::TooShort);
     let chosen = "selftest only";
-    match setup(link, 2, chosen) {
-        SetupReply::Done => {}
-        SetupReply::NoEntropy => {
-            crate::println!(
-                "selftest: desktop session: first password SKIPPED: no random number source"
+    match setup(link_ref, 2, chosen) {
+        SetupReply::Done => {
+            assert_eq!(setup(link_ref, 3, "somebody else"), SetupReply::AlreadySet);
+            assert_eq!(
+                sign_in(link_ref, 4, false, "root", "somebody else"),
+                AuthReply::Denied
             );
-            return "no built-in password; a first password needs a random number source";
+            assert_eq!(
+                sign_in(link_ref, 5, false, "root", chosen),
+                AuthReply::Granted {
+                    uid: 0,
+                    gid: 0,
+                    home: "/root".into()
+                }
+            );
+            start(link_ref, 5);
+            let out = command(link_ref, "echo hi from the desktop shell");
+            assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
+            send(link_ref, &ToDeskd::Stop);
+            close(link);
+            crate::println!(
+                "selftest: first password OK (set once through authd, then signs root in at the desktop)"
+            );
+        }
+        SetupReply::NoEntropy => {
+            close(link);
+            crate::println!("selftest: first password SKIPPED: no random number source");
         }
         other => panic!("desktop session: setting the first password: {other:?}"),
     }
-    assert_eq!(setup(link, 3, "somebody else"), SetupReply::AlreadySet);
-    assert_eq!(
-        sign_in(link, 4, false, "root", "somebody else"),
-        AuthReply::Denied
-    );
-    assert_eq!(
-        sign_in(link, 5, false, "root", chosen),
-        AuthReply::Granted {
-            uid: 0,
-            gid: 0,
-            home: "/root".into()
-        }
-    );
-    start(link, 5);
-    let out = command(link, "echo hi from the desktop shell");
-    assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
-    send(link, &ToDeskd::Stop);
-    "no built-in password; the first password is set once and signs root in through authd"
 }
 
 #[cfg(feature = "dev-accounts")]

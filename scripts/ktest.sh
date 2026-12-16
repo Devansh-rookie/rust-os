@@ -543,7 +543,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     mkfifo "$fifo4"
     exec 3<>"$fifo4"
     pos=0
-    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting \
+    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
       -drive if=none,id=d0,file="$fresh",format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device \
       -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
@@ -560,6 +560,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   }
   console_boot feeder4 "$dir/log4"
   grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
+  grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
   console_boot feeder5 "$dir/log5"
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }

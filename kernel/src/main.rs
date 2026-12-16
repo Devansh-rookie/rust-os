@@ -115,6 +115,8 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     user_selftest();
     negtest::run();
     entropy::init();
+    #[cfg(not(feature = "dev-accounts"))]
+    deskd_selftest::first_password();
     netdev::selftest();
 
     #[cfg(feature = "fault-test")]
