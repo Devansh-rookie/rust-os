@@ -9,9 +9,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "clippy,rustfmt,llvm-tools,rust-src" }
       - run: cargo fmt --all --check
-      - run: cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings
-      - name: Clippy for the userland workspace (separate workspace, not covered by the root one)
-        run: cd userland && cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat -- -D warnings
+      - name: Clippy for the kernel, as the product and as the test build, each with and without the development accounts
+        run: |
+          for features in "" dev-accounts selftest selftest,dev-accounts; do
+            echo "clippy: features '$features'"
+            cargo clippy -p kernel --target aarch64-unknown-none-softfloat --features "$features" -- -D warnings
+          done
+      - name: Clippy for the userland workspace (separate workspace, not covered by the root one), without and with the test code
+        run: |
+          cd userland
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat -- -D warnings
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat --features userland/selftest,userland/dev-accounts -- -D warnings
       - run: cd userland && cargo fmt --all --check
       - run: cargo hosttest
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -46,7 +54,7 @@ jobs:
       - name: Host tests under Miri
         env: { MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-ignore-leaks" }
         run: cargo +nightly miri test -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver -p virtq
-  # Boot tests: image profile x which virtio devices are present. A missing device is a named variant with
+  # Boot tests of the kernel with the selftest feature: image profile x which virtio devices are present. A missing device is a named variant with
   # the kernel's explicit SKIPPED line, never a silent skip; a missing host tool fails the job.
   # No `needs: check`: a lint failure must not hide whether the OS still boots.
   boot:
@@ -82,7 +90,8 @@ jobs:
         run: sh scripts/fault-tests.sh
       - name: Power tests (PSCI shut down and restart reach QEMU)
         run: sh scripts/power-tests.sh
-  # The desktop with a GPU and input devices and no window, driven over QMP: sign-in, lock, unlock, log out.
+  # The product kernel (no selftest feature): the desktop with a GPU and input devices and no window,
+  # driven over QMP (sign-in, lock, unlock, log out), and the console login over the serial line.
   desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -91,7 +100,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
-      - name: Desktop test (QEMU TCG, headless)
+      - name: Product boot and desktop test (QEMU TCG, headless)
         run: sh scripts/desktop-test.sh
   # The release image must rebuild bit for bit from a clean export (same stage directory, fresh target directory).
   reproducible:

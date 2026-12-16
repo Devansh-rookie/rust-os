@@ -1,4 +1,5 @@
-"""Drives the desktop in QEMU over QMP. Run through scripts/desktop-test.sh.
+"""Boots the product kernel in QEMU and drives its desktop (over QMP) and its console login.
+Run through scripts/desktop-test.sh.
 
 usage: desktop_test.py DEV_KERNEL RELEASE_KERNEL [SCENARIO...]
 """
@@ -10,7 +11,7 @@ class Failed(Exception):
 
 
 class Machine:
-    def __init__(self, kernel, disk=None, readonly=False, append=""):
+    def __init__(self, kernel, disk=None, readonly=False, append="", extra=()):
         # short: a unix socket path is limited to about 100 bytes on macOS
         self.dir = tempfile.mkdtemp(prefix="fdt-", dir="/tmp" if len(tempfile.gettempdir()) > 60 else None)
         sock = os.path.join(self.dir, "qmp")
@@ -23,6 +24,7 @@ class Machine:
             "-qmp", "unix:%s,server=on,wait=off" % sock,
             "-kernel", kernel,
         ]
+        args += extra
         if disk is not None:
             path = os.path.join(self.dir, "disk.img")
             with open(path, "wb") as f:
@@ -67,12 +69,19 @@ class Machine:
                     return
                 if b"*** KERNEL PANIC" in self.log or b"*** EXCEPTION" in self.log:
                     raise Failed("the kernel panicked while waiting for: " + needle)
+                if b"selftest:" in self.log:
+                    raise Failed("a product kernel ran a boot self-test while waiting for: " + needle)
                 left = end - time.monotonic()
                 if left <= 0:
                     raise Failed("timed out after %ss waiting for: %s" % (secs, needle))
                 if self.p.poll() is not None and not self.t.is_alive():
                     raise Failed("QEMU ended (status %s) while waiting for: %s" % (self.p.returncode, needle))
                 self.cv.wait(min(left, 0.5))
+
+    def type(self, text):
+        """Sends text to the serial console."""
+        self.p.stdin.write(text.encode())
+        self.p.stdin.flush()
 
     def expect_anywhere(self, needle):
         if needle not in self.text():
@@ -264,7 +273,69 @@ def sign_in_lock_unlock(dev, release):
         m.close()
 
 
-SCENARIOS = [sign_in_lock_unlock, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev, console_login]
+def no_test_code(dev, release):
+    """Neither image contains the self-tests or the programs and files that only they use."""
+    markers = [
+        "selftest:", "crasher", "sandbox-probe", "escape:", "diskprog", "stress-worker", "blocker-recv",
+        "heap-probe", "exec-probe", "netcheck", "svc-orphan", "argcheck", "wm-demo", "sh-demo",
+        "hello from EL0", "/etc/canary", "/bin/garbage",
+    ]
+    for kernel in (dev, release):
+        with open(kernel, "rb") as f:
+            image = f.read()
+        found = [s for s in markers if s.encode() in image]
+        if found:
+            raise Failed("%s contains test code: %s" % (kernel, ", ".join(found)))
+    with open(release, "rb") as f:
+        if b"wonderland" in f.read():
+            raise Failed("a development password is in the image built without them")
+
+
+def console_session(dev, release):
+    """ferrite.login=1 on the product: the disk and the network come up, and a session works on the console."""
+    m = Machine(dev, disk=bytes(8 * MIB), append="ferrite.login=1",
+                extra=["-netdev", "user,id=n0", "-device", "virtio-net-device,netdev=n0"])
+    try:
+        m.expect("virtio-blk: 16384 sectors", BOOT_SECS)
+        m.expect("vfsd: formatted a blank disk", 120)
+        m.expect("installer: created", 120)
+        m.expect("login: ", 120)
+        m.type("alice\n")
+        m.expect("Password: ")
+        m.type("wonderland\n")
+        m.expect("login: starting a session for alice", 90)
+        m.expect("$ ")
+        start = m.pos
+        m.type("ls /\n")
+        m.expect("$ ")
+        root = m.log[start:m.pos].decode("utf-8", "replace")
+        if "home" not in root or "etc" not in root:
+            raise Failed("ls / did not show the installed system: " + root)
+        # what the scripted login scenario makes for itself has no place on a product disk
+        for name in ("apps", "bin"):
+            if name in root.split():
+                raise Failed("the console login created /" + name)
+        m.type("echo product-shell-ok > note\n")
+        m.expect("$ ")
+        m.type("cat note\n")
+        m.expect("product-shell-ok")
+        m.expect("$ ")
+        m.type("exit 0\n")
+        m.expect("login: session ended (status 0)")
+        end = time.monotonic() + 30
+        while "net: DHCP lease 10.0.2.15" not in m.text():
+            if time.monotonic() > end:
+                raise Failed("the network did not get its DHCP lease")
+            time.sleep(0.2)
+    except Failed:
+        print(m.text()[-4000:])
+        raise
+    finally:
+        m.close()
+
+
+SCENARIOS = [no_test_code, sign_in_lock_unlock, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev,
+             console_login, console_session]
 
 
 def main():
