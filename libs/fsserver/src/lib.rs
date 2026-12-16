@@ -545,6 +545,47 @@ impl Server {
         if confined { Ok(path) } else { abs(path) }
     }
 
+    /// ReplaceFrom, and with `expect` (inode number, owner) ReplaceFromIf.
+    fn replace_from(
+        &mut self,
+        slot: usize,
+        from: &str,
+        to: &str,
+        expect: Option<(u64, u32)>,
+    ) -> Result<Reply, Reply> {
+        let cred = self.cred_of(slot)?;
+        // the source loses its name and gives up its contents, the target is written
+        self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+        let src = self
+            .vfs
+            .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+            .map_err(fail)?;
+        self.vfs.check_access(&cred, src, Access::R).map_err(fail)?;
+        // only a file of the caller's own: contents that somebody else can still change are not
+        // what the caller finished writing
+        if !cred.is_root() && self.vfs.node(src).map_err(fail)?.uid != cred.uid() {
+            return Err(Reply::err(EACCES));
+        }
+        let target = self
+            .vfs
+            .resolve_as(&cred, "/", self.path_arg(slot, to)?, true)
+            .map_err(fail)?;
+        let node = self.vfs.node(target).map_err(fail)?;
+        if matches!(node.kind, Kind::Dir { .. }) {
+            return Err(Reply::err(EISDIR));
+        }
+        if expect.is_some_and(|want| want != (target as u64, node.uid)) {
+            return Err(Reply::err(ESTALE));
+        }
+        self.vfs
+            .check_access(&cred, target, Access::W)
+            .map_err(fail)?;
+        self.vfs
+            .replace_from("/", self.path_arg(slot, from)?, target)
+            .map_err(fail)?;
+        Ok(Reply::new(OK, 0, 0))
+    }
+
     fn exec(&mut self, slot: usize, req: Request<'_>, buf: &mut dyn Buf) -> Result<Reply, Reply> {
         if self.sessions.get(slot).is_none_or(|s| s.is_none()) {
             return Err(Reply::err(EPROTO));
@@ -646,29 +687,18 @@ impl Server {
                 self.vfs.replace_contents(h.ino, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, len as u64, 0))
             }
-            Request::ReplaceFrom { from, to } => {
+            Request::ReplaceFrom { from, to } => self.replace_from(slot, from, to, None),
+            Request::ReplaceFromIf { from, to, ino, uid } => {
+                self.replace_from(slot, from, to, Some((ino, uid)))
+            }
+            Request::Ident { path } => {
                 let cred = self.cred_of(slot)?;
-                // the source loses its name and gives up its contents, the target is written
-                self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
-                let src = self
+                let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
-                self.vfs.check_access(&cred, src, Access::R).map_err(fail)?;
-                let target = self
-                    .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, to)?, true)
-                    .map_err(fail)?;
-                if matches!(self.vfs.node(target).map_err(fail)?.kind, Kind::Dir { .. }) {
-                    return Err(Reply::err(EISDIR));
-                }
-                self.vfs
-                    .check_access(&cred, target, Access::W)
-                    .map_err(fail)?;
-                self.vfs
-                    .replace_from("/", self.path_arg(slot, from)?, target)
-                    .map_err(fail)?;
-                Ok(Reply::new(OK, 0, 0))
+                let st = self.vfs.stat_ino(ino).map_err(fail)?;
+                Ok(Reply::new(OK, ino as u64, st.uid as u64))
             }
             Request::Truncate { handle, len } => {
                 let h = self.handle_of(slot, handle, O_WRITE)?;

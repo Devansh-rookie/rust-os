@@ -240,6 +240,48 @@ fn replace_from_needs_the_right_to_read_the_source_and_to_remove_its_name() {
 }
 
 #[test]
+fn replace_from_takes_only_a_source_of_the_callers_own() {
+    let mut t = T::new(1 << 20);
+    t.make(ALICE, "/home/mine", b"mine");
+    t.make(ROOT, "/home/other", b"somebody else's text");
+    t.ok(
+        ROOT,
+        Request::Chmod {
+            path: "/home/other",
+            mode: 0o666,
+        },
+    );
+    assert_eq!(t.replace_from("/home/other", "/home/mine"), EACCES);
+    assert_eq!(t.read("/home/mine"), b"mine");
+    assert_eq!(t.read("/home/other"), b"somebody else's text");
+    // root is not held to that
+    let (from, to) = ("/home/other", "/home/mine");
+    t.ok(ROOT, Request::ReplaceFrom { from, to });
+    assert_eq!(t.read("/home/mine"), b"somebody else's text");
+}
+
+#[test]
+fn replace_from_if_happens_only_to_the_file_that_was_named() {
+    let mut t = T::new(1 << 20);
+    t.make(ALICE, "/home/f", b"old");
+    let id = t.ok(ALICE, Request::Ident { path: "/home/f" });
+    let (ino, uid) = (id.a, id.b as u32);
+    assert_eq!(uid, 1000);
+    t.make(ALICE, "/home/.new", b"new text");
+    let replace = |t: &mut T, ino, uid| {
+        let (from, to) = ("/home/.new", "/home/f");
+        t.call(ALICE, Request::ReplaceFromIf { from, to, ino, uid })
+            .status
+    };
+    assert_eq!(replace(&mut t, ino + 1000, uid), ESTALE);
+    assert_eq!(replace(&mut t, ino, uid + 1), ESTALE);
+    assert_eq!(t.read("/home/f"), b"old");
+    assert_eq!(t.read("/home/.new"), b"new text");
+    assert_eq!(replace(&mut t, ino, uid), OK);
+    assert_eq!(t.read("/home/f"), b"new text");
+}
+
+#[test]
 fn replace_from_refuses_directories_itself_and_a_source_that_is_open() {
     let mut t = T::new(1 << 20);
     t.make(ALICE, "/home/a", b"a");
@@ -279,6 +321,15 @@ fn replace_from_that_the_targets_owner_cannot_pay_for_changes_nothing() {
         },
     );
     t.make(ROOT, "/home/bobs/big", &vec![7; 4000]);
+    // the source has to be the caller's own
+    t.ok(
+        ROOT,
+        Request::Chown {
+            path: "/home/bobs/big",
+            uid: 1000,
+            gid: 100,
+        },
+    );
     t.ok(
         ROOT,
         Request::Chown {

@@ -148,6 +148,17 @@ impl Fs {
     pub fn replace_from(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::ReplaceFrom { from, to }).map(|_| ())
     }
+    /// [Fs::replace_from], only while `to` is still the file [Fs::ident] gave as `(ino, uid)`
+    /// (ESTALE otherwise).
+    pub fn replace_from_if(&self, from: &str, to: &str, (ino, uid): (u64, u32)) -> Res<()> {
+        let r = Request::ReplaceFromIf { from, to, ino, uid };
+        self.call(r).map(|_| ())
+    }
+    /// (inode number, owning uid) of the file a path names.
+    pub fn ident(&self, path: &str) -> Res<(u64, u32)> {
+        let r = self.call(Request::Ident { path })?;
+        Ok((r.a, r.b as u32))
+    }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
     }
