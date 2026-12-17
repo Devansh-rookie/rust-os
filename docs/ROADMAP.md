@@ -10,7 +10,6 @@ Ferrite boots in QEMU (aarch64) to a graphical login and a desktop with a Termin
 
 The biggest things it does not do yet:
 
-- hold more than 1 MiB of files
 - run apps as separate programs (the desktop apps are compiled into the kernel)
 - run Linux software
 - boot on anything but QEMU
