@@ -135,7 +135,7 @@ def guest_cksum(m):
 with tempfile.TemporaryDirectory(prefix="ferrite-bigfile-") as d:
     disk = os.path.join(d, "disk.img")
     with open(disk, "wb") as f:
-        f.truncate(max(64 << 20, target * 5 // 2))
+        f.truncate(max(64 << 20, target * 7 // 2))
     m = Machine(disk)
     try:
         t0 = time.monotonic()
@@ -176,7 +176,6 @@ with tempfile.TemporaryDirectory(prefix="ferrite-bigfile-") as d:
         if "%s %d /root/c" % (want, size) not in out:
             sys.exit("FAILED: the copy differs:\n" + out)
         print("copied with cp: identical (%.0f s with the checksum)" % (time.monotonic() - t0), flush=True)
-        m.run("rm /root/c")
     finally:
         m.close()
     # the machine was stopped without a word to it: what comes back is what was committed
@@ -186,7 +185,10 @@ with tempfile.TemporaryDirectory(prefix="ferrite-bigfile-") as d:
         got, got_size, secs = guest_cksum(m)
         if (got, got_size) != (want, size):
             sys.exit("FAILED: after the reboot %s %d, expected %s %d" % (got, got_size, want, size))
-        print("after a reboot: %s, %d bytes, identical (%.0f s)" % (got, got_size, secs))
+        out = m.run("cksum /root/c")
+        if "%s %d /root/c" % (want, size) not in out:
+            sys.exit("FAILED: after the reboot the copy differs:\n" + out)
+        print("after a reboot: %s, %d bytes, the file and its copy both identical (%.0f s)" % (got, got_size, secs))
     finally:
         m.close()
 print("bigfile test passed")
