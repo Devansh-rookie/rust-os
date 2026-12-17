@@ -59,6 +59,7 @@ pub const ELOOP: i32 = -40;
 /// Malformed request or a request sent before the session was fully attached.
 pub const EPROTO: i32 = -71;
 pub const EBUSY: i32 = -16;
+pub const EAGAIN: i32 = -11;
 /// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
 pub const ESTALE: i32 = -116;
 
@@ -195,6 +196,18 @@ pub enum Request<'a> {
     Touch {
         path: &'a str,
     },
+    /// Takes an advisory lock on the file behind the handle: shared with other shared locks, or
+    /// exclusive of every other lock. Never waits: EAGAIN while another open file has a lock that
+    /// conflicts. A handle that already has a lock changes it to this kind, or keeps what it had
+    /// on EAGAIN. The lock belongs to the handle and ends with it.
+    Lock {
+        handle: u32,
+        exclusive: bool,
+    },
+    /// Gives up the handle's lock, if it has one.
+    Unlock {
+        handle: u32,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -291,6 +304,8 @@ impl Request<'_> {
             | Request::Fident { .. }
             | Request::Readlink { .. }
             | Request::Lstat { .. }
+            | Request::Lock { .. }
+            | Request::Unlock { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
             | Request::Owner { .. }
@@ -337,6 +352,8 @@ const OP_LINK: u8 = 31;
 const OP_READLINK: u8 = 32;
 const OP_LSTAT: u8 = 33;
 const OP_TOUCH: u8 = 34;
+const OP_LOCK: u8 = 35;
+const OP_UNLOCK: u8 = 36;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -648,6 +665,15 @@ impl<'a> Request<'a> {
                 o.put(&[OP_TOUCH])?;
                 o.str(path)?;
             }
+            Request::Lock { handle, exclusive } => {
+                o.put(&[OP_LOCK])?;
+                o.put(&handle.to_le_bytes())?;
+                o.put(&[u8::from(exclusive)])?;
+            }
+            Request::Unlock { handle } => {
+                o.put(&[OP_UNLOCK])?;
+                o.put(&handle.to_le_bytes())?;
+            }
             Request::Ident { path } => {
                 o.put(&[OP_IDENT])?;
                 o.str(path)?;
@@ -822,6 +848,15 @@ impl<'a> Request<'a> {
             OP_READLINK => Request::Readlink { path: i.str()? },
             OP_LSTAT => Request::Lstat { path: i.str()? },
             OP_TOUCH => Request::Touch { path: i.str()? },
+            OP_LOCK => Request::Lock {
+                handle: i.u32()?,
+                exclusive: match i.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(WireError::BadFlags),
+                },
+            },
+            OP_UNLOCK => Request::Unlock { handle: i.u32()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -1008,6 +1043,7 @@ pub fn status_msg(s: i32) -> &'static str {
         ENOENT => "no such file or directory",
         EBADF => "bad file handle",
         EBUSY => "resource busy",
+        EAGAIN => "resource temporarily unavailable",
         ESTALE => "the file was replaced",
         EEXIST => "file exists",
         ENOTDIR => "not a directory",
@@ -1030,7 +1066,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 41] {
+    fn all() -> [Request<'static>; 43] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1051,6 +1087,11 @@ mod tests {
             Request::Readlink { path: "/l" },
             Request::Lstat { path: "/l" },
             Request::Touch { path: "/a" },
+            Request::Lock {
+                handle: 4,
+                exclusive: true,
+            },
+            Request::Unlock { handle: 4 },
             Request::RenameNew {
                 from: "/a",
                 to: "/b",

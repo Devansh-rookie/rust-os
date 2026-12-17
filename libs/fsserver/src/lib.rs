@@ -72,8 +72,30 @@ pub fn decode_request<'a>(
     Request::decode_with(msg, scratch).map_err(|_| EPROTO)
 }
 
+/// A handle's advisory lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Shared,
+    Exclusive,
+}
+
+impl Lock {
+    fn of(exclusive: bool) -> Lock {
+        if exclusive {
+            Lock::Exclusive
+        } else {
+            Lock::Shared
+        }
+    }
+    fn conflicts(self, other: Lock) -> bool {
+        self == Lock::Exclusive || other == Lock::Exclusive
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Handle {
+    /// The advisory lock taken through this handle: it goes when the handle does, however that is.
+    lock: Option<Lock>,
     ino: Ino,
     flags: u32,
 }
@@ -471,6 +493,11 @@ impl Server {
         }
     }
 
+    /// The badge of the session in `slot`, if there is one.
+    pub fn badge_of(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.badge)
+    }
+
     pub fn slot(&self, badge: u64) -> Option<usize> {
         self.sessions
             .iter()
@@ -805,6 +832,10 @@ impl Server {
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Link { from, to } => self.link(slot, from, to),
+            Request::Lock { handle, exclusive } => {
+                self.set_lock(slot, handle, Some(Lock::of(exclusive)))
+            }
+            Request::Unlock { handle } => self.set_lock(slot, handle, None),
             Request::Touch { path } => {
                 let cred = self.cred_of(slot)?;
                 let path = self.path_arg(slot, path)?;
@@ -882,6 +913,48 @@ impl Server {
                 self.read_dir(slot, ino, index, buf)
             }
         }
+    }
+
+    /// The sessions (by slot, each once) holding a lock that stands in the way of `handle` of
+    /// session `slot` taking a lock of this kind. The server program asks after EAGAIN, to find
+    /// out whether a holder has died: ending that session releases its locks.
+    pub fn lock_holders(&self, slot: usize, handle: u32, exclusive: bool) -> vec::Vec<usize> {
+        let mut found = vec::Vec::new();
+        let Ok(mine) = self.handle_of(slot, handle, 0) else {
+            return found;
+        };
+        for (s, session) in self.sessions.iter().enumerate() {
+            let Some(session) = session else { continue };
+            let blocks = session.handles.iter().enumerate().any(|(h, other)| {
+                (s, h) != (slot, handle as usize)
+                    && other.is_some_and(|o| {
+                        o.ino == mine.ino
+                            && o.lock.is_some_and(|l| l.conflicts(Lock::of(exclusive)))
+                    })
+            });
+            if blocks {
+                found.push(s);
+            }
+        }
+        found
+    }
+
+    fn set_lock(&mut self, slot: usize, handle: u32, lock: Option<Lock>) -> Result<Reply, Reply> {
+        self.handle_of(slot, handle, 0)?;
+        if let Some(want) = lock
+            && !self
+                .lock_holders(slot, handle, want == Lock::Exclusive)
+                .is_empty()
+        {
+            return Err(Reply::err(EAGAIN));
+        }
+        if let Some(h) = self.sessions[slot]
+            .as_mut()
+            .and_then(|s| s.handles[handle as usize].as_mut())
+        {
+            h.lock = lock;
+        }
+        Ok(Reply::new(OK, 0, 0))
     }
 
     /// A second name for a file. Who is not root may only link a file that is their own, or a
@@ -1036,7 +1109,11 @@ impl Server {
         }
         self.vfs.pin(ino).map_err(fail)?;
         if let Some(s) = self.sessions[slot].as_mut() {
-            s.handles[free] = Some(Handle { ino, flags });
+            s.handles[free] = Some(Handle {
+                lock: None,
+                ino,
+                flags,
+            });
         }
         Ok(Reply::new(OK, free as u64, 0))
     }

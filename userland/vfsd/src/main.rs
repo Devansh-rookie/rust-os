@@ -454,7 +454,23 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     cap_close(cap as u64); // requests carry no capability: do not let clients fill our table
                 }
                 match (link.reply >= 0, link.base) {
-                    (true, Some(base)) => server.handle(slot, other, &mut ShmBuf { base }),
+                    (true, Some(base)) => {
+                        let r = server.handle(slot, other, &mut ShmBuf { base });
+                        match other {
+                            Request::Lock { handle, exclusive }
+                                if r.status == EAGAIN
+                                    && release_dead_holders(
+                                        &mut server,
+                                        &mut links,
+                                        &mut outbox,
+                                        (slot, handle, exclusive),
+                                    ) =>
+                            {
+                                server.handle(slot, other, &mut ShmBuf { base })
+                            }
+                            _ => r,
+                        }
+                    }
                     (true, None) => Reply::err(EPROTO), // not attached to shared memory yet
                     (false, _) => continue,
                 }
@@ -494,6 +510,29 @@ fn release(
 ) {
     server.close_session(badge);
     release_link(&mut links[slot], outbox, slot);
+}
+
+/// A lock was refused: of the sessions holding what is in the way, those whose client has died
+/// are ended, which releases their locks. Nobody tells the service that a client was killed, so
+/// this is where it is found out. True if a session was ended.
+fn release_dead_holders(
+    server: &mut Server,
+    links: &mut [Link; MAX_SESSIONS],
+    outbox: &mut Outbox<Owed>,
+    (slot, handle, exclusive): (usize, u32, bool),
+) -> bool {
+    let mut released = false;
+    for holder in server.lock_holders(slot, handle, exclusive) {
+        let reply = links[holder].reply;
+        if holder != slot && reply >= 0 && peer_dead(reply as u64) == 1 {
+            let Some(badge) = server.badge_of(holder) else {
+                continue;
+            };
+            release(server, links, outbox, holder, badge);
+            released = true;
+        }
+    }
+    released
 }
 
 /// Closes a session slot's reply endpoint and unmaps its shared buffer, so the slot can serve the

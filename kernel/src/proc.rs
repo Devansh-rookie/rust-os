@@ -413,6 +413,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "vfs-demo",
     "vfs-client",
     "vfs-client2",
+    "lockcheck",
     "segv",
     "stress",
     "stress-worker",

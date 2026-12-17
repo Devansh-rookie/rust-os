@@ -698,6 +698,20 @@ fn ipc_selftest() {
         ok_sh + 3,
         "the shell session did not finish"
     );
+    // advisory file locks: lockcheck and the child that waits for a lock exit with status 0 (the
+    // child that holds one is killed, and so is vfsd)
+    let ok_lock = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("lockcheck").unwrap_or_else(|e| panic!("spawn lockcheck: {e}"));
+    let t_lock = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_lock + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_lock + 2 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_lock + 2,
+        "the file lock test did not finish"
+    );
+    settle();
     login_selftest();
     deskd_selftest::run();
     // only on the boot of the persistence test that may write to the disk

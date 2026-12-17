@@ -405,6 +405,35 @@ impl File<'_> {
         self.h
     }
 
+    /// Takes an advisory lock on the file, shared or exclusive, if it can be had now. False while
+    /// another open file holds a lock that conflicts. Closing the file gives the lock up, and so
+    /// does the death of the process.
+    pub fn try_lock(&self, exclusive: bool) -> Res<bool> {
+        let handle = self.h;
+        match self.fs.call(Request::Lock { handle, exclusive }) {
+            Ok(_) => Ok(true),
+            Err(FsError(EAGAIN)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Takes an advisory lock on the file, waiting for as long as somebody else's is in the way.
+    /// The file service never waits, so this asks again with growing pauses; waiters are not
+    /// served in any order.
+    pub fn lock(&self, exclusive: bool) -> Res<()> {
+        let mut pause = 5;
+        while !self.try_lock(exclusive)? {
+            sleep_ms(pause);
+            pause = (pause * 2).min(100);
+        }
+        Ok(())
+    }
+
+    /// Gives up the lock taken through this file, if there is one.
+    pub fn unlock(&self) -> Res<()> {
+        self.fs.call(Request::Unlock { handle: self.h }).map(|_| ())
+    }
+
     /// Keeps the file open beyond this value, for a caller that holds it across other uses of the
     /// session. [Fs::file] takes it back.
     pub fn into_handle(self) -> u32 {

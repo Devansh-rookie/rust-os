@@ -85,6 +85,7 @@ fn main() {
             "vfs-demo",
             "vfs-client",
             "vfs-client2",
+            "lockcheck",
             "segv",
             "stress",
             "stress-worker",

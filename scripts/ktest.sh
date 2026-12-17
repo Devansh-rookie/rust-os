@@ -264,6 +264,9 @@ echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
+echo "$out" | grep -q "lockcheck: a second process waited for the lock and got it when it was released"
+echo "$out" | grep -q "lockcheck: the lock of a killed process was taken back"
+echo "$out" | grep -q "lockcheck: advisory locks OK"
 # console read: argument checks and timeouts (no input is fed at this point)
 echo "$out" | grep -q "contest: console read argument and timeout checks OK"
 # spawn arguments reach the program exactly as sent; hostile ones are refused (the exit status of
