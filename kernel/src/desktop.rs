@@ -4,28 +4,42 @@
 //! crate; the shell runs in EL0 (`sh -t`) under the session daemon `deskd`, which this file talks
 //! to over two pipes in the host-tested `deskproto` framing (see `deskd.rs`). This file feeds the
 //! desktop events, time and numbers, and acts on what it reports (sign-in, sign-out, power).
-use crate::deskd::{self, Link};
+use crate::deskd::Supervisor;
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
-use alloc::vec::Vec;
-use authd::auth::Authenticator;
-use authd::defaults::{DEV_PARAMS, DEV_POLICY, dev_db};
-use authd::userdb::UserDb;
-use deskproto::{FromDeskd, ToDeskd};
-use deskui::{Desk, Key, Kind, Mods, Net, Rect, Stats};
+use alloc::{string::String, vec::Vec};
+use deskproto::session::Gate;
+use deskproto::{AuthReply, FromDeskd, SetupReply, ToDeskd};
+use deskui::{Desk, Key, Kind, Mods, Net, Notice, Rect, Stats};
+
+/// A request about signing in that the daemon has not answered yet.
+struct Asked {
+    id: u32,
+    unlock: bool,
+}
 
 pub struct Desktop {
     desk: Desk,
-    /// The account database (home directories for new sessions).
-    accounts: UserDb,
-    /// The link to the session daemon; `None` once it failed (the reason is on the Terminal).
-    link: Option<Link>,
+    asked: Option<Asked>,
+    /// The sign-in the daemon granted: the identity to start its session under, and the home.
+    granted: Option<(u32, String)>,
+    /// The session daemon and what restarts it; `None` where there is to be none.
+    daemon: Option<Supervisor>,
     /// The daemon finished starting the file service.
     daemon_ready: bool,
-    /// A session was started at the daemon and has not ended.
-    session_open: bool,
+    /// The file service keeps its files on the disk.
+    persistent: bool,
+    /// The session at the daemon, and which of the daemon's messages are about it.
+    gate: Gate,
     mods: Mods,
+}
+
+/// A change of what the desktop is doing: to the kernel log, and to the serial console, which is
+/// what scripts/desktop-test.sh follows. Never anything that was typed into a password field.
+fn say(what: &str) {
+    crate::sys::klog(what);
+    crate::println!("desktop: {what}");
 }
 
 pub fn uptime_ms() -> u64 {
@@ -39,7 +53,8 @@ pub fn uptime_ms() -> u64 {
         frq != 0,
         "CNTFRQ_EL0 is zero: the firmware did not program the generic timer"
     );
-    cnt * 1000 / frq
+    // in 128 bits: cnt * 1000 overflows 64 bits after 213 days of a 1 GHz counter
+    (u128::from(cnt) * 1000 / u128::from(frq)) as u64
 }
 
 /// The tray's network state from the network stack.
@@ -72,21 +87,30 @@ fn gather_stats() -> Stats {
 impl Desktop {
     pub fn new(w: i32, h: i32, scale: i32) -> Self {
         crate::sys::klog("desktop started");
-        let accounts =
-            dev_db().unwrap_or_else(|e| panic!("the default accounts do not parse: {e:?}"));
-        let link = deskd::spawn().unwrap_or_else(|e| panic!("session daemon: {e}"));
-        let auth = Authenticator::new(accounts.clone(), DEV_POLICY, DEV_PARAMS)
-            .unwrap_or_else(|e| panic!("invalid password hashing parameters: {e:?}"));
+        // passwords are checked by the login service behind the daemon, not here
         let mut desk = Desk::new(w, h, scale, env!("CARGO_PKG_VERSION"));
-        desk.set_authenticator(auth);
+        desk.set_remote_auth();
         desk.begin_login()
             .unwrap_or_else(|e| panic!("login screen: {e:?}"));
+        // with `ferrite.login=1` the console login has the disk, the file service and the accounts:
+        // a second set of services here would be a second system, in memory and without a password
+        let daemon = if crate::sys::login() {
+            desk.close_login(Notice::ConsoleLogin);
+            say("sign-in is on the serial console");
+            None
+        } else {
+            // also for a disk the boot could not bring up: the daemon must know it is there
+            let disk = crate::virtio_blk::attached();
+            Some(Supervisor::start(disk).unwrap_or_else(|e| panic!("session daemon: {e}")))
+        };
         Desktop {
             desk,
-            accounts,
-            link: Some(link),
+            asked: None,
+            granted: None,
+            daemon,
             daemon_ready: false,
-            session_open: false,
+            persistent: false,
+            gate: Gate::new(),
             mods: Mods::default(),
         }
     }
@@ -99,54 +123,166 @@ impl Desktop {
     /// Advances clocks and statistics; call about once per timer tick.
     pub fn tick(&mut self) {
         self.desk.tick(uptime_ms(), gather_stats);
+        // a sign-in or sign-out first, so the daemon's messages are judged against the session it
+        // leaves behind
+        self.react();
         self.pump_daemon();
         self.react();
     }
 
     /// Takes what the session daemon sent: the shell's output, the end of the session, replies.
     fn pump_daemon(&mut self) {
-        let Some(link) = self.link.as_mut() else {
+        let Some(daemon) = self.daemon.as_mut() else {
             return;
         };
+        let was_coming = daemon.coming();
         let mut msgs = Vec::new();
-        let status = link.poll(&mut msgs);
+        let lost = daemon.poll(&mut msgs);
+        let coming = daemon.coming();
+        let disk_unusable = daemon.disk_unusable();
         for m in msgs {
+            if !self.gate.admit(&m) {
+                continue; // about a session that is over
+            }
             match m {
-                FromDeskd::Ready => {
+                FromDeskd::NoDisk => {
+                    // the daemon ends after this, on purpose
+                    say("the disk cannot be used; sign-in is disabled");
+                    self.daemon = None;
+                    self.asked = None;
+                    self.granted = None;
+                    self.gate.end();
+                    self.desk.fs_abort();
+                    self.desk.close_login(Notice::DiskUnusable);
+                    return;
+                }
+                FromDeskd::Ready { persistent } => {
                     self.daemon_ready = true;
-                    crate::sys::klog("session daemon ready");
+                    self.persistent = persistent;
+                    say(if persistent {
+                        "session daemon ready, files on disk"
+                    } else {
+                        "session daemon ready, files in memory only"
+                    });
                 }
-                FromDeskd::Started => {
+                FromDeskd::Accounts { setup, users } => {
+                    say(if setup {
+                        "asking for the first password"
+                    } else {
+                        "ready for sign-in"
+                    });
+                    self.desk.reopen_login();
+                    self.desk.set_accounts(users, setup);
+                }
+                FromDeskd::Auth { id, reply } => self.signed_in(id, reply),
+                FromDeskd::Setup { id, reply } => {
+                    if self.asked.take_if(|a| a.id == id).is_some() {
+                        self.desk.setup_result(match reply {
+                            SetupReply::Done => Ok(()),
+                            SetupReply::AlreadySet => Err(Notice::AlreadySet),
+                            SetupReply::TooShort => Err(Notice::TooShort),
+                            SetupReply::NoEntropy => Err(Notice::NoEntropy),
+                            SetupReply::Failed => Err(Notice::NotStored),
+                        });
+                    }
+                }
+                FromDeskd::Started { .. } => {
+                    say("session started");
                     self.desk.term.reset();
+                    if !self.persistent {
+                        self.terminal_note(
+                            "desktop: no usable disk. Files are kept in memory and are lost at power off.\n",
+                        );
+                    }
                     self.desk.damage_kind(Kind::Terminal);
                 }
-                FromDeskd::Output(b) => {
+                FromDeskd::Output { data, .. } => {
                     let cols = self.desk.term_cols();
-                    self.desk.term.feed(&b, cols);
+                    self.desk.term.feed(&data, cols);
                     self.desk.damage_kind(Kind::Terminal);
                 }
-                FromDeskd::Exited(code) => {
+                FromDeskd::Exited { code, .. } => {
                     crate::sys::klog(&alloc::format!("shell exited with status {code}"));
-                    self.session_open = false;
                     self.desk.logout();
                 }
-                FromDeskd::Fail(why) => self.terminal_note(&alloc::format!("desktop: {why}\n")),
+                FromDeskd::Fail { why, .. } => {
+                    if !self.gate.live() {
+                        // the session did not start: nobody will answer its file requests
+                        self.desk.fs_abort();
+                    }
+                    self.terminal_note(&alloc::format!("desktop: {why}\n"));
+                }
                 FromDeskd::Fs { id, rep } => self.desk.fs_reply(id, rep),
             }
         }
-        if let Err(e) = status {
-            self.link = None;
-            self.session_open = false;
-            self.desk.fs_abort();
-            self.terminal_note(&alloc::format!("desktop: {e}\n"));
-            crate::sys::klog(&e);
+        if let Some(why) = lost {
+            self.link_lost(&why);
+        } else if was_coming && !coming {
+            if disk_unusable {
+                say("the disk cannot be used; sign-in is disabled");
+                self.desk.close_login(Notice::DiskUnusable);
+            } else {
+                say("the session daemon keeps failing; sign-in is disabled");
+                self.desk.close_login(Notice::ServiceLost);
+            }
+        }
+    }
+
+    /// The daemon's answer to a sign-in request.
+    fn signed_in(&mut self, id: u32, reply: AuthReply) {
+        let Some(asked) = self.asked.take_if(|a| a.id == id) else {
+            return;
+        };
+        let result = match reply {
+            AuthReply::Granted { uid, gid, home } => match perm::Cred::new(uid, gid, &[]) {
+                Ok(cred) => {
+                    if !asked.unlock {
+                        self.granted = Some((id, home));
+                    }
+                    Ok(cred)
+                }
+                Err(_) => Err(Notice::BadAccount),
+            },
+            AuthReply::Denied => Err(Notice::Denied),
+            AuthReply::Locked { retry_after_ms } => Err(Notice::Locked {
+                until_ms: uptime_ms().saturating_add(retry_after_ms),
+            }),
+            AuthReply::Busy => Err(Notice::TableFull),
+            AuthReply::Failed => Err(Notice::Unavailable),
+        };
+        if result.is_err() {
+            say(if asked.unlock {
+                "unlock refused"
+            } else {
+                "sign-in refused"
+            });
+        }
+        self.desk.auth_result(result);
+    }
+
+    /// The daemon is gone, and with it the session and the file service: whoever was signed in is
+    /// signed out, and the login screen waits for the next daemon if there will be one.
+    fn link_lost(&mut self, why: &str) {
+        self.daemon_ready = false;
+        self.asked = None;
+        self.granted = None;
+        self.gate.end();
+        self.desk.fs_abort();
+        self.terminal_note(&alloc::format!("desktop: {why}\n"));
+        crate::sys::klog(why);
+        if self.daemon.as_ref().is_some_and(Supervisor::coming) {
+            say("the session daemon stopped; starting it again");
+            self.desk.close_login(Notice::Restarting);
+        } else {
+            say("the session daemon stopped; sign-in is disabled");
+            self.desk.close_login(Notice::ServiceLost);
         }
     }
 
     /// Sends the file requests the applications made to the daemon.
     fn send_fs_requests(&mut self) {
         for (id, req) in self.desk.take_fs_requests() {
-            if self.session_open {
+            if self.gate.live() {
                 self.send_daemon(&ToDeskd::Fs { id, req });
             } else {
                 // no session to ask (signed out, or the daemon is gone): the apps say so
@@ -165,15 +301,29 @@ impl Desktop {
 
     /// Sends a message to the daemon; a failed link is reported once and dropped.
     fn send_daemon(&mut self, m: &ToDeskd) {
-        let Some(link) = self.link.as_mut() else {
+        let Some(daemon) = self.daemon.as_mut().filter(|d| d.up()) else {
             return;
         };
-        if let Err(e) = link.send(m) {
-            self.link = None;
-            self.session_open = false;
-            self.desk.fs_abort();
-            self.terminal_note(&alloc::format!("desktop: {e}\n"));
-            crate::sys::klog(&e);
+        if let Err(e) = daemon.send(m) {
+            daemon.abandon();
+            self.link_lost(&e);
+        }
+    }
+
+    /// Puts what was typed on the login or lock screen to the daemon.
+    fn ask(&mut self, unlock: bool, message: impl FnOnce(u32) -> ToDeskd) {
+        if !self.daemon.as_ref().is_some_and(Supervisor::up) {
+            self.desk.auth_result(Err(Notice::Unavailable));
+            self.desk.setup_result(Err(Notice::Unavailable));
+            return;
+        }
+        let id = self.gate.next_id();
+        self.asked = Some(Asked { id, unlock });
+        let mut m = message(id);
+        self.send_daemon(&m);
+        if let ToDeskd::Auth { password, .. } | ToDeskd::Setup { password, .. } = &mut m {
+            password.fill(0);
+            core::hint::black_box(&password);
         }
     }
 
@@ -236,7 +386,7 @@ impl Desktop {
         if self.desk.key(key, self.mods) {
             return; // the desktop used it (login and lock screens, Alt-Tab, popups)
         }
-        if self.desk.top_kind() != Some(Kind::Terminal) || !self.session_open {
+        if self.desk.top_kind() != Some(Kind::Terminal) || !self.gate.live() {
             return;
         }
         let bytes: Vec<u8> = match key {
@@ -265,8 +415,26 @@ impl Desktop {
         for ev in self.desk.take_events() {
             match ev {
                 deskui::Event::LoggedIn { name, cred } => self.start_session(&name, cred),
-                deskui::Event::LoggedOut => self.end_session(),
-                deskui::Event::Locked | deskui::Event::Unlocked => {}
+                deskui::Event::Authenticate {
+                    name,
+                    password,
+                    unlock,
+                } => self.ask(unlock, |id| ToDeskd::Auth {
+                    id,
+                    unlock,
+                    name,
+                    password: password.expose().to_vec(),
+                }),
+                deskui::Event::SetPassword { password } => self.ask(false, |id| ToDeskd::Setup {
+                    id,
+                    password: password.expose().to_vec(),
+                }),
+                deskui::Event::LoggedOut => {
+                    say("logged out");
+                    self.end_session();
+                }
+                deskui::Event::Locked => say("locked"),
+                deskui::Event::Unlocked => say("unlocked"),
                 deskui::Event::Shutdown => self.power(false),
                 deskui::Event::Restart => self.power(true),
             }
@@ -274,10 +442,11 @@ impl Desktop {
     }
 
     fn start_session(&mut self, name: &str, cred: perm::Cred) {
-        let home = match self.accounts.user(name) {
-            Some(u) => u.home.clone(),
-            None => panic!("{name} signed in but has no passwd entry"),
+        // a sign-in is only reported for an answer that left a grant, unless the link broke since
+        let Some((session, home)) = self.granted.take() else {
+            return;
         };
+        say(&alloc::format!("signed in (uid {})", cred.uid()));
         crate::sys::klog(&alloc::format!("login: {name} (uid {})", cred.uid()));
         self.desk.term.reset();
         self.desk.session_started(&home);
@@ -290,21 +459,15 @@ impl Desktop {
             "Ferrite OS {} - starting the shell for {name}{wait}\n",
             env!("CARGO_PKG_VERSION")
         ));
-        if self.link.is_none() {
+        if !self.daemon.as_ref().is_some_and(Supervisor::up) {
             return;
         }
-        self.session_open = true;
-        self.send_daemon(&ToDeskd::Start {
-            uid: cred.uid(),
-            gid: cred.gid(),
-            groups: cred.supplementary().to_vec(),
-            home,
-        });
+        self.gate.begin(session);
+        self.send_daemon(&ToDeskd::Start { session });
     }
 
     fn end_session(&mut self) {
-        if self.session_open {
-            self.session_open = false;
+        if self.gate.end() {
             self.send_daemon(&ToDeskd::Stop);
         }
         crate::sys::klog("logout");

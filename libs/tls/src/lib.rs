@@ -123,6 +123,8 @@ pub enum Error {
     SequenceExhausted,
     /// The peer sent too many KeyUpdate messages without application data in between.
     KeyUpdateFlood,
+    /// The server sent more records without content in a row than the client accepts.
+    EmptyRecordFlood,
     /// The crypto library refused an operation.
     Crypto,
 }

@@ -7,7 +7,17 @@ const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 
 /// Console read edge cases that need no input: argument checks (empty and oversized buffers, hostile
-/// pointers, bad timeouts) and timeouts. Runs before anything feeds the console.
+/// pointers, bad timeouts) and timeouts, and who the capability for console input reaches. Runs
+/// before anything feeds the console; the kernel starts it with that capability as handle 0.
+/// The exit status of the child `pid`, or the error that kept it from running.
+fn wait_for(pid: i64) -> i64 {
+    if pid < 0 {
+        return pid;
+    }
+    let (p, code) = wait();
+    if p == pid { code } else { p }
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
@@ -61,6 +71,21 @@ pub extern "C" fn _start() -> ! {
     );
     // nothing to read: 0 returns at once, a short timeout expires after about that long
     check("poll", console_read(&mut buf, 0), ETIMEDOUT);
+    // the capability can be copied by its holder and read through
+    let copy = console_cap(false);
+    check("copy", i64::from(copy >= 0), 1);
+    check(
+        "stream read",
+        stream_read(copy as u64, &mut buf, 0),
+        ETIMEDOUT,
+    );
+    cap_close(copy as u64);
+    // a child gets console input only if it is handed over: not by being started
+    let plain = spawn_args("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0);
+    check("child without the capability", wait_for(plain), 42);
+    // and a child given it without R_GRANT can read and cannot pass it on
+    let holder = spawn_caps("sandbox-probe", &["console-holder"], &[(0, R_RECV)]);
+    check("child with the capability", wait_for(holder), 42);
     let t0 = uptime_ms();
     check("timeout", console_read(&mut buf, 50), ETIMEDOUT);
     let waited = uptime_ms() - t0;

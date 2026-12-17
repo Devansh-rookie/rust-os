@@ -4,13 +4,22 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The documented development accounts and their public passwords (see src/defaults.rs). Off by
+# default: an image built without this has no built-in password and asks for one on first boot.
+dev-accounts = []
+
 [dependencies]
 perm = { path = "../perm", version = "0.1.0" }
 authproto = { path = "../authproto", version = "0.1.0" }
 
-[dev-dependencies]
 fsproto = { path = "../fsproto", version = "0.1.0" }
+
+[dev-dependencies]
 fsserver = { path = "../fsserver", version = "0.1.0" }
+ffs = { path = "../ffs", version = "0.1.0" }
+persist = { path = "../persist", version = "0.1.0" }
+vfs = { path = "../vfs", version = "0.1.0" }
 
 [lints]
 workspace = true

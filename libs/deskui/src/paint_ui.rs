@@ -184,6 +184,43 @@ impl Desk {
             Popup::None => {}
             Popup::Quick => self.draw_quick(c),
             Popup::User => self.draw_user_menu(c),
+            Popup::Confirm(item) => self.draw_confirm(c, item),
+        }
+    }
+
+    fn draw_confirm<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, item: UserItem) {
+        let f = &self.fonts;
+        let l = self.confirm_layout();
+        self.panel(c, l.panel);
+        c.text_row(
+            &f.ui_bold,
+            l.title.0,
+            l.title.1,
+            l.title.3,
+            "Unsaved changes",
+            TEXT,
+        );
+        let what = if self.mode() != Mode::Login && self.editor().unsaved() {
+            "The Text Editor has changes that were not saved."
+        } else {
+            "A Text Editor still holds text from a session that ended."
+        };
+        let ask = format!("{} anyway and lose them?", item.label());
+        for (r, text, col) in [(l.lines[0], what, TEXT_DIM), (l.lines[1], &ask, TEXT_DIM)] {
+            c.draw_text_fit(&f.small, r.0, r.1, r.2, text, col, 255);
+        }
+        for (r, label, fill) in [
+            (l.cancel, "Cancel", TITLE_ON),
+            (l.proceed, item.label(), rgb(150, 60, 60)),
+        ] {
+            c.rrect_aa(r.0, r.1, r.2, r.3, 10, fill, 255, Corners::ALL);
+            c.text_centered(
+                &f.ui_bold,
+                r.0 + r.2 / 2,
+                r.1 + (r.3 - c.lh(&f.ui_bold)) / 2,
+                label,
+                TEXT,
+            );
         }
     }
 
@@ -533,12 +570,13 @@ impl Desk {
         );
         // the sign-in button
         let b = l.button;
-        let label = if busy {
-            "Signing in..."
-        } else if locked {
-            "Unlock"
-        } else {
-            "Sign in"
+        let setup = self.login.setup() && !locked;
+        let label = match (busy, locked, setup) {
+            (true, _, false) => "Signing in...",
+            (true, _, true) => "Saving...",
+            (false, true, _) => "Unlock",
+            (false, false, true) => "Set password",
+            (false, false, false) => "Sign in",
         };
         c.rrect_grad_aa(
             b.0,
@@ -574,9 +612,20 @@ impl Desk {
         let (text, col) = match self.login.notice {
             Some(notice) => (
                 notice.text(self.now_ms),
-                if notice.is_lock() { WARN } else { ERROR },
+                match notice {
+                    crate::login::Notice::PasswordSet => TEXT,
+                    n if n.is_lock() => WARN,
+                    _ => ERROR,
+                },
             ),
             None if locked => (String::from("Enter your password to unlock"), TEXT_FAINT),
+            None if setup && self.login.confirming() => {
+                (String::from("Type the password again"), TEXT_FAINT)
+            }
+            None if setup => (
+                String::from("No password is set yet. Choose one for root"),
+                TEXT_FAINT,
+            ),
             None => (
                 String::from("Choose an account and enter its password"),
                 TEXT_FAINT,
@@ -684,7 +733,11 @@ impl Desk {
         } else if text.is_empty() {
             c.draw_text(f, r.0 + 14, ty, hint, TEXT_FAINT, 255);
         } else {
+            // a long name stays inside its field, which is all a keystroke repaints
+            let old = c.push_clip(r.0 + 2, r.1, r.2 - 4, r.3);
             end = c.draw_text(f, r.0 + 14, ty, text, TEXT, 255);
+            c.restore_clip(old);
+            end = end.min(r.0 + r.2 - 14);
         }
         if focused && self.caret_on {
             c.rect_a(end + 1, r.1 + 8, 1, r.3 - 16, TEXT, 200);

@@ -36,6 +36,29 @@ fn system_programs_only_from_system() {
 }
 
 #[test]
+fn a_system_program_keeps_the_uid_of_the_process_that_starts_it() {
+    for uid in [0, 50, 1000] {
+        let parent = Identity { uid, ..SYS };
+        for p in SYSTEM_PROGRAMS {
+            assert_eq!(spawn_check(&parent, p, &LOAD).unwrap().uid, uid, "{p}");
+        }
+    }
+}
+
+#[test]
+fn a_system_process_of_any_uid_starts_ordinary_programs_as_sessions_of_that_uid() {
+    let parent = Identity { uid: 50, ..SYS };
+    assert_eq!(
+        spawn_check(&parent, "hello", &LOAD),
+        Ok(Identity {
+            class: Class::Session,
+            uid: 50,
+            depth: 1
+        })
+    );
+}
+
+#[test]
 fn system_program_names_are_exact() {
     for p in [
         "Authd", "authd ", " authd", "authd\0", "./authd", "/authd", "", "auth", "vfsd2", "INIT",
@@ -229,4 +252,22 @@ fn the_chosen_uid_is_inherited_and_limits_still_apply() {
         ..LOAD
     };
     assert_eq!(spawn_check_as(&SYS, "sh", &full, 1000), Err(Deny::Reserve));
+}
+
+#[test]
+fn a_utility_ends_only_its_own_users_unprivileged_siblings() {
+    let id = |class, uid| Identity {
+        class,
+        uid,
+        depth: 1,
+    };
+    let utility = session(2);
+    for class in [Class::Session, Class::App, Class::Helper] {
+        assert!(may_end_sibling(&utility, &id(class, 1000)));
+        assert!(!may_end_sibling(&utility, &id(class, 1001)));
+        assert!(!may_end_sibling(&utility, &id(class, 0)));
+    }
+    // a system service is out of reach, also for a utility that runs with its uid
+    assert!(!may_end_sibling(&utility, &id(Class::System, 1000)));
+    assert!(!may_end_sibling(&id(Class::Session, 0), &Identity::KERNEL));
 }

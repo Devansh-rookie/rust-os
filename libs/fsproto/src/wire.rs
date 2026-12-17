@@ -2,6 +2,9 @@
 //! or non-UTF-8 strings and strings containing NUL are errors, never panics or silent repairs.
 
 pub const MAX_MSG: usize = 256;
+/// How long a client waits for the service to take its request, and then for the answer. The
+/// service must not take a client for dead before this has passed.
+pub const CALL_TIMEOUT_MS: u64 = 2000;
 /// Longest path or name. Two of them (rename) plus framing must fit in one message.
 pub const MAX_PATH: usize = 120;
 const _: () = assert!(2 * (1 + MAX_PATH) < MAX_MSG);
@@ -15,7 +18,10 @@ pub const O_CREATE: u32 = 4;
 pub const O_TRUNC: u32 = 8;
 pub const O_APPEND: u32 = 16;
 pub const O_EXCL: u32 = 32;
-const O_ALL: u32 = 63;
+/// A file this open creates gets mode 0600 instead of 0644: nobody else can open it before its
+/// creator has decided who may read it. No effect on a file that exists.
+pub const O_PRIVATE: u32 = 64;
+const O_ALL: u32 = 127;
 
 pub const OK: i32 = 0;
 /// ReadDir: no entry at that index.
@@ -38,6 +44,8 @@ pub const ELOOP: i32 = -40;
 /// Malformed request or a request sent before the session was fully attached.
 pub const EPROTO: i32 = -71;
 pub const EBUSY: i32 = -16;
+/// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
+pub const ESTALE: i32 = -116;
 
 /// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
 pub const MAX_GROUPS: usize = 16;
@@ -109,6 +117,43 @@ pub enum Request<'a> {
     Rename {
         from: &'a str,
         to: &'a str,
+    },
+    /// Rename that refuses (EEXIST) to replace anything: `to` must not exist.
+    RenameNew {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// The whole contents of the file behind `handle` (opened for writing) become the first `len`
+    /// bytes of the transfer buffer, in one step: a failure or a power cut leaves the old contents.
+    Replace {
+        handle: u32,
+        len: u32,
+    },
+    /// The file `to`, which must exist and be writable, gets the contents of the file `from`, and
+    /// the name `from` is removed, in one step. Unlike a rename, `to` stays the same file, with
+    /// its owner, group and mode; the two need not be in one directory.
+    ReplaceFrom {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// [Request::ReplaceFrom] that only happens while `to` is still the file an earlier
+    /// [Request::Ident] described, with the same owner; otherwise ESTALE and nothing changes.
+    ReplaceFromIf {
+        from: &'a str,
+        to: &'a str,
+        ino: u64,
+        uid: u32,
+    },
+    /// Which file a path names. Reply: a = its file id (not the inode number: an id is not given
+    /// to another file, also after this one is gone, nor known again after the service has
+    /// restarted), b = the uid owning it.
+    Ident {
+        path: &'a str,
+    },
+    /// [Request::Ident] of the file behind `handle`: the file that reads through the handle see,
+    /// whatever its name stands for by now.
+    Fident {
+        handle: u32,
     },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
@@ -187,6 +232,10 @@ impl Request<'_> {
             | Request::Unlink { .. }
             | Request::Rmdir { .. }
             | Request::Rename { .. }
+            | Request::RenameNew { .. }
+            | Request::Replace { .. }
+            | Request::ReplaceFrom { .. }
+            | Request::ReplaceFromIf { .. }
             | Request::Chmod { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
@@ -195,6 +244,8 @@ impl Request<'_> {
             | Request::Read { .. }
             | Request::Fstat { .. }
             | Request::Stat { .. }
+            | Request::Ident { .. }
+            | Request::Fident { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
             | Request::Owner { .. }
@@ -230,6 +281,14 @@ const OP_UNBIND: u8 = 20;
 const OP_DELEGATE: u8 = 21;
 const OP_REVOKE: u8 = 22;
 const OP_BIND_CONFINED: u8 = 23;
+const OP_RENAME_NEW: u8 = 24;
+const OP_REPLACE: u8 = 25;
+const OP_REPLACE_FROM: u8 = 26;
+const OP_REPLACE_FROM_IF: u8 = 27;
+const OP_IDENT: u8 = 28;
+const OP_FIDENT: u8 = 29;
+// the largest request: two paths and the identity
+const _: () = assert!(1 + 8 + 4 + 2 * (1 + MAX_PATH) <= MAX_MSG);
 
 struct Out<'b> {
     buf: &'b mut [u8],
@@ -415,6 +474,36 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::RenameNew { from, to } => {
+                o.put(&[OP_RENAME_NEW])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
+            Request::Replace { handle, len } => {
+                o.put(&[OP_REPLACE])?;
+                o.put(&handle.to_le_bytes())?;
+                o.put(&len.to_le_bytes())?;
+            }
+            Request::ReplaceFrom { from, to } => {
+                o.put(&[OP_REPLACE_FROM])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
+            Request::ReplaceFromIf { from, to, ino, uid } => {
+                o.put(&[OP_REPLACE_FROM_IF])?;
+                o.put(&ino.to_le_bytes())?;
+                o.put(&uid.to_le_bytes())?;
+                o.str(from)?;
+                o.str(to)?;
+            }
+            Request::Ident { path } => {
+                o.put(&[OP_IDENT])?;
+                o.str(path)?;
+            }
+            Request::Fident { handle } => {
+                o.put(&[OP_FIDENT])?;
+                o.put(&handle.to_le_bytes())?;
+            }
             Request::ReadDir { path, index } => {
                 o.put(&[OP_READDIR])?;
                 o.put(&index.to_le_bytes())?;
@@ -510,6 +599,29 @@ impl<'a> Request<'a> {
                 from: i.str()?,
                 to: i.str()?,
             },
+            OP_RENAME_NEW => Request::RenameNew {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_REPLACE => Request::Replace {
+                handle: i.u32()?,
+                len: i.u32()?,
+            },
+            OP_REPLACE_FROM => Request::ReplaceFrom {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_REPLACE_FROM_IF => {
+                let (ino, uid) = (i.u64()?, i.u32()?);
+                Request::ReplaceFromIf {
+                    ino,
+                    uid,
+                    from: i.str()?,
+                    to: i.str()?,
+                }
+            }
+            OP_IDENT => Request::Ident { path: i.str()? },
+            OP_FIDENT => Request::Fident { handle: i.u32()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -662,6 +774,7 @@ pub fn status_msg(s: i32) -> &'static str {
         ENOENT => "no such file or directory",
         EBADF => "bad file handle",
         EBUSY => "resource busy",
+        ESTALE => "the file was replaced",
         EEXIST => "file exists",
         ENOTDIR => "not a directory",
         EISDIR => "is a directory",
@@ -683,8 +796,25 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 30] {
+    fn all() -> [Request<'static>; 36] {
         [
+            Request::ReplaceFromIf {
+                from: "/tmp/new",
+                to: "/a",
+                ino: u64::MAX,
+                uid: 1000,
+            },
+            Request::Ident { path: "/a" },
+            Request::Fident { handle: 3 },
+            Request::RenameNew {
+                from: "/a",
+                to: "/b",
+            },
+            Request::Replace { handle: 3, len: 17 },
+            Request::ReplaceFrom {
+                from: "/tmp/new",
+                to: "/a",
+            },
             Request::AttachReply,
             Request::AttachShm { pages: 4 },
             Request::Open {
@@ -851,7 +981,7 @@ mod tests {
         let mut b = [0u8; MAX_MSG];
         assert_eq!(
             Request::Open {
-                flags: 64,
+                flags: 128,
                 path: "/"
             }
             .encode(&mut b)
@@ -859,7 +989,7 @@ mod tests {
             Some(WireError::BadFlags)
         );
         assert_eq!(
-            Request::decode(&[OP_OPEN, 64, 0, 0, 0, 1, b'/']).err(),
+            Request::decode(&[OP_OPEN, 128, 0, 0, 0, 1, b'/']).err(),
             Some(WireError::BadFlags)
         );
     }

@@ -19,9 +19,12 @@ name = "authd"
 version = "0.1.0"
 dependencies = [
  "authproto",
+ "ffs",
  "fsproto",
  "fsserver",
  "perm",
+ "persist",
+ "vfs",
 ]
 
 [[package]]
@@ -43,6 +46,11 @@ version = "0.1.0"
 [[package]]
 name = "deskproto"
 version = "0.1.0"
+dependencies = [
+ "fsproto",
+ "fsserver",
+ "perm",
+]
 
 [[package]]
 name = "deskui"
@@ -79,10 +87,6 @@ checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 [[package]]
 name = "fsh"
 version = "0.1.0"
-dependencies = [
- "perm",
- "vfs",
-]
 
 [[package]]
 name = "fsproto"
@@ -109,7 +113,6 @@ name = "kernel"
 version = "0.0.3"
 dependencies = [
  "apps",
- "authd",
  "blkdev",
  "conin",
  "deskproto",
@@ -129,6 +132,7 @@ dependencies = [
  "spawnargs",
  "spin",
  "utilspec",
+ "virtq",
 ]
 
 [[package]]
@@ -174,6 +178,7 @@ name = "persist"
 version = "0.1.0"
 dependencies = [
  "ffs",
+ "perm",
  "vfs",
 ]
 
@@ -198,17 +203,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "session"
-version = "0.1.0"
-dependencies = [
- "authd",
- "deskui",
- "fsh",
- "gfx",
- "perm",
-]
 
 [[package]]
 name = "smp"
@@ -269,12 +263,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "widget"
+name = "virtq"
 version = "0.1.0"
-dependencies = [
- "gfx",
- "wm",
-]
 
 [[package]]
 name = "wm"

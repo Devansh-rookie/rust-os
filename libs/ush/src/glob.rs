@@ -5,6 +5,8 @@
 //! - a pattern that matches nothing is an error, never the pattern itself as a word;
 //! - `/` is never matched by a wildcard; names starting with a dot are matched only by a pattern
 //!   component that starts with a literal dot;
+//! - a result that would begin with `-` is written with `./` in front, so a file name can never be
+//!   taken for an option (`rm *` next to a file called `-rf`);
 //! - the results are sorted, and bounded ([MAX_MATCHES] results, [DIR_MAX] entries per directory).
 use crate::{E, Sys, errmsg, path};
 use alloc::{format, string::String, vec::Vec};
@@ -249,6 +251,9 @@ pub fn expand<S: Sys>(
     cands.dedup();
     if cands.is_empty() {
         return Err(GlobError::NoMatch);
+    }
+    for c in cands.iter_mut().filter(|c| c.starts_with('-')) {
+        c.insert_str(0, "./");
     }
     Ok(cands)
 }

@@ -1,13 +1,16 @@
 #!/bin/sh
-# Headless boot test: builds the kernel, boots it in QEMU (serial only) and checks for the success banner.
+# Headless boot test: builds the kernel with the `selftest` feature, boots it in QEMU (serial only) and
+# checks what its self-tests print. The product kernel is booted by scripts/desktop-test.sh.
 # Add "--features fault-test" style checks separately. Exit status is the kernel's semihosting status.
 set -eu
 cd "$(dirname "$0")/.."
-# KTEST_PROFILE=release boots the release image (overflow checks on, optimised); the default is debug.
+# KTEST_PROFILE=release boots the selftest kernel built in the release profile (overflow checks on, optimised); the default is debug.
 profile=${KTEST_PROFILE:-debug}
+# KTEST_NO_BUILD=1 boots the kernels that are already built. scripts/ktest-all.sh sets it: it builds once
+# and then runs several of these at a time, which must not replace an image another one is booting.
 case "$profile" in
-  debug) cargo kbuild ;;
-  release) cargo kbuild --release ;;
+  debug) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest ;;
+  release) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest --release ;;
   *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
 esac
 # A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
@@ -22,6 +25,8 @@ trap 'rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
 dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
+# the disk is scratch, so the virtio-blk self-test may write to it (no other boot passes this)
+blk_append=" ferrite.blk-write-test=1"
 # A virtio-net NIC on QEMU user networking (slirp: gateway 10.0.2.2, DNS 10.0.2.3, DHCP lease 10.0.2.15).
 # KTEST_NO_NET=1 boots without it and then requires the kernel's explicit "virtio-net SKIPPED" line.
 net_args="-netdev user,id=n0 -device virtio-net-device,netdev=n0"
@@ -102,8 +107,8 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 240 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
-  -append "ferrite.login-test=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
+timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+  -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
 # await TEXT SECONDS: waits for the next occurrence of TEXT in the log after the previous one
@@ -129,7 +134,8 @@ feed() { printf "$1" >&3; }
 
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
-  await "login: " && feed 'ghost\n'
+  # counted from power-on: every boot self-test runs before the prompt
+  await "login: " 150 && feed 'ghost\n'
   await "Password: " && feed 'nosuchpassword\n'
   await "Login incorrect" 90
   for pw in wrongone wrongtwo wrongthree wrongfour; do
@@ -173,6 +179,19 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  # programs from the filesystem (login-demo stored them): one that runs, one without the execute
+  # bit, one that is not a program
+  await '$ ' && feed "run /bin/diskprog one 'two words'\n"
+  await '$ ' && feed 'echo disk-status=$?\n'
+  await '$ ' && feed 'run /bin/noexec\n'
+  await '$ ' && feed 'run /bin/garbage\n'
+  # a program the session's shell starts is not given the console the shell reads
+  await '$ ' && feed 'run sandbox-probe no-console\n'
+  await '$ ' && feed 'echo console-probe=$?\n'
+  # ps shows her her own processes and nobody else's
+  await '$ ' && feed 'ps\n'
+  # left running on purpose: the end of the session must end it
+  await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
@@ -207,6 +226,7 @@ else
 fi
 echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
 echo "$out" | grep -q "selftest: kernel stack guard pages OK"
+echo "$out" | grep -q "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
 echo "$out" | grep -q "data segment ok"
@@ -235,6 +255,7 @@ echo "$out" | grep -q "stress: 200 messages from 4 senders OK"
 echo "$out" | grep -q "capfill: table limits enforced"
 echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
 echo "$out" | grep -q "vfsd: serving"
+echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
@@ -275,7 +296,7 @@ for l in \
   "cat: write error: broken pipe" "broken-pipe-status=0" \
   "sh: ls: cannot start: too many open files" "emfile-status=1" "after-emfile" \
   "bgjob" "wait-status=0" "none" \
-  "home" "test.sh" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
+  "home" "test.sh" "sh: every utility ran" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
 sh_line 'sh: $HOME: variable is not set'
@@ -317,10 +338,19 @@ sh_line "down-restores-the-draft"
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "viaconsole"
 login_text "uid=1000 gid=100"
+sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
+sh_line "disk-status=7"
+sh_line "run: /bin/noexec: permission denied (not executable)"
+sh_line "run: /bin/garbage: not a program this system can run"
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
+login_text "sandbox-probe: console input refused, also to what this program starts"
+sh_line "console-probe=42"
+sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
+! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
+login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
@@ -355,11 +385,22 @@ echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
 echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memory quota enforced)"
 echo "$out" | grep -q "selftest: sandbox OK"
+echo "$out" | grep -q "selftest: kill race OK"
+echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+# syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
+echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"
+echo "$out" | grep -q "selftest: kernel primitives OK"
+echo "$out" | grep -q "selftest: confinement OK"
+echo "$out" | grep -q "exec-probe: programs from memory OK"
+echo "$out" | grep -q "selftest: programs from memory OK"
+echo "$out" | grep -q "selftest: kernel heap exhaustion OK"
+[ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-blk SKIPPED: no virtio-blk device attached"
   echo "$out" | grep -q "^vfsd: no block device: files live in memory only"
 else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
+  echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
   ! echo "$out" | grep -q "^vfsd: mounted the disk"
@@ -386,6 +427,7 @@ fi
 # TCP: with an entropy source the loopback tests run even without a NIC; without one TCP fails closed
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
+  echo "$out" | grep -q "^net: DNS disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
   ! echo "$out" | grep -q "selftest: tcp OK"
 else
@@ -418,6 +460,9 @@ else
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi
 echo "$out" | grep -q "selftest: user mode OK"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  echo "$out" | grep -q "selftest: service supervision OK"
+fi
 echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
 echo "$out" | grep -q "Hello Ferrite"
 # Second boot on the same disk image: the accounts the installer made and the files alice wrote are
@@ -440,7 +485,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   }
   # shellcheck disable=SC2086
   timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting $disk_args \
-    -append "ferrite.login-test=1 ferrite.persist-check=1" -kernel target/aarch64-unknown-none-softfloat/debug/kernel <"$fifo2" >"$log" 2>&1 &
+    -append "ferrite.login-test=1 ferrite.persist-check=1" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo2" >"$log" 2>&1 &
   qpid=$!
   feeder2 &
   fpid=$!
@@ -469,8 +514,89 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
   p2 "^selftest: login OK "
+  p2 "^selftest: desktop persistence OK "
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
   echo "second boot passed: files, accounts and password hashes survived a reboot"
+
+  # Third boot, without any boot argument, on a disk of random bytes: a normal boot must not write to
+  # the disk at all, not even a test pattern that it restores (the modification time would show that).
+  ro=$dir/ro.img
+  dd if=/dev/urandom of="$ro" bs=1048576 count=8 2>/dev/null
+  touch -t 200001010000 "$ro" "$dir/ro.stamp"
+  sum=$(cksum <"$ro")
+  status=0
+  out3=$(timeout 180 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -nographic -semihosting \
+    -drive if=none,id=d0,file="$ro",format=raw -device virtio-blk-device,drive=d0 \
+    -kernel target/aarch64-unknown-none-softfloat/$profile/kernel </dev/null 2>&1) || status=$?
+  echo "$out3"
+  [ "$status" -eq 0 ] || { echo "third boot FAILED: qemu exited with status $status (124 = timeout/hang)"; exit 1; }
+  echo "$out3" | grep -q "^selftest: virtio-blk OK (16384 sectors, read-only checks" || { echo "third boot FAILED: the read-only disk self-test did not run"; exit 1; }
+  [ "$(cksum <"$ro")" = "$sum" ] || { echo "third boot FAILED: a boot without arguments changed the disk"; exit 1; }
+  [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
+  echo "third boot passed: a boot without arguments did not write to the disk"
+
+  # Fourth and fifth boot: an image built without the development accounts, as a release is (this one
+  # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It
+  # contains no password; the console asks for root's first one, stores it on a fresh disk, and the
+  # next boot of that disk signs in with it.
+  [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo build -p kernel --target aarch64-unknown-none-softfloat --features selftest --target-dir target/ktest-release-accounts
+  image=target/ktest-release-accounts/aarch64-unknown-none-softfloat/debug/kernel
+  ! grep -a -q -F wonderland "$image" || { echo "fourth boot FAILED: a development password is in an image built without them"; exit 1; }
+  fresh=$dir/fresh.img
+  dd if=/dev/zero of="$fresh" bs=1048576 count=8 2>/dev/null
+  root_session() {
+    await "Password: " && feed 'correct horse\n'
+    await "login: starting a session for root (uid 0)" 90
+    await '# ' && feed 'exit 0\n'
+    await "login: session ended (status 0)" 30
+  }
+  feeder4() {
+    await "New password: " 180 && feed 'correct horse\n'
+    await "Again: " && feed 'correct house\n'
+    await "login: the passwords do not match"
+    await "New password: " && feed 'correct horse\n'
+    await "Again: " && feed 'correct horse\n'
+    await "login: password set; sign in as root" 90
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'ferrite\n'
+    await "Login incorrect" 90
+    await "login: " && feed 'root\n'
+    root_session
+  }
+  feeder5() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    root_session
+  }
+  console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
+    log=$2
+    : >"$log"
+    fifo4=$dir/in-$1
+    mkfifo "$fifo4"
+    exec 3<>"$fifo4"
+    pos=0
+    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
+      -drive if=none,id=d0,file="$fresh",format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device \
+      -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
+    qpid=$!
+    ( $1 ) || true
+    kill "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
+    exec 3>&-
+    cat "$log"
+    if [ -s "$dir/feeder.err" ]; then
+      cat "$dir/feeder.err"
+      echo "$1 FAILED: the scripted console session stopped"
+      exit 1
+    fi
+  }
+  console_boot feeder4 "$dir/log4"
+  grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
+  grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
+  echo "fourth boot passed: an image without development accounts has no password until one is chosen"
+  console_boot feeder5 "$dir/log5"
+  ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
+  echo "fifth boot passed: the chosen password survived a reboot"
 fi
 echo "boot test passed"

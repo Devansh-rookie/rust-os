@@ -104,9 +104,12 @@ impl<D: BlockDevice> Fs<D> {
     /// Writes a fresh, empty filesystem with `inode_count` usable inodes onto `dev`.
     ///
     /// Not crash-atomic: the superblock is written last, so an interrupted format leaves a device
-    /// that fails to mount rather than a half-initialised one.
+    /// that fails to mount rather than a half-initialised one. Block 0 holds a marker until then,
+    /// by which [`crate::interrupted_format`] tells such a device from one that holds data.
     pub fn format(dev: &mut D, inode_count: u32) -> Result<()> {
         let l = Layout::compute(dev.block_count(), inode_count)?;
+        dev.write_block(0, &crate::interrupted::marker())?;
+        dev.flush()?;
         let zero = zero_payload();
         for b in l.journal_start..l.journal_start + l.journal_len {
             write_payload(dev, b, &zero)?;

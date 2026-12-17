@@ -11,8 +11,14 @@
 # Also: --locked (Cargo.lock is law), the pinned toolchain in rust-toolchain.toml, and source, registry and
 # sysroot paths remapped to fixed names in the kernel and the embedded userland. Release builds keep overflow
 # checks (see Cargo.toml). Artifacts are not signed (no key exists yet).
-# The "disk" is the blank 8 MiB virtio-blk image the first-boot installer formats; there is no boot loader:
-#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0
+# The "disk" is the blank 8 MiB virtio-blk image the first-boot installer formats; there is no boot loader.
+# The image is built without any feature: no boot self-tests or test programs (selftest) and no
+# development accounts (dev-accounts), so it has no built-in password: the login screen,
+# or the console login, asks for root's password on first use. Storing it needs the random number source
+# (virtio-rng-device). With the desktop in a window:
+#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -serial stdio
+# or in a terminal, with the login on the serial console:
+#   qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -nographic -append ferrite.login=1
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 stage=${FERRITE_RELEASE_STAGE:-/tmp/ferrite-release}
@@ -48,9 +54,17 @@ build() {
     LC_ALL=C TZ=UTC CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS="$flags" \
       cargo build --release --locked -p kernel --target aarch64-unknown-none-softfloat --target-dir "$tdir"
   )
+  image=$tdir/aarch64-unknown-none-softfloat/release/kernel
+  # no feature is enabled above; fail rather than ship the boot self-tests or the development accounts
+  for marker in 'selftest:' wonderland; do
+    if grep -a -q -F -- "$marker" "$image"; then
+      echo "release: the image contains '$marker': it was not built as a product image"
+      exit 1
+    fi
+  done
   rm -rf "$out"
   mkdir -p "$out"
-  cp "$tdir/aarch64-unknown-none-softfloat/release/kernel" "$out/ferrite-$ver-kernel.bin"
+  cp "$image" "$out/ferrite-$ver-kernel.bin"
   dd if=/dev/zero of="$out/ferrite-$ver-disk.img" bs=1048576 count=8 2>/dev/null
   (cd "$out" && sha256 "ferrite-$ver-kernel.bin" "ferrite-$ver-disk.img" >SHA256SUMS)
 }

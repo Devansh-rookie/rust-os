@@ -67,6 +67,18 @@ pub(crate) fn about_size(f: &Fonts, scale: i32) -> (i32, i32) {
     (ABOUT_W, TITLE_H + about_content_h(f, scale, ABOUT_W))
 }
 
+/// The strips of System Monitor window `w` that hold its changing numbers: the label and value
+/// rows, then the two usage bars. Each is as wide as the window, clipped to the window's contents.
+pub(crate) fn monitor_strips(w: &Win) -> [(i32, i32, i32, i32); 6] {
+    let y0 = w.y + TITLE_H + PAD;
+    let bottom = w.y + w.h - 1;
+    let strip = |y: i32, h: i32| (w.x + 1, y, w.w - 2, h.min(bottom - y).max(0));
+    core::array::from_fn(|i| match i as i32 {
+        i @ 0..4 => strip(y0 + i * ROW, ROW),
+        i => strip(y0 + 4 * ROW + 8 + (i - 4) * 44, 36),
+    })
+}
+
 pub(crate) fn monitor_size() -> (i32, i32) {
     (MONITOR_W, TITLE_H + MONITOR_CONTENT_H)
 }
@@ -138,6 +150,8 @@ impl Desk {
             self.draw_switcher(c);
         } else {
             self.draw_login_screen(c);
+            // the only popup these screens have is the question about unsaved text
+            self.draw_popup(c);
         }
         c.pointer(&self.pointer, self.mx, self.my);
     }

@@ -56,7 +56,8 @@ fn say(s: &str) {
 
 struct UserSys<'a> {
     fs: &'a Fs,
-    /// Capabilities for the console, handed to the utilities as their standard streams.
+    /// Capabilities for the console, handed to the utilities as their standard streams. `con_in` is
+    /// `NO_CAP` in a shell that was not given console input: its utilities read nothing.
     con_in: u64,
     con_out: u64,
     /// Delegated file-service sessions of running utilities: (pid, badge), revoked when the pid is collected.
@@ -75,16 +76,17 @@ impl<'a> UserSys<'a> {
     fn new(fs: &'a Fs, term: Option<(u64, u64)>) -> UserSys<'a> {
         let (i, o) = match term {
             Some((i, o)) => (i as i64, o as i64),
-            // the shell is a system program: it may mint the console capabilities its children get
+            // the session's shell holds console input (login gave it) and copies it for its
+            // foreground utilities; a shell running a script may hold none
             None => (console_cap(false), console_cap(true)),
         };
-        if i < 0 || o < 0 {
+        if o < 0 {
             print("sh: cannot get the console capabilities\n");
             exit(11)
         }
         UserSys {
             fs,
-            con_in: i as u64,
+            con_in: if i < 0 { NO_CAP } else { i as u64 },
             con_out: o as u64,
             sessions: Vec::new(),
         }
@@ -141,6 +143,15 @@ impl<'a> Sys for UserSys<'a> {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.fs.rename(from, to).map_err(code)
     }
+    fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
+        self.fs.chmod(path, mode).map_err(code)
+    }
+    fn owner(&mut self, path: &str) -> Res<(u32, u32)> {
+        self.fs.owner(path).map_err(code)
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()> {
+        self.fs.chown(path, Some(uid), Some(gid)).map_err(code)
+    }
     fn kill(&mut self, pid: u64) -> Res<()> {
         status(userland::kill(i64::try_from(pid).map_err(|_| EFAULT)?)).map(|_| ())
     }
@@ -185,6 +196,10 @@ impl<'a> Procs for UserSys<'a> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         status(spawn_args(name, &refs, NO_CAP, 0))
     }
+    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        status(userland::spawn_image(image, &refs, NO_CAP, 0))
+    }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
         let (pid, code) = wait();
         let pid = status(pid)?;
@@ -227,8 +242,13 @@ impl<'a> Procs for UserSys<'a> {
             caps.push((cap, R_SEND));
             delegated = Some((cap, badge));
         }
+        let mut stage = stage.clone();
         if stage.stdin == In::Cap {
-            caps.push((stdin.copied().unwrap_or(self.con_in), R_RECV));
+            match stdin.copied().unwrap_or(self.con_in) {
+                // no pipe and no console input to read: standard input is empty
+                NO_CAP => stage.stdin = In::Null,
+                h => caps.push((h, R_RECV)),
+            }
         }
         if stage.stdout == Out::Cap {
             caps.push((stdout.copied().unwrap_or(self.con_out), R_SEND));

@@ -3,12 +3,10 @@
 //! streams: nothing here holds a whole input in memory except where the text says so.
 use crate::path::{basename, is_ancestor_or_same, join, resolve};
 use crate::stdio::Stdio;
-use crate::{CHUNK, E, ESRCH, Sys, errmsg};
+use crate::{CHUNK, E, ESRCH, Res, Sys, errmsg};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
-/// Most directory entries `ls` will list in one directory.
-const LS_MAX: usize = 4096;
 /// Longest line grep, head and tail will hold in memory.
 const LINE_MAX: usize = 64 * 1024;
 /// Most bytes tail keeps of the input.
@@ -161,7 +159,9 @@ enum Src<'p> {
     File(&'p str),
 }
 
-/// Reads the source in chunks, handing each to `f`; stops early (Ok) when f returns false.
+/// Reads the source in chunks, handing each to `f`; stops early (Ok) when f returns false. A file
+/// is read up to the size it had when it was opened, so a utility whose output is appended to the
+/// same file (`cat f >> f`) ends instead of reading its own output.
 fn for_chunks<S: Sys>(
     cx: &mut Cx<'_, S>,
     src: &Src<'_>,
@@ -182,9 +182,20 @@ fn for_chunks<S: Sys>(
         Src::File(p) => *p,
     };
     let fh = cx.sys.open(path, O_READ)?;
+    let end = match cx.sys.stat(path) {
+        Ok(st) => st.size,
+        Err(e) => {
+            let _ = cx.sys.close(fh);
+            return Err(e);
+        }
+    };
     let mut off = 0u64;
     let res = loop {
-        match cx.sys.read(&fh, off, &mut buf) {
+        let want = usize::try_from(end - off).map_or(CHUNK, |left| left.min(CHUNK));
+        if want == 0 {
+            break Ok(());
+        }
+        match cx.sys.read(&fh, off, &mut buf[..want]) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 off += n as u64;
@@ -238,6 +249,11 @@ fn for_lines<S: Sys>(
         if carry.len() + rest.len() > LINE_MAX {
             too_long = true;
             return false;
+        }
+        if !rest.is_empty() && carry.capacity() == 0 {
+            // one allocation of the final size: growing by doubling needs the old and the new
+            // buffer at once, which the small heap of a utility cannot spare
+            carry.reserve_exact(LINE_MAX);
         }
         carry.extend_from_slice(rest);
         true
@@ -347,20 +363,6 @@ fn perm(mode: u16) -> String {
     s
 }
 
-fn list_dir<S: Sys>(cx: &mut Cx<'_, S>, path: &str) -> Result<Vec<String>, E> {
-    let mut names = Vec::new();
-    let mut i = 0u32;
-    while let Some(n) = cx.sys.read_dir(path, i)? {
-        if names.len() >= LS_MAX {
-            return Err(ENOSPC);
-        }
-        names.push(n);
-        i += 1;
-    }
-    names.sort();
-    Ok(names)
-}
-
 fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (flags, rest) = parse_opts!(cx, "ls", args, "l");
     let long = flags.contains(&'l');
@@ -395,41 +397,34 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 }
                 cx.put_str(&format!("{t}:\n"));
             }
-            match list_dir(cx, &p) {
-                Err(e) => {
-                    let msg = if e == ENOSPC {
-                        format!("more than {LS_MAX} entries")
-                    } else {
-                        String::from(errmsg(e))
-                    };
-                    cx.err("ls", &format!("{t}: {msg}"));
-                    status = 1;
-                }
-                Ok(names) => {
-                    for n in names {
-                        let line = if long {
-                            let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
-                            match child {
-                                Ok(s) => format!(
-                                    "{}{} {:>8} {n}\n",
-                                    s.kind as char,
-                                    perm(s.mode),
-                                    s.size
-                                ),
-                                Err(e) => {
-                                    cx.err_path("ls", &n, e);
-                                    status = 1;
-                                    continue;
-                                }
-                            }
-                        } else {
-                            format!("{n}\n")
-                        };
-                        if !cx.put_str(&line) {
-                            ok = false;
-                            break;
+            // the file service lists names in order, so each is printed as it arrives: a whole
+            // directory's names do not fit in a utility's heap
+            for index in 0u32.. {
+                let n = match cx.sys.read_dir(&p, index) {
+                    Ok(Some(n)) => n,
+                    Ok(None) => break,
+                    Err(e) => {
+                        cx.err_path("ls", t, e);
+                        status = 1;
+                        break;
+                    }
+                };
+                let line = if long {
+                    let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
+                    match child {
+                        Ok(s) => format!("{}{} {:>8} {n}\n", s.kind as char, perm(s.mode), s.size),
+                        Err(e) => {
+                            cx.err_path("ls", &n, e);
+                            status = 1;
+                            continue;
                         }
                     }
+                } else {
+                    format!("{n}\n")
+                };
+                if !cx.put_str(&line) {
+                    ok = false;
+                    break;
                 }
             }
         }
@@ -477,35 +472,123 @@ fn is_dir<S: Sys>(cx: &mut Cx<'_, S>, p: &str) -> bool {
     cx.sys.stat(p).is_ok_and(|s| s.kind == b'd')
 }
 
-/// Copies one file: opens the target with O_TRUNC, so the caller must have ruled out source == target.
-fn copy_file<S: Sys>(cx: &mut Cx<'_, S>, from: &str, to: &str) -> Result<(), (bool, E)> {
-    let src = cx.sys.open(from, O_READ).map_err(|e| (true, e))?;
-    let dst = match cx.sys.open(to, O_WRITE | O_CREATE | O_TRUNC) {
-        Ok(d) => d,
-        Err(e) => {
-            let _ = cx.sys.close(src);
-            return Err((false, e));
-        }
-    };
+/// Why one file was not copied.
+enum CopyErr {
+    Source(E),
+    Target(E),
+    /// The copy that would replace the target could not be set up beside it.
+    Temp(E),
+    /// Replacing the target would give it another owner or group.
+    Owner(E),
+}
+
+/// Writes all of `src` into `dst` and closes `dst`, also on failure.
+fn copy_into<S: Sys>(cx: &mut Cx<'_, S>, src: &S::File, dst: S::File) -> Result<(), CopyErr> {
     let mut buf = alloc::vec![0u8; CHUNK];
     let mut off = 0u64;
     let res = loop {
-        match cx.sys.read(&src, off, &mut buf) {
+        match cx.sys.read(src, off, &mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 if let Err(e) = cx.sys.write(&dst, off, &buf[..n]) {
-                    break Err((false, e));
+                    break Err(CopyErr::Target(e));
                 }
                 off += n as u64;
             }
-            Err(e) => break Err((true, e)),
+            Err(e) => break Err(CopyErr::Source(e)),
         }
     };
-    let c1 = cx.sys.close(src);
-    let c2 = cx.sys.close(dst);
+    let closed = cx.sys.close(dst);
     res?;
-    c1.map_err(|e| (true, e))?;
-    c2.map_err(|e| (false, e))
+    closed.map_err(CopyErr::Target)
+}
+
+/// Creates an empty file next to `to` under a name nothing else has: its path and the open file.
+fn create_temp<S: Sys>(cx: &mut Cx<'_, S>, to: &str) -> Res<(String, S::File)> {
+    let dir = &to[..to.len() - basename(to).len()]; // with its trailing slash
+    // a path can be so close to the length limit that only a very short name fits beside it; the
+    // target's own name fit, so one character always does
+    let short = MAX_PATH - dir.len() < 5;
+    for (i, c) in "0123456789~#%+=@".chars().enumerate() {
+        let path = if short {
+            format!("{dir}{c}")
+        } else {
+            format!("{dir}.cp~{i:x}")
+        };
+        match cx.sys.open(&path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
+            Ok(f) => return Ok((path, f)),
+            Err(EEXIST) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(EEXIST)
+}
+
+/// Replaces the existing file `to` by a finished copy of `src`, renamed over it, so a full disk, a
+/// read error or a power cut on the way leaves the old contents in place. The copy gets the mode,
+/// owner and group of the file it replaces; when it cannot, nothing is replaced.
+fn replace_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    src: &S::File,
+    to: &str,
+    mode: u16,
+) -> Result<(), CopyErr> {
+    // a rename asks only about the directory: whether the file itself may be written is asked here
+    let probe = cx.sys.open(to, O_WRITE).map_err(CopyErr::Target)?;
+    cx.sys.close(probe).map_err(CopyErr::Target)?;
+    let owner = cx.sys.owner(to).map_err(CopyErr::Target)?;
+    let (tmp, dst) = create_temp(cx, to).map_err(CopyErr::Temp)?;
+    // private until it is complete, whatever the mode of the file it will replace
+    let mut ready = cx.sys.chmod(&tmp, 0o600).map_err(CopyErr::Temp);
+    if ready.is_ok() {
+        ready = match cx.sys.owner(&tmp) {
+            Ok(o) if o == owner => Ok(()),
+            Ok(_) => cx.sys.chown(&tmp, owner.0, owner.1).map_err(CopyErr::Owner),
+            Err(e) => Err(CopyErr::Temp(e)),
+        };
+    }
+    let res = match ready {
+        Ok(()) => copy_into(cx, src, dst)
+            .and_then(|()| cx.sys.chmod(&tmp, mode & 0o777).map_err(CopyErr::Temp))
+            .and_then(|()| cx.sys.rename(&tmp, to).map_err(CopyErr::Target)),
+        Err(e) => {
+            let _ = cx.sys.close(dst);
+            Err(e)
+        }
+    };
+    if res.is_err() {
+        // the failure being reported is the one that matters, not one of cleaning up
+        let _ = cx.sys.unlink(&tmp);
+    }
+    res
+}
+
+/// Copies one file, whose mode is `src_mode`. A target that existed is untouched if the copy
+/// fails, and one that did not exist does not exist afterwards.
+fn copy_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    from: &str,
+    to: &str,
+    src_mode: u16,
+) -> Result<(), CopyErr> {
+    let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
+    let res = match cx.sys.stat(to) {
+        Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
+        Ok(st) => replace_file(cx, &src, to, st.mode),
+        // private until it is complete, then readable by whoever could read the source
+        Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
+            Ok(dst) => copy_into(cx, &src, dst)
+                .and_then(|()| cx.sys.chmod(to, src_mode & 0o755).map_err(CopyErr::Target))
+                .inspect_err(|_| {
+                    let _ = cx.sys.unlink(to);
+                }),
+            Err(e) => Err(CopyErr::Target(e)),
+        },
+        Err(e) => Err(CopyErr::Target(e)),
+    };
+    let closed = cx.sys.close(src);
+    res?;
+    closed.map_err(CopyErr::Source)
 }
 
 /// One cp/mv source: (as typed, absolute path, absolute target).
@@ -556,7 +639,7 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 2;
     };
     for (arg, from, to) in jobs {
-        match cx.sys.stat(&from) {
+        let mode = match cx.sys.stat(&from) {
             Ok(s) if s.kind == b'd' => {
                 cx.err(
                     "cp",
@@ -565,21 +648,37 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 ok = false;
                 continue;
             }
-            Ok(_) => {}
+            Ok(s) => s.mode,
             Err(e) => {
                 cx.err_path("cp", &arg, e);
                 ok = false;
                 continue;
             }
-        }
+        };
         if from == to {
             cx.err("cp", &format!("{arg}: source and target are the same file"));
             ok = false;
             continue;
         }
-        if let Err((at_source, e)) = copy_file(cx, &from, &to) {
-            let p = if at_source { &arg } else { &to };
-            cx.err_path("cp", p, e);
+        if let Err(why) = copy_file(cx, &from, &to, mode) {
+            match why {
+                CopyErr::Source(e) => cx.err_path("cp", &arg, e),
+                CopyErr::Target(e) => cx.err_path("cp", &to, e),
+                CopyErr::Temp(e) => cx.err(
+                    "cp",
+                    &format!(
+                        "{to}: cannot write a temporary file beside it: {} (left as it was)",
+                        errmsg(e)
+                    ),
+                ),
+                CopyErr::Owner(e) => cx.err(
+                    "cp",
+                    &format!(
+                        "{to}: replacing it would change its owner or group: {} (left as it was)",
+                        errmsg(e)
+                    ),
+                ),
+            }
             ok = false;
         }
     }
@@ -970,6 +1069,48 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
+/// The last `n` lines seen so far, back to back in one buffer of [TAIL_MAX] bytes that never grows:
+/// an allocation per line would cost many times the lines themselves when they are short, and a
+/// utility has a small heap.
+struct TailWindow {
+    n: usize,
+    lines: usize,
+    bytes: VecDeque<u8>,
+}
+
+impl TailWindow {
+    fn new(n: usize) -> TailWindow {
+        TailWindow {
+            n,
+            lines: 0,
+            bytes: VecDeque::with_capacity(if n == 0 { 0 } else { TAIL_MAX }),
+        }
+    }
+
+    /// Takes the next line of the input. False when the lines to keep no longer fit.
+    fn push(&mut self, l: &[u8]) -> bool {
+        if self.n == 0 {
+            return true;
+        }
+        if self.lines == self.n {
+            // only the last line of the input can lack its newline, so the oldest has one
+            let end = self
+                .bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(self.bytes.len(), |i| i + 1);
+            self.bytes.drain(..end);
+            self.lines -= 1;
+        }
+        if self.bytes.len() + l.len() > TAIL_MAX {
+            return false;
+        }
+        self.bytes.extend(l.iter().copied());
+        self.lines += 1;
+        true
+    }
+}
+
 fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
     let (n, rest) = match args {
         [flag, n, rest @ ..] if flag == "-n" => {
@@ -1013,22 +1154,11 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             seen < n
         })
     } else {
-        let mut keep: VecDeque<Vec<u8>> = VecDeque::new();
-        let (mut bytes, mut too_big) = (0usize, false);
+        let mut keep = TailWindow::new(n);
+        let mut too_big = false;
         let r = for_lines(cx, &src, |_, l| {
-            if n == 0 {
-                return true;
-            }
-            keep.push_back(l.to_vec());
-            bytes += l.len();
-            if keep.len() > n {
-                bytes -= keep.pop_front().map_or(0, |d| d.len());
-            }
-            if bytes > TAIL_MAX {
-                too_big = true;
-                return false;
-            }
-            true
+            too_big = !keep.push(l);
+            !too_big
         });
         if r.is_ok() && too_big {
             cx.err(
@@ -1038,8 +1168,9 @@ fn head_tail<S: Sys>(cx: &mut Cx<'_, S>, who: &str, args: &[String]) -> i32 {
             return 1;
         }
         if r.is_ok() {
-            for l in keep {
-                if !cx.put(&l) {
+            let (a, b) = keep.bytes.as_slices();
+            for part in [a, b] {
+                if !part.is_empty() && !cx.put(part) {
                     return 1;
                 }
             }
@@ -1207,4 +1338,51 @@ fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     no_args_then(cx, "uptime", args, |cx| {
         cx.put_str(&format!("up {ms} ms\n"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(w: &TailWindow) -> Vec<u8> {
+        w.bytes.iter().copied().collect()
+    }
+
+    #[test]
+    fn tail_keeps_short_lines_without_growing() {
+        for (n, line) in [(100_000, &b"\n"[..]), (60_000, b"x\n"), (3, b"abc\n")] {
+            let mut w = TailWindow::new(n);
+            let cap = w.bytes.capacity();
+            assert!(cap < TAIL_MAX + TAIL_MAX / 8);
+            for _ in 0..150_000 {
+                assert!(w.push(line));
+            }
+            assert_eq!(
+                w.bytes.capacity(),
+                cap,
+                "nothing was allocated after the start"
+            );
+            assert_eq!(text(&w), line.repeat(n));
+        }
+    }
+
+    #[test]
+    fn tail_window_drops_whole_lines() {
+        let mut w = TailWindow::new(2);
+        for l in [&b"a\n"[..], b"bb\n", b"ccc\n", b"d"] {
+            assert!(w.push(l));
+        }
+        assert_eq!(text(&w), b"ccc\nd");
+        let mut none = TailWindow::new(0);
+        assert!(none.push(b"a\n"));
+        assert_eq!((none.bytes.capacity(), text(&none)), (0, Vec::new()));
+    }
+
+    #[test]
+    fn tail_window_refuses_what_does_not_fit() {
+        let mut w = TailWindow::new(3);
+        let line = [b'z'; 50_000];
+        assert!(w.push(&line) && w.push(&line));
+        assert!(!w.push(&line));
+    }
 }

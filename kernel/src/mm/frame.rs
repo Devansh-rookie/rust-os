@@ -8,11 +8,14 @@ const WORDS: usize = FRAMES / 64;
 struct Frames {
     bits: [u64; WORDS], // 1 = used
     free: usize,
+    /// Every frame below this index is used: searches start here.
+    first_free: usize,
 }
 
 static FRAMES_ALLOC: Mutex<Frames> = Mutex::new(Frames {
     bits: [!0; WORDS],
     free: 0,
+    first_free: 0,
 });
 
 impl Frames {
@@ -44,6 +47,7 @@ pub fn init(first_free: usize) {
             f.set(i, false);
         }
         f.free = FRAMES - start;
+        f.first_free = start;
     })
 }
 
@@ -74,23 +78,21 @@ pub const fn total() -> usize {
 /// Allocates n physically contiguous zeroed frames; returns the physical address.
 pub fn alloc_contig(n: usize) -> Option<usize> {
     let addr = with_frames(|f| {
-        let mut run = 0;
-        for i in 0..FRAMES {
-            if f.is_used(i) {
-                run = 0;
-                continue;
-            }
-            run += 1;
-            if run == n {
-                let first = i + 1 - n;
-                for j in first..=i {
-                    f.set(j, true);
-                }
-                f.free -= n;
-                return Some(RAM_BASE + first * PAGE);
-            }
+        if n == 0 {
+            return None;
         }
-        None
+        let found = kvm::bitmap::find_run(&f.bits, f.first_free, n);
+        let first = found.run?;
+        for j in first..first + n {
+            f.set(j, true);
+        }
+        f.first_free = if first == found.first_clear {
+            first + n
+        } else {
+            found.first_clear
+        };
+        f.free -= n;
+        Some(RAM_BASE + first * PAGE)
     })?;
     // SAFETY: the frames were marked used above, so nothing else references them; RAM is mapped RW
     // in the linear map. Zeroed outside the lock so large allocations do not keep interrupts masked.
@@ -107,6 +109,7 @@ pub fn free(addr: usize) {
         let i = (addr - RAM_BASE) / PAGE;
         assert!(f.is_used(i), "double free of frame {addr:#x}");
         f.set(i, false);
+        f.first_free = f.first_free.min(i);
         f.free += 1;
     })
 }

@@ -3,8 +3,9 @@
 //! Parsed: version (v3 required), serial, signature algorithm, issuer and subject (as raw DER),
 //! validity, subject public key, and the extensions basicConstraints, keyUsage, extendedKeyUsage and
 //! subjectAltName. Other extensions are skipped when non-critical; an unknown **critical**
-//! extension (for example nameConstraints or policyConstraints) is an error because we cannot
-//! enforce it. Only Ed25519 signatures and keys are verified; any other algorithm yields
+//! extension (for example policyConstraints) is an error because we cannot enforce it.
+//! nameConstraints is an error whether it is marked critical or not: ignoring it would accept
+//! names the issuing CA was never allowed to vouch for. Only Ed25519 signatures and keys are verified; any other algorithm yields
 //! [`Error::UnsupportedCertificateAlgorithm`] at the point where it would have to be used. No
 //! revocation checking is done (no CRL/OCSP).
 
@@ -23,6 +24,7 @@ const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_EKU: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
 const OID_EKU_ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 const OID_EKU_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 // Non-critical extensions we skip by name: SKI, AKI, certificatePolicies, CRL distribution points.
@@ -241,6 +243,8 @@ impl<'a> Certificate<'a> {
                     }
                 }
                 self.server_auth_ok = ok;
+            } else if oid == OID_NAME_CONSTRAINTS {
+                return Err(bad("nameConstraints is not enforced"));
             } else if critical && !SKIPPABLE.contains(&oid) {
                 return Err(bad("unknown critical extension"));
             }

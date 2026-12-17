@@ -8,12 +8,11 @@
 //!
 //! There is deliberately no fallback to timer jitter: without this device (or with a device that
 //! fails), TCP stays disabled and every socket call returns an explicit error (netdev, "no entropy").
-use crate::mm::{frame, phys_to_virt, virt_to_phys};
-use crate::virtio::{self, Transport};
-use core::sync::atomic::{Ordering, fence};
+use crate::mm::{frame, phys_to_virt};
+use crate::virtio::{self, Queue, QueueError, Transport};
+use virtq::Buf;
 
 const DEVICE_ID: u32 = 4;
-const DESC_WRITE: u16 = 2;
 pub const SEED_LEN: usize = 32;
 /// Requests made before giving up (a device may return fewer bytes than asked for).
 const MAX_REQUESTS: usize = 16;
@@ -37,75 +36,58 @@ pub enum RngError {
 pub fn seed() -> Result<[u8; SEED_LEN], RngError> {
     let base = *virtio::find(DEVICE_ID).first().ok_or(RngError::NoDevice)?;
     let t = Transport::begin(base).ok_or(RngError::Negotiation)?;
-    let ring_pa = frame::alloc_contig(2).ok_or(RngError::NoMemory)?;
-    let buf_pa = match frame::alloc_contig(1) {
-        Some(p) => p,
-        None => {
-            frame::free(ring_pa);
-            frame::free(ring_pa + 4096);
-            return Err(RngError::NoMemory);
+    let buf_pa = frame::alloc_contig(1).ok_or(RngError::NoMemory)?;
+    let mut q = match t.queue::<1>(0) {
+        Ok(q) => q,
+        Err(e) => {
+            virtio::wr(base, 0x70, 0);
+            frame::free(buf_pa);
+            return Err(match e {
+                QueueError::NoMemory => RngError::NoMemory,
+                QueueError::Unsupported => RngError::Queue,
+            });
         }
     };
-    let r = run(t, ring_pa, buf_pa);
+    let r = run(t, &mut q, buf_pa);
     // reset the device first so it can no longer touch the memory, then wipe and release it
     virtio::wr(base, 0x70, 0);
     // SAFETY: buf_pa is a page this function allocated and the (reset) device no longer uses it.
     unsafe { core::ptr::write_bytes(phys_to_virt(buf_pa) as *mut u8, 0, 4096) };
     frame::free(buf_pa);
-    frame::free(ring_pa);
-    frame::free(ring_pa + 4096);
+    virtio::free_queue(q);
     r
 }
 
-fn run(t: Transport, ring_pa: usize, buf_pa: usize) -> Result<[u8; SEED_LEN], RngError> {
-    if !t.setup_queue(0, 1, ring_pa) {
-        return Err(RngError::Queue);
-    }
+fn run(t: Transport, q: &mut Queue<1>, buf_pa: usize) -> Result<[u8; SEED_LEN], RngError> {
     t.driver_ok();
-    let ring = phys_to_virt(ring_pa);
     let buf = phys_to_virt(buf_pa);
     let mut out = [0u8; SEED_LEN];
-    let (mut have, mut avail_idx, mut last_used) = (0usize, 0u16, 0u16);
+    let mut have = 0usize;
     for _ in 0..MAX_REQUESTS {
         if have == SEED_LEN {
             break;
         }
         let want = SEED_LEN - have;
-        // SAFETY: the descriptor table (16 bytes), the avail ring (at ring + 16) and the used ring
-        // (at ring + 4096) all lie inside the two pages this function owns; the device reads the
-        // descriptor only after the avail index is published below.
-        unsafe {
-            (ring as *mut u64).write_volatile(virt_to_phys(buf) as u64);
-            ((ring + 8) as *mut u32).write_volatile(want as u32);
-            ((ring + 12) as *mut u16).write_volatile(DESC_WRITE);
-            ((ring + 14) as *mut u16).write_volatile(0);
-            ((ring + 16 + 4) as *mut u16).write_volatile(0); // ring[0] = descriptor 0
-        }
-        avail_idx = avail_idx.wrapping_add(1);
-        fence(Ordering::SeqCst);
-        // SAFETY: the avail index field of the same driver-owned ring.
-        unsafe { ((ring + 16 + 2) as *mut u16).write_volatile(avail_idx) };
+        q.add(0, &[Buf::writable(buf_pa as u64, want as u32)])
+            .map_err(|_| RngError::Stalled)?;
         t.notify(0);
         let mut got = None;
         for _ in 0..POLL_LIMIT {
-            fence(Ordering::SeqCst);
-            // SAFETY: the used ring index, written by the device inside our queue memory.
-            let idx = unsafe { ((ring + 4096 + 2) as *const u16).read_volatile() };
-            if idx != last_used {
-                // SAFETY: the used element 0 (queue size 1), written before the index we saw.
-                let len = unsafe { ((ring + 4096 + 4 + 4) as *const u32).read_volatile() };
-                last_used = idx;
-                got = Some(len as usize);
-                break;
+            match q.pop() {
+                Ok(Some(used)) => {
+                    got = Some(used);
+                    break;
+                }
+                Ok(None) => core::hint::spin_loop(),
+                Err(_) => break, // the device broke the protocol: no seed from it
             }
-            core::hint::spin_loop();
         }
         t.ack_interrupts();
-        let Some(len) = got else {
+        let Some(used) = got else {
             return Err(RngError::Stalled);
         };
         // the length is device input: never more than was asked for
-        let n = len.min(want);
+        let n = used.written();
         // SAFETY: n <= want <= SEED_LEN bytes at the start of the owned buffer page; the device
         // has returned the buffer (used index advanced).
         let src = unsafe { core::slice::from_raw_parts(buf as *const u8, n) };

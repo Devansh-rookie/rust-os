@@ -1,9 +1,11 @@
 //! System calls (svc #0 from EL0): number in x8, arguments in x0..x5, result in x0.
 use crate::ipc::{self, Cap, Obj};
-use crate::mm::uspace::Shm;
+use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use alloc::sync::Arc;
+#[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
+use sandbox::authority;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -45,6 +47,37 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SPAWN_USER: u64 = 28;
 /// SYS_SPAWN_USER option: the child (and everything it starts) has no network access.
 pub const SPAWN_USER_NO_NET: u64 = 1 << 8;
+/// a0 = shared-memory capability, a1 = address, a2 = pages, a3 = 0 (map read-only) or 1 (map
+/// writable). Maps the object only if it has exactly a2 pages (EINVAL otherwise) and, for a writable
+/// mapping, the capability has R_WRITE (EPERM otherwise). For servers that map a client's buffer:
+/// the size and writability they rely on are checked by the kernel, not declared by the client.
+pub const SYS_SHM_MAP_EXACT: u64 = 29;
+/// a0 = pid. Kills every live process of the job that pid heads: the child a system process started
+/// and everything that descends from it (except what a system process among them started). Only the
+/// process that started the head may do this (ESRCH for anyone else, and for a job with no live
+/// process). The pid stays the job's handle after the head has exited, for as long as any process of
+/// the job lives; pids are not reused. Returns how many processes were newly marked killed.
+pub const SYS_KILL_JOB: u64 = 30;
+/// Like SYS_SPAWN_CAPS (a0..a4 are the same), but the child runs as a given uid. a5 = number of
+/// capability pairs in bits 0..8, option bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any
+/// other bit is EINVAL) and the uid in bits 32..64. Only a system process may use it (EPERM otherwise).
+pub const SYS_SPAWN_CAPS_USER: u64 = 31;
+/// Like SYS_RECV (same arguments and results), for a client waiting for the answer to a request: it
+/// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
+/// endpoint, because then no answer can come.
+pub const SYS_RECV_REPLY: u64 = 32;
+/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask (bit n allows
+/// call n), a1 = 0 for the caller and what it starts from now on, 1 for only what it starts. The
+/// mask is intersected with the one in force; returns 0, and the mask now in force for that scope
+/// in x1. Allowed whatever the filter says, like SYS_EXIT.
+pub const SYS_FILTER: u64 = 33;
+/// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
+/// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
+/// absolute path of the program (it becomes the process name) and whose remaining strings are the
+/// arguments the program receives, a4 = capability to give the child as
+/// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET]. The child is what
+/// SYS_SPAWN would start for the same caller: same policy, uid, quotas and confinement.
+pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -60,6 +93,84 @@ pub const SYS_NET_DROP: u64 = 49;
 /// -EINVAL for a bad length, -EFAULT for a bad buffer. Open to every process (it grants no authority).
 pub const SYS_GETRANDOM: u64 = 50;
 
+// the numbers the filter rules are written in, and the range a filter mask can cover
+const _: () = {
+    use sandbox::filter as f;
+    assert!(f::EXIT == SYS_EXIT && f::YIELD == SYS_YIELD && f::GETPID == SYS_GETPID);
+    assert!(f::UPTIME == SYS_UPTIME && f::EP_CREATE == SYS_EP_CREATE);
+    assert!(f::SEND == SYS_SEND && f::RECV == SYS_RECV && f::RECV_REPLY == SYS_RECV_REPLY);
+    assert!(f::SHM_CREATE == SYS_SHM_CREATE && f::SHM_MAP == SYS_SHM_MAP);
+    assert!(f::SHM_UNMAP == SYS_SHM_UNMAP);
+    assert!(f::CAP_CLOSE == SYS_CAP_CLOSE && f::CAP_DERIVE == SYS_CAP_DERIVE);
+    assert!(f::SLEEP == SYS_SLEEP && f::KILL == SYS_KILL && f::PS == SYS_PS);
+    assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
+    assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
+    assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE);
+    // the highest call number there is; a number past the mask would not be filtered
+    assert!(SYS_BLK_FLUSH < f::LIMIT);
+};
+
+// every call is declared in the authority table, under its name: an undeclared number is never
+// dispatched
+const _: () = {
+    macro_rules! declared {
+        ($($call:ident),* $(,)?) => {
+            $(assert!(sandbox::authority::declares($call, stringify!($call)));)*
+        };
+    }
+    declared!(
+        SYS_WRITE,
+        SYS_EXIT,
+        SYS_YIELD,
+        SYS_GETPID,
+        SYS_UPTIME,
+        SYS_EP_CREATE,
+        SYS_SEND,
+        SYS_RECV,
+        SYS_SHM_CREATE,
+        SYS_SHM_MAP,
+        SYS_CAP_CLOSE,
+        SYS_CAP_DERIVE,
+        SYS_SPAWN,
+        SYS_WAIT,
+        SYS_SLEEP,
+        SYS_KILL,
+        SYS_PS,
+        SYS_CONSOLE_READ,
+        SYS_NET_INFO,
+        SYS_NET_PING,
+        SYS_SANDBOX_INFO,
+        SYS_PIPE,
+        SYS_STREAM_READ,
+        SYS_STREAM_WRITE,
+        SYS_CONSOLE_CAP,
+        SYS_SPAWN_CAPS,
+        SYS_SHM_UNMAP,
+        SYS_SPAWN_USER,
+        SYS_SHM_MAP_EXACT,
+        SYS_KILL_JOB,
+        SYS_SPAWN_CAPS_USER,
+        SYS_RECV_REPLY,
+        SYS_FILTER,
+        SYS_SPAWN_IMAGE,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_BIND,
+        SYS_LISTEN,
+        SYS_ACCEPT,
+        SYS_SOCK_SEND,
+        SYS_SOCK_RECV,
+        SYS_SHUTDOWN,
+        SYS_RESOLVE,
+        SYS_NET_DROP,
+        SYS_GETRANDOM,
+        SYS_BLK_OPEN,
+        SYS_BLK_READ,
+        SYS_BLK_WRITE,
+        SYS_BLK_FLUSH,
+    );
+};
+
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Most bytes one socket send or receive call moves.
@@ -70,10 +181,20 @@ pub const EFAULT: u64 = (-14i64) as u64;
 pub const EINVAL: u64 = (-22i64) as u64;
 
 /// Counters used by the boot self-test.
+#[cfg(feature = "selftest")]
 pub static EXITS_OK: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
+/// A self-test that must know how one particular program ended puts its id here; [WATCHED_OK] is set
+/// if that process itself exits with status 0 (what its children do does not count).
+pub static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
+#[cfg(feature = "selftest")]
+pub static WATCHED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "selftest")]
 /// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
 pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+#[cfg(feature = "selftest")]
 /// Process images and shared-memory objects the job quota refused.
 pub static QUOTA_DENIALS: AtomicU32 = AtomicU32::new(0);
 
@@ -151,8 +272,17 @@ fn start_program(
             }
             500 + id as u64
         }
-        Err(crate::proc::SpawnError::Denied(d)) => {
+        Err(e) => spawn_error(name, e),
+    }
+}
+
+/// The error number for a program that was not started. A refusal by the policy or the quota is
+/// also counted and reported on the console.
+fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
+    match e {
+        crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
+            #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
             crate::println!(
                 "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
@@ -167,16 +297,77 @@ fn start_program(
                 _ => EAGAIN,
             }
         }
-        Err(crate::proc::SpawnError::Quota(r)) => {
+        crate::proc::SpawnError::Quota(r) => {
+            #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
             crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
             ENOMEM
         }
-        Err(crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_)) => ENOMEM,
-        Err(crate::proc::SpawnError::TooManyProcesses) => EAGAIN,
-        Err(_) => EINVAL,
+        crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
+        crate::proc::SpawnError::TooManyProcesses => EAGAIN,
+        crate::proc::SpawnError::Killed => EINTR,
+        _ => EINVAL,
     }
+}
+
+/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
+/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
+/// memory can be shared with a process that changes it on another CPU.
+fn spawn_image(f: &Frame) -> u64 {
+    let (ptr, len, args_ptr, args_len, handle, a5) =
+        (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
+    if a5 & !(0xff | SPAWN_NO_NET) != 0 {
+        return EINVAL;
+    }
+    if len > spawnargs::MAX_IMAGE as u64 || args_len > spawnargs::MAX_BYTES as u64 {
+        return E2BIG;
+    }
+    let Some(args) = user_read(args_ptr, args_len) else {
+        return EFAULT;
+    };
+    let Some(name) = spawnargs::parse(&args)
+        .ok()
+        .and_then(|a| spawnargs::image_name(&a))
+    else {
+        return EINVAL;
+    };
+    let caps: alloc::vec::Vec<Cap> = if handle == NONE {
+        alloc::vec::Vec::new()
+    } else {
+        match cap_of(handle) {
+            Some(c) if c.rights & ipc::R_GRANT != 0 => match c.derive(a5 as u8, None) {
+                Ok(d) => alloc::vec![d],
+                Err(_) => return EPERM,
+            },
+            Some(_) => return EPERM,
+            None => return EBADF,
+        }
+    };
+    // the image is up to a megabyte: do not copy it for a spawn that would be refused anyway (an
+    // image that cannot be read is still EFAULT). The scheduler decides again when it creates the child.
+    if let Err(why) = sched::spawn_precheck(name, sched::Origin::Process) {
+        if !user_readable(ptr, len) {
+            return EFAULT;
+        }
+        return spawn_error(
+            name,
+            match why {
+                sched::SpawnFail::Full => crate::proc::SpawnError::TooManyProcesses,
+                sched::SpawnFail::NoMemory => crate::proc::SpawnError::NoMemory,
+                sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
+                sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
+                sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+            },
+        );
+    }
+    let Some(image) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let net = child_net_ok(name, a5 & SPAWN_NO_NET != 0);
+    // the program sees the arguments after its path, as an embedded program sees those after its name
+    let rest = &args[name.len() + 1..];
+    start_program(name, &image, caps, rest, net, sched::Origin::Process)
 }
 
 /// Like [deadline_arg], but 0 means "only look": the deadline has already passed, so a socket call
@@ -222,6 +413,7 @@ fn blk_open() -> u64 {
     match crate::virtio_blk::claim(id, alive) {
         Ok(blocks) => blocks,
         Err(crate::virtio_blk::ClaimError::NoDevice) => ENODEV,
+        Err(crate::virtio_blk::ClaimError::Unusable) => EIO,
         Err(crate::virtio_blk::ClaimError::ReadOnly) => EROFS,
         Err(crate::virtio_blk::ClaimError::Busy) => EBUSY,
     }
@@ -232,20 +424,59 @@ fn cap_of(h: u64) -> Option<Cap> {
     sched::with_current(|t| t.caps.get(h).cloned())
 }
 
+/// The calling process's address space. Only the process itself locks it, so work on it (copies of
+/// up to 64 KiB and their allocations) runs outside the scheduler lock.
+fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
+    sched::with_current(|t| t.space.clone())
+}
+
 fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
-    sched::with_current(|t| {
-        t.space
-            .as_ref()
-            .and_then(|s| s.read(ptr as usize, len as usize))
-    })
+    current_space()?.lock().read(ptr as usize, len as usize)
+}
+
+/// Whether every page of the range is mapped for the process, which is what [user_read] needs.
+fn user_readable(ptr: u64, len: u64) -> bool {
+    let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
+        return false;
+    };
+    let space = space.lock();
+    let first = ptr & !0xfff;
+    len == 0
+        || (first..end)
+            .step_by(4096)
+            .all(|page| space.translate(page as usize).is_some())
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
-    sched::with_current(|t| {
-        t.space
-            .as_ref()
-            .is_some_and(|s| s.write(ptr as usize, data))
-    })
+    current_space().is_some_and(|s| s.lock().write(ptr as usize, data))
+}
+
+/// Maps a shared-memory object into the calling process; the page tables it needs are charged to
+/// the process's job. Returns 0 or the negative error.
+fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
+    let (space, meter, reserve) = sched::with_current(|t| {
+        (
+            t.space.clone(),
+            t.meter.clone(),
+            t.ident.class != sandbox::Class::System,
+        )
+    });
+    let Some(space) = space else { return EINVAL };
+    let r = space
+        .lock()
+        .map_shm(va as usize, shm, writable, &meter, reserve);
+    match r {
+        Ok(()) => 0,
+        Err(MapError::Quota(r)) => {
+            let id = current_id();
+            crate::println!(
+                "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
+            );
+            ENOMEM
+        }
+        Err(MapError::OutOfMemory) => ENOMEM,
+        Err(_) => EINVAL,
+    }
 }
 
 /// May the calling process create sockets, resolve names and query the interface?
@@ -279,10 +510,11 @@ fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHand
     }
 }
 
-fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>) -> Cap {
+/// A capability for a new socket, with every socket right that is also in `limit`.
+fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap {
     Cap {
         obj: Obj::Socket(s),
-        rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT,
+        rights: (ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT) & limit,
         badge: 0,
     }
 }
@@ -327,9 +559,59 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 const STREAM_MAX: u64 = 64 * 1024;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
+///
+/// What a call requires of its caller is declared in [sandbox::authority::TABLE]. The part that
+/// depends on the caller alone is enforced here; the arms check the rest (and keep their own checks
+/// of the first part).
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    let call = f.x[8];
+    let (unfiltered, admitted) = sched::with_current(|t| {
+        let caller = authority::Caller {
+            confined: t.confined,
+            network: t.net_ok,
+            program: &t.name,
+        };
+        (
+            sandbox::filter::allows(t.filter, call),
+            authority::admit(call, &caller),
+        )
+    });
+    // the one place the caller's syscall filter is enforced, before any call looks at anything
+    if !unfiltered {
+        return f.x[0] = EPERM;
+    }
+    if crate::mm::heap::refuses(call) {
+        return f.x[0] = ENOMEM;
+    }
+    // after the two above, whose errors come first also for a number that is no call
+    match admitted {
+        Ok(()) => {}
+        Err(authority::Refusal::Undeclared) => return f.x[0] = ENOSYS,
+        Err(authority::Refusal::NotPermitted) => return f.x[0] = EPERM,
+    }
     f.x[0] = match f.x[8] {
+        SYS_FILTER => {
+            let mask = sched::with_current(|t| match a1 {
+                0 => {
+                    t.filter &= a0;
+                    t.child_filter &= t.filter;
+                    Some(t.filter)
+                }
+                1 => {
+                    t.child_filter &= a0;
+                    Some(t.child_filter)
+                }
+                _ => None,
+            });
+            match mask {
+                Some(m) => {
+                    f.x[1] = m;
+                    0
+                }
+                None => EINVAL,
+            }
+        }
         SYS_WRITE => {
             let (fd, ptr, len) = (a0, a1, a2);
             if fd != 1 && fd != 2 || len > 64 * 1024 {
@@ -348,8 +630,13 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_EXIT => {
             // the self-test counts its demo programs; the utilities the shell starts are not among them
+            #[cfg(feature = "selftest")]
             if a0 == 0 && !confined() {
                 EXITS_OK.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "selftest")]
+            if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
+                WATCHED_OK.store(true, Ordering::Relaxed);
             }
             sched::exit_current(a0)
         }
@@ -401,9 +688,10 @@ fn dispatch(f: &mut Frame) {
                 Ok(()) => 0,
                 Err(ipc::IpcError::Killed) => EINTR,
                 Err(ipc::IpcError::Timeout) => ETIMEDOUT,
+                Err(ipc::IpcError::PeerDead) => EPIPE,
             }
         }
-        SYS_RECV => {
+        SYS_RECV | SYS_RECV_REPLY => {
             // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
             // x1 and the badge of the capability the sender used in x2
             let Some(Cap {
@@ -433,10 +721,13 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline) {
+            let reply = f.x[8] == SYS_RECV_REPLY;
+            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
+            {
                 Ok(m) => m,
                 Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
                 Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
+                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
             };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
@@ -461,6 +752,7 @@ fn dispatch(f: &mut Frame) {
                     badge: 0,
                 }),
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
+                    #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
                     crate::println!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
@@ -483,13 +775,7 @@ fn dispatch(f: &mut Frame) {
             if rights & ipc::R_MAP == 0 {
                 return f.x[0] = EPERM;
             }
-            let ok = sched::with_current(|t| match t.space.as_mut() {
-                Some(s) => s
-                    .map_shm(a1 as usize, &shm, rights & ipc::R_WRITE != 0)
-                    .is_ok(),
-                None => false,
-            });
-            if ok { 0 } else { EINVAL }
+            map_shm_for_caller(a1, &shm, rights & ipc::R_WRITE != 0)
         }
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
@@ -517,7 +803,9 @@ fn dispatch(f: &mut Frame) {
             if a1 == 0 || a1 > CONSOLE_READ_MAX {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
+            // console input is never ambient: the caller must hold a capability for it (the login
+            // and its session's shell do). A utility reads it only as a stream it was given.
+            if confined() || sched::with_current(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
                 return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
@@ -600,14 +888,29 @@ fn dispatch(f: &mut Frame) {
             let child_net = child_net_ok(name, withheld);
             start_program(name, image, boot, &args, child_net, origin)
         }
-        SYS_SPAWN_CAPS => {
+        SYS_SPAWN_CAPS | SYS_SPAWN_CAPS_USER => {
             // a0/a1 = program name, a2/a3 = arguments (spawnargs blob), a4 = pointer to a5 pairs of
             // (capability handle, rights mask) as u64s; the child's capability table starts with
-            // these, in this order, as handles 0, 1, 2, ...
+            // these, in this order, as handles 0, 1, 2, ... SYS_SPAWN_CAPS_USER: a5 also carries
+            // options and the child's uid (see the constant).
             if a1 > 64 {
                 return f.x[0] = EINVAL;
             }
-            let (ptr, count) = (f.x[4], f.x[5]);
+            let ptr = f.x[4];
+            let (count, withheld, origin) = if f.x[8] == SYS_SPAWN_CAPS_USER {
+                let a5 = f.x[5];
+                if a5 & 0x0000_0000_ffff_fe00 != 0 {
+                    return f.x[0] = EINVAL;
+                }
+                let uid = (a5 >> 32) as u32;
+                (
+                    a5 & 0xff,
+                    a5 & SPAWN_USER_NO_NET != 0,
+                    sched::Origin::ProcessAs(uid),
+                )
+            } else {
+                (f.x[5], false, sched::Origin::Process)
+            };
             if count > MAX_SPAWN_CAPS {
                 return f.x[0] = E2BIG;
             }
@@ -655,17 +958,19 @@ fn dispatch(f: &mut Frame) {
                     }
                 }
             }
-            // no argument is left for SPAWN_NO_NET: the child has network access only when the
-            // spawner has it, is not confined, and the program is not a utility (see child_net_ok)
+            // SYS_SPAWN_CAPS has no argument left for SPAWN_NO_NET: its child has network access only
+            // when the spawner has it, is not confined, and the program is not a utility (see
+            // child_net_ok)
             start_program(
                 name,
                 image,
                 caps,
                 &args,
-                child_net_ok(name, false),
-                sched::Origin::Process,
+                child_net_ok(name, withheld),
+                origin,
             )
         }
+        SYS_SPAWN_IMAGE => spawn_image(f),
         SYS_PIPE => {
             // returns the read end in x0 and the write end in x1; both need a free slot
             if sched::with_current(|t| t.caps.free_slots()) < 2 {
@@ -688,21 +993,30 @@ fn dispatch(f: &mut Frame) {
             rh
         }
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Only a process that has the console itself can hand it
-            // on; a confined utility cannot mint it.
+            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
+            // confined utility. Input cannot be minted: the result is a copy of a capability for it
+            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let (kind, rights) = match a0 {
-                0 => (ipc::Console::In, ipc::R_RECV | ipc::R_GRANT),
-                1 => (ipc::Console::Out, ipc::R_SEND | ipc::R_GRANT),
+            let cap = match a0 {
+                0 => {
+                    let held = sched::with_current(|t| {
+                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
+                    });
+                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
+                        Some(Ok(c)) => c,
+                        _ => return f.x[0] = EPERM,
+                    }
+                }
+                1 => Cap {
+                    obj: Obj::Console(ipc::Console::Out),
+                    rights: ipc::R_SEND | ipc::R_GRANT,
+                    badge: 0,
+                },
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(Cap {
-                obj: Obj::Console(kind),
-                rights,
-                badge: 0,
-            })
+            add_cap_emfile(cap)
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
@@ -788,10 +1102,31 @@ fn dispatch(f: &mut Frame) {
             }
             n as u64
         }
+        SYS_SHM_MAP_EXACT => {
+            let Some(Cap {
+                obj: Obj::Shm(shm),
+                rights,
+                ..
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if a3 > 1 || a2 != shm.frames.len() as u64 {
+                return f.x[0] = EINVAL;
+            }
+            let need = if a3 == 1 {
+                ipc::R_MAP | ipc::R_WRITE
+            } else {
+                ipc::R_MAP
+            };
+            if rights & need != need {
+                return f.x[0] = EPERM;
+            }
+            map_shm_for_caller(a1, &shm, a3 == 1)
+        }
         SYS_SHM_UNMAP => {
             // a0 = the address a shared-memory object was mapped at in this process
-            let ok =
-                sched::with_current(|t| t.space.as_mut().is_some_and(|s| s.unmap_shm(a0 as usize)));
+            let ok = current_space().is_some_and(|s| s.lock().unmap_shm(a0 as usize));
             if ok { 0 } else { EINVAL }
         }
         SYS_WAIT => {
@@ -828,8 +1163,19 @@ fn dispatch(f: &mut Frame) {
                 ESRCH
             }
         }
+        SYS_KILL_JOB => {
+            // a0 = pid of the head of a job this process started
+            let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
+                return f.x[0] = ESRCH;
+            };
+            match sched::kill_job(current_id(), id) {
+                Some(n) => n as u64,
+                None => ESRCH,
+            }
+        }
         SYS_PS => {
-            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process and
+            // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process the
+            // caller may see (all of them for a system process, those of its own uid otherwise) and
             // returns how many; a buffer that cannot hold them all is an error (nothing is written).
             let procs = sched::user_snapshot();
             let need = procs.len() * psinfo::RECORD_SIZE;
@@ -894,6 +1240,20 @@ fn dispatch(f: &mut Frame) {
                 f.x[1] = limit as u64;
                 used as u64
             }
+            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in x1
+            2 => {
+                let mask = a1
+                    .checked_sub(500)
+                    .and_then(|i| u32::try_from(i).ok())
+                    .and_then(|id| sched::filter_of_child(current_id(), id));
+                match mask {
+                    Some(m) => {
+                        f.x[1] = m;
+                        0
+                    }
+                    None => ESRCH,
+                }
+            }
             _ => EINVAL,
         },
         SYS_BLK_OPEN => blk_open(),
@@ -929,8 +1289,12 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_NET_DROP => {
             // gives up the right to create sockets, resolve names and query the interface, for this
-            // process and everything it spawns from now on; sockets it already holds keep working
-            sched::with_current(|t| t.net_ok = false);
+            // process and everything it spawns from now on; sockets it already holds keep moving
+            // data but can no longer connect, bind or listen
+            sched::with_current(|t| {
+                t.net_ok = false;
+                t.caps.strip_socket_rights(ipc::R_CONNECT);
+            });
             0
         }
         SYS_SOCKET => {
@@ -942,7 +1306,7 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = ENOMEM;
             }
             match crate::netdev::sock_open() {
-                Ok(s) => add_cap(socket_cap(s)),
+                Ok(s) => add_cap(socket_cap(s, u8::MAX)),
                 Err(e) => e as u64,
             }
         }
@@ -952,6 +1316,10 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            // also for a capability received or inherited: reaching out needs network access
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
             let (Ok(ip), Ok(port)) = (u32::try_from(a1), u16::try_from(a2)) else {
                 return f.x[0] = EINVAL;
             };
@@ -975,6 +1343,9 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            if !net_allowed() {
+                return f.x[0] = EPERM;
+            }
             match crate::netdev::sock_listen(&s, a1 as usize) {
                 Ok(()) => 0,
                 Err(e) => e as u64,
@@ -987,6 +1358,8 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
+            // the connection's socket gets no right the listener capability does not have
+            let rights = cap_of(a0).map_or(0, |c| c.rights);
             if !sched::with_current(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
@@ -998,7 +1371,7 @@ fn dispatch(f: &mut Frame) {
                 Ok((c, (ip, port))) => {
                     f.x[1] = u64::from(u32::from_be_bytes(ip));
                     f.x[2] = u64::from(port);
-                    add_cap(socket_cap(c))
+                    add_cap(socket_cap(c, rights))
                 }
                 Err(e) => e as u64,
             }
@@ -1126,6 +1499,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         f.elr,
         far
     );
+    #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_current(sched::EXIT_FAULT)
 }

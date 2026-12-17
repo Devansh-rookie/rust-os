@@ -93,6 +93,7 @@ impl KStack {
     pub fn top(&self) -> usize {
         self.base() + STACK_PAGES * PAGE
     }
+    #[cfg(feature = "selftest")]
     /// Virtual address of this stack's guard page.
     pub fn guard(&self) -> usize {
         self.base() - PAGE
@@ -112,11 +113,13 @@ impl Drop for KStack {
     }
 }
 
+#[cfg(feature = "selftest")]
 pub fn free_slots() -> usize {
     with_used(|u| SLOTS - u.count_ones() as usize)
 }
 
 /// Boot-time checks: slots exhaust and recycle, guard pages are really unmapped, stacks are mapped.
+#[cfg(feature = "selftest")]
 pub fn selftest() {
     use super::mmu;
     use alloc::vec::Vec;

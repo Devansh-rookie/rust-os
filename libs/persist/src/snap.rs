@@ -33,7 +33,15 @@ pub enum DecodeError {
     BadTag(u8),
     BadString,
     TooManySlots,
+    /// The node table the snapshot declares does not fit in memory.
+    OutOfMemory,
     Tree(RestoreError),
+}
+
+/// Most node slots believed for a tree of `capacity` bytes: far more than fit its quota for nodes,
+/// few enough that the count in a damaged or crafted snapshot cannot ask for a huge table.
+fn max_slots(capacity: usize) -> u32 {
+    (capacity / 16).clamp(4096, MAX_SLOTS as usize) as u32
 }
 
 /// Encodes `vfs` as snapshot number `generation`.
@@ -150,7 +158,7 @@ pub fn decode(data: &[u8], capacity: usize) -> Result<(Vfs, u64), DecodeError> {
     let clock = r.u64()?;
     let slots = r.u32()?;
     let nprot = r.u32()?;
-    if slots > MAX_SLOTS || slots as usize > r.left() {
+    if slots > max_slots(capacity) || slots as usize > r.left() {
         return Err(DecodeError::TooManySlots);
     }
     let mut prot = Vec::new();
@@ -158,7 +166,11 @@ pub fn decode(data: &[u8], capacity: usize) -> Result<(Vfs, u64), DecodeError> {
         let n = r.u16()? as usize;
         prot.push(r.string(n)?);
     }
-    let mut nodes: Vec<Option<Node>> = Vec::with_capacity(slots as usize);
+    // the count comes from the disk: an allocation it asks for may fail
+    let mut nodes: Vec<Option<Node>> = Vec::new();
+    nodes
+        .try_reserve_exact(slots as usize)
+        .map_err(|_| DecodeError::OutOfMemory)?;
     for _ in 0..slots {
         let tag = r.u8()?;
         if tag == 0 {

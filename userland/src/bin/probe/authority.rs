@@ -1,0 +1,634 @@
+//! Checks of the kernel's authority rules (console input, the process list, syscall filters) and a
+//! bounded syscall fuzzer, run as part of sandbox-probe's `kernel` mode. A failing check ends the
+//! probe with its number, as the other checks do.
+
+use super::{EPERM, fail, reap};
+use userland::*;
+
+/// A uid the probes below run as.
+const UID: u32 = 1000;
+/// What a probe that was started from another boot test exits with when its checks hold: not 0,
+/// because those tests count the processes that exit with 0.
+pub const HELD: u64 = 42;
+
+pub fn run() {
+    console_input();
+    process_list();
+    syscall_filters();
+    utility_scope();
+    syscall_fuzz();
+}
+
+/// A utility may end its siblings, but a system process's children are not all one user's.
+fn utility_scope() {
+    let other = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, UID + 1);
+    if other < 0 {
+        fail(236, "cannot start a process of another user");
+    }
+    let (mut digits, mut at, mut n) = ([0u8; 20], 20, other);
+    while n > 0 {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let Ok((r, w)) = pipe() else {
+        fail(237, "no pipe")
+    };
+    let pid = core::str::from_utf8(&digits[at..]).unwrap_or("");
+    let args = ["stage1", "/", "nofs", "in:null", "out:cap", "err:cap", pid];
+    let utility = spawn_caps_user("kill", &args, &[(w, R_SEND), (w, R_SEND)], UID);
+    if utility < 0 || wait().0 != utility {
+        fail(238, "a utility was not the first of the two to end");
+    }
+    // it was still there to be ended from here
+    if kill(other) != 0 || reap() != 137 {
+        fail(239, "a utility ended a process of another user");
+    }
+    cap_close(r);
+    cap_close(w);
+}
+
+/// How long the fuzzer may take before the probe gives up on it.
+const FUZZ_MS: u64 = 20_000;
+
+/// Runs [fuzz] as an unprivileged process. That the kernel is still here afterwards is half of the
+/// test; the other half is the boot test's frame count around this whole probe.
+fn syscall_fuzz() {
+    let pid = spawn_user("sandbox-probe", &["fuzz"], NO_CAP, 0, UID);
+    if pid < 0 {
+        fail(260, "cannot start the syscall fuzzer");
+    }
+    let t0 = uptime_ms();
+    let (p, code) = loop {
+        let got = wait_timeout(FUZZ_MS.min(10_000));
+        if got.0 != ETIMEDOUT || uptime_ms() > t0 + FUZZ_MS {
+            break got;
+        }
+    };
+    // end whatever it left behind, itself included if it is stuck
+    let t1 = uptime_ms();
+    while kill_job(pid) != ESRCH {
+        if uptime_ms() > t1 + 5000 {
+            fail(261, "the syscall fuzzer's processes cannot be ended");
+        }
+        sleep_ms(10);
+    }
+    if p != pid || code != 0 {
+        uprintln!("sandbox-probe: fuzzer: wait returned {p}, status {code}");
+        fail(262, "the syscall fuzzer did not finish cleanly");
+    }
+    uprintln!(
+        "sandbox-probe: syscall fuzz OK ({FUZZ_CALLS} calls in {} ms)",
+        t1 - t0
+    );
+}
+
+/// Calls the fuzzer makes. The sequence is the same on every boot.
+const FUZZ_CALLS: u64 = 16_000;
+/// Where the fuzzer maps the one buffer it lets the kernel write to; nothing is mapped after it.
+const SCRATCH: u64 = SHM_BASE + 0x800_0000;
+const SCRATCH_PAGES: u64 = 8;
+/// Addresses it maps shared memory at on purpose, so that they can be unmapped again.
+const MAPS: u64 = SHM_BASE + 0xa00_0000;
+const MAP_SLOTS: u64 = 16;
+const MAP_STRIDE: u64 = 0x1_0000;
+
+/// xorshift64*: deterministic, and good enough to pick arguments.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 16) % n
+    }
+    fn pick(&mut self, from: &[u64]) -> u64 {
+        from[self.below(from.len() as u64) as usize]
+    }
+    /// A pointer the kernel must refuse to write through, whatever the length: unmapped, the
+    /// kernel's, or a wrap of the address space. None of them is memory of this program's own.
+    fn bad_ptr(&mut self) -> u64 {
+        self.pick(&[
+            0,
+            8,
+            0x0900_0000,
+            0x4000_0000,
+            0xffff_ffff,
+            0x1_3000_0000,
+            SCRATCH + SCRATCH_PAGES * 4096,
+            0xffff_0000_0000_0000,
+            0xffff_ff80_4008_0000,
+            0xffff_ff80_0900_0000,
+            0x0000_ffff_ffff_f000,
+            0x7fff_ffff_ffff_ffff,
+            u64::MAX - 4095,
+            u64::MAX - 4,
+        ])
+    }
+    /// An address to map or unmap something at.
+    fn address(&mut self) -> u64 {
+        match self.below(4) {
+            0 => self.bad_ptr(),
+            1 => MAPS + self.below(MAP_SLOTS) * MAP_STRIDE + self.pick(&[1, 8, 4095]),
+            _ => MAPS + self.below(MAP_SLOTS) * MAP_STRIDE,
+        }
+    }
+    /// Any argument: a handle, a length, a pointer or noise.
+    fn arg(&mut self) -> u64 {
+        match self.below(8) {
+            0 | 1 => self.below(8),
+            2 => self.below(70),
+            3 => self.pick(&[
+                15, 16, 17, 31, 32, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 65535, 65536,
+                65537, 60_000, 60_001,
+            ]),
+            4 => self.pick(&[
+                1 << 31,
+                u32::MAX as u64,
+                1 << 40,
+                1 << 52,
+                i64::MAX as u64,
+                1 << 63,
+                u64::MAX - 1,
+                u64::MAX,
+            ]),
+            5 => SCRATCH + self.below(SCRATCH_PAGES * 4096 + 1),
+            6 => self.bad_ptr(),
+            _ => self.next(),
+        }
+    }
+    /// A timeout for a call that only looks when it is given 0: that, or out of range.
+    fn timeout(&mut self) -> u64 {
+        self.pick(&[0, 0, 0, 0, 60_001, 1 << 40, u64::MAX - 1])
+    }
+    /// A timeout for a call that waits until the next tick even when it is given 0: mostly out of
+    /// range, so that the run stays short, and now and then a real (short) wait.
+    fn short_wait(&mut self) -> u64 {
+        match self.below(48) {
+            0 => 0,
+            1 => 1,
+            _ => self.pick(&[60_001, 1 << 40, u64::MAX - 1]),
+        }
+    }
+}
+
+/// Empties the capability table and the mappings, then puts one object of each kind into the first
+/// handles so that random small handles hit something.
+fn fuzz_reset() {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    for slot in 0..MAP_SLOTS {
+        shm_unmap(MAPS + slot * MAP_STRIDE);
+    }
+    let _ = ep_create();
+    let _ = pipe();
+    let _ = shm_create(2);
+    let _ = net_socket();
+    cap_derive_badged(0, R_SEND | R_GRANT, 7);
+    while wait_timeout(0).0 >= 0 {}
+}
+
+/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
+/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
+/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
+/// program's own data to write to.
+pub fn fuzz() -> ! {
+    let h = shm_create(SCRATCH_PAGES);
+    if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
+        exit(1);
+    }
+    let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    let calls: &[u64] = &[
+        SYS_WRITE,
+        SYS_YIELD,
+        SYS_GETPID,
+        SYS_UPTIME,
+        SYS_EP_CREATE,
+        SYS_SEND,
+        SYS_RECV,
+        SYS_RECV_REPLY,
+        SYS_SHM_CREATE,
+        SYS_SHM_MAP,
+        SYS_SHM_MAP_EXACT,
+        SYS_SHM_UNMAP,
+        SYS_CAP_CLOSE,
+        SYS_CAP_DERIVE,
+        SYS_WAIT,
+        SYS_SLEEP,
+        SYS_KILL,
+        SYS_KILL_JOB,
+        SYS_PS,
+        SYS_CONSOLE_READ,
+        SYS_CONSOLE_CAP,
+        SYS_NET_INFO,
+        SYS_NET_PING,
+        SYS_SANDBOX_INFO,
+        SYS_PIPE,
+        SYS_STREAM_READ,
+        SYS_STREAM_WRITE,
+        SYS_FILTER,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_BIND,
+        SYS_LISTEN,
+        SYS_ACCEPT,
+        SYS_SOCK_SEND,
+        SYS_SOCK_RECV,
+        SYS_SHUTDOWN,
+        SYS_RESOLVE,
+        SYS_GETRANDOM,
+        SYS_BLK_OPEN,
+        SYS_BLK_READ,
+        SYS_BLK_WRITE,
+        SYS_BLK_FLUSH,
+    ];
+    let spawns = [
+        SYS_SPAWN,
+        SYS_SPAWN_CAPS,
+        SYS_SPAWN_USER,
+        SYS_SPAWN_CAPS_USER,
+        SYS_SPAWN_IMAGE,
+    ];
+    for i in 0..FUZZ_CALLS {
+        if i % 256 == 0 {
+            fuzz_reset();
+        }
+        let mut n = match rng.below(16) {
+            0 => rng.below(72),
+            1 => rng.next(),
+            2 => rng.pick(&[0, 63, 64, 9999, 1 << 32, 1 << 32 | 2, 1 << 63, u64::MAX]),
+            _ => calls[rng.below(calls.len() as u64) as usize],
+        };
+        // starting a process is slow and a refusal is logged, so it is tried now and then
+        if i % 512 == 17 {
+            n = rng.pick(&spawns);
+        } else if spawns.contains(&n) || n == SYS_EXIT {
+            n = SYS_GETPID;
+        }
+        let mut a = [
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+            rng.arg(),
+        ];
+        match n {
+            // nothing readable, so nothing reaches the console
+            SYS_WRITE => a[1] = rng.bad_ptr(),
+            SYS_SEND => a[4] = rng.short_wait(),
+            SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
+            SYS_WAIT => a[0] = rng.timeout(),
+            SYS_SLEEP => a[0] = rng.short_wait(),
+            SYS_CONSOLE_READ => a[2] = rng.short_wait(),
+            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_SEND | SYS_SOCK_RECV => {
+                a[3] = rng.timeout()
+            }
+            SYS_ACCEPT => a[1] = rng.timeout(),
+            SYS_CONNECT => {
+                // only ever towards this machine
+                a[1] = rng.pick(&[0x7f00_0001, 1 << 32, u64::MAX]);
+                a[3] = rng.timeout();
+            }
+            // no name to look up and no host to ping: those would leave the machine
+            SYS_RESOLVE => a[0] = rng.bad_ptr(),
+            SYS_NET_PING => a[1] = rng.pick(&[0, 10_001, u64::MAX]),
+            // output capabilities for the console are not made: the noise would reach the log
+            SYS_CONSOLE_CAP if a[0] == 1 => a[0] = 2,
+            SYS_FILTER => a[0] = u64::MAX,
+            SYS_SHM_MAP | SYS_SHM_MAP_EXACT => a[1] = rng.address(),
+            SYS_SHM_UNMAP => a[0] = rng.address(),
+            SYS_SPAWN | SYS_SPAWN_CAPS | SYS_SPAWN_USER | SYS_SPAWN_CAPS_USER => {
+                // a name that exists: a utility started without its header exits at once, silently.
+                // The kernel only reads it.
+                a[0] = b"true".as_ptr() as u64;
+                a[1] = rng.pick(&[4, 4, 4, 3, 65]);
+                if rng.below(2) == 0 {
+                    match n {
+                        SYS_SPAWN | SYS_SPAWN_USER => (a[2], a[5]) = (NO_CAP, 0),
+                        _ => (a[3], a[5]) = (0, 0),
+                    }
+                }
+            }
+            _ => {}
+        }
+        // the pointers in `a` that the kernel may write through are invalid or inside the scratch
+        // mapping, which holds no Rust value
+        syscall6(n, a);
+    }
+    fuzz_reset();
+    // the process and the calls it lives on still work
+    exit(u64::from(getpid() == 0 || ep_create() < 0))
+}
+
+/// The pids the calling process is shown by SYS_PS.
+fn visible(out: &mut [u64; 64]) -> &[u64] {
+    let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+    let n = ps(&mut buf);
+    if n < 0 {
+        fail(240, "cannot list the processes");
+    }
+    for (pid, rec) in out.iter_mut().zip(buf.chunks_exact(psinfo::RECORD_SIZE)) {
+        let Ok(e) = psinfo::PsEntry::decode(rec) else {
+            fail(241, "a process record does not decode");
+        };
+        *pid = e.pid;
+    }
+    &out[..n as usize]
+}
+
+/// A system process sees every process; any other process sees the processes of its own uid.
+fn process_list() {
+    let other = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, UID + 1);
+    if other < 0 {
+        fail(242, "cannot start a process of another user");
+    }
+    let mut pids = [0u64; 64];
+    let all = visible(&mut pids);
+    if !all.contains(&getpid()) || !all.contains(&(other as u64)) {
+        fail(243, "a system process was not shown every process");
+    }
+    if spawn_user("sandbox-probe", &["ps-own"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+        fail(
+            244,
+            "a user's process was not shown exactly the processes of its own uid",
+        );
+    }
+    if kill(other) != 0 || reap() != 137 {
+        fail(245, "cannot end the other user's process");
+    }
+}
+
+/// Mode `ps-own`: runs as [UID] while the system probe and a process of another uid are alive.
+pub fn ps_own() -> ! {
+    let child = spawn_args("sandbox-probe", &["nap"], NO_CAP, 0);
+    if child < 0 {
+        exit(1);
+    }
+    let mut pids = [0u64; 64];
+    let seen = visible(&mut pids);
+    let ok = seen.len() == 2 && seen.contains(&getpid()) && seen.contains(&(child as u64));
+    if !ok {
+        uprintln!(
+            "sandbox-probe: FAILED: uid {UID} was shown {} processes: {seen:?}",
+            seen.len()
+        );
+    }
+    if kill(child) != 0 || reap() != 137 {
+        exit(2);
+    }
+    exit(if ok { 0 } else { 3 })
+}
+
+/// Console input is a capability. This process was started by the kernel without one.
+fn console_input() {
+    let mut b = [0u8; 8];
+    if console_read(&mut b, 0) != EPERM {
+        fail(
+            230,
+            "a process without the console capability read console input",
+        );
+    }
+    if console_cap(false) != EPERM {
+        fail(
+            231,
+            "a process without the console capability made itself one",
+        );
+    }
+    if spawn_args("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0) < 0 || reap() != HELD as i64
+    {
+        fail(
+            232,
+            "a child of a process without the console capability can read the console",
+        );
+    }
+    if spawn_user("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0, UID) < 0
+        || reap() != HELD as i64
+    {
+        fail(
+            233,
+            "a user's program that was not given the console can read it",
+        );
+    }
+}
+
+const ESRCH: i64 = -3;
+const EINVAL: i64 = -22;
+const ENOSYS: i64 = -38;
+
+const fn bit(n: u64) -> u64 {
+    1 << n
+}
+
+fn can_list() -> i64 {
+    let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+    ps(&mut buf)
+}
+
+/// A process's syscall filter narrows only, and what it starts inherits it.
+fn syscall_filters() {
+    if spawn_args("sandbox-probe", &["filter-self"], NO_CAP, 0) < 0 || reap() != 0 {
+        fail(250, "a self-imposed syscall filter does not hold");
+    }
+    if spawn_args("sandbox-probe", &["filter-children"], NO_CAP, 0) < 0 || reap() != 0 {
+        fail(251, "a syscall filter for children does not hold");
+    }
+    if spawn_user("sandbox-probe", &["filter-image"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+        fail(249, "a syscall filter does not cover programs from memory");
+    }
+    // a utility is filtered from its first instruction, a program that is no utility is not
+    let Ok((r, w)) = pipe() else {
+        fail(252, "no pipe")
+    };
+    let header = [
+        "stage1", "/", "nofs", "in:null", "out:cap", "err:cap", "30000",
+    ];
+    let pid = spawn_caps("sleep", &header, &[(w, R_SEND), (w, R_SEND)]);
+    if pid < 0 {
+        fail(253, "cannot start a utility");
+    }
+    let (status, mask) = syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0);
+    let mask = mask as u64;
+    let needed = bit(SYS_EXIT) | bit(SYS_SLEEP) | bit(SYS_STREAM_WRITE) | bit(SYS_CAP_CLOSE);
+    let denied = [
+        SYS_SPAWN,
+        SYS_SPAWN_CAPS,
+        SYS_SPAWN_USER,
+        SYS_SPAWN_CAPS_USER,
+        SYS_SPAWN_IMAGE,
+        SYS_WRITE,
+        SYS_CONSOLE_READ,
+        SYS_CONSOLE_CAP,
+        SYS_PS,
+        SYS_KILL,
+        SYS_KILL_JOB,
+        SYS_PIPE,
+        SYS_SOCKET,
+        SYS_CONNECT,
+        SYS_RESOLVE,
+        SYS_NET_PING,
+        SYS_BLK_OPEN,
+    ];
+    if status != 0 || mask & needed != needed || denied.iter().any(|&n| mask & bit(n) != 0) {
+        fail(254, "a utility was not started with its syscall filter");
+    }
+    if kill(pid) != 0 || reap() != 137 {
+        fail(255, "cannot end the utility");
+    }
+    cap_close(r);
+    cap_close(w);
+    let pid = spawn_args("sandbox-probe", &["nap"], NO_CAP, 0);
+    if syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0) != (0, -1) {
+        fail(
+            246,
+            "a program that is no utility was started with a filter",
+        );
+    }
+    if kill(pid) != 0 || reap() != 137 {
+        fail(247, "cannot end the unfiltered child");
+    }
+    if syscall2(SYS_SANDBOX_INFO, 2, getpid(), 0).0 != ESRCH {
+        fail(
+            248,
+            "the filter of a process that is no child was disclosed",
+        );
+    }
+}
+
+/// Mode `filter-image`: a program started from memory inherits the filter like any other child,
+/// and starting one is a call a filter can take away. The program reports through its exit status
+/// whether the console write it tries was refused.
+pub fn filter_image() -> ! {
+    static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
+    const WRITE_REFUSED: i64 = 1 << 4;
+    let start = || spawn_image(PROGRAM, &["/probe", "probe"], NO_CAP, 0);
+    expect(31, start() >= 0 && reap() & WRITE_REFUSED == 0);
+    expect(32, filter(!bit(SYS_WRITE), FILTER_CHILDREN).0 == 0);
+    expect(33, start() >= 0 && reap() & WRITE_REFUSED != 0);
+    expect(34, filter(!bit(SYS_SPAWN_IMAGE), FILTER_SELF).0 == 0);
+    expect(35, start() == EPERM);
+    exit(0)
+}
+
+/// Exits with the number of the first check that does not hold, or 0.
+fn expect(n: u64, holds: bool) {
+    if !holds {
+        uprintln!("sandbox-probe: FAILED: syscall filter check {n}");
+        exit(n)
+    }
+}
+
+/// Mode `filter-self`: narrows its own filter step by step.
+pub fn filter_self() -> ! {
+    expect(1, filter(u64::MAX, FILTER_SELF) == (0, u64::MAX));
+    expect(2, can_list() > 0);
+    expect(3, filter(!bit(SYS_PS), FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(4, can_list() == EPERM);
+    expect(5, getpid() as i64 > 0);
+    // asking for everything again gives nothing back
+    expect(6, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(7, can_list() == EPERM);
+    expect(8, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
+    expect(9, filter(u64::MAX, 2).0 == EINVAL);
+    // nor does a child get it back, or a child of the child
+    expect(
+        10,
+        spawn_args("sandbox-probe", &["filter-child"], NO_CAP, 0) >= 0 && reap() == HELD as i64,
+    );
+    // down to nothing: every call is refused except narrowing further and exiting
+    expect(11, filter(0, FILTER_SELF) == (0, 0));
+    expect(12, getpid() as i64 == EPERM);
+    expect(13, cap_close(0) == EPERM);
+    expect(14, syscall(9999, 0, 0, 0) == ENOSYS);
+    expect(15, filter(u64::MAX, FILTER_SELF) == (0, 0));
+    exit(0)
+}
+
+/// Mode `filter-children`: narrows what it starts and keeps its own calls.
+pub fn filter_children() -> ! {
+    expect(
+        21,
+        filter(!bit(SYS_PS), FILTER_CHILDREN) == (0, !bit(SYS_PS)),
+    );
+    expect(22, can_list() > 0);
+    expect(
+        23,
+        spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
+            && reap() == HELD as i64,
+    );
+    expect(24, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
+    expect(
+        25,
+        spawn_caps("sandbox-probe", &["filter-grandchild"], &[]) >= 0 && reap() == HELD as i64,
+    );
+    expect(26, can_list() > 0);
+    exit(0)
+}
+
+/// Mode `filter-child`: started by a process that may not list processes.
+pub fn filter_child() -> ! {
+    expect(31, can_list() == EPERM);
+    expect(32, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(33, can_list() == EPERM);
+    expect(
+        34,
+        spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
+            && reap() == HELD as i64,
+    );
+    exit(HELD)
+}
+
+pub fn filter_grandchild() -> ! {
+    expect(41, can_list() == EPERM);
+    expect(42, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
+    expect(43, can_list() == EPERM);
+    exit(HELD)
+}
+
+/// True if this process has no way to console input: not by the read call, not by minting a
+/// capability and not through anything in its capability table.
+fn without_console() -> bool {
+    let mut b = [0u8; 8];
+    console_read(&mut b, 0) == EPERM
+        && console_cap(false) == EPERM
+        && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// Mode `no-console`, also run from a session's shell (`run sandbox-probe no-console`): this process
+/// and a program it starts must both be refused console input. Exits with [HELD] if they are, and
+/// says so unless it was given a second argument.
+pub fn no_console(quiet: bool) -> ! {
+    let ok = without_console()
+        && spawn_args("sandbox-probe", &["no-console-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64;
+    if !ok {
+        uprintln!("sandbox-probe: FAILED: console input was not refused");
+        exit(1)
+    }
+    if !quiet {
+        uprintln!("sandbox-probe: console input refused, also to what this program starts");
+    }
+    exit(HELD)
+}
+
+/// Mode `console-holder`: started with console input as handle 0, without the right to grant it.
+pub fn console_holder() -> ! {
+    let mut b = [0u8; 8];
+    let ok = console_read(&mut b, 0) == ETIMEDOUT
+        && stream_read(0, &mut b, 0) == ETIMEDOUT
+        && console_cap(false) == EPERM
+        && spawn_args("sandbox-probe", &["no-console-child"], 0, R_RECV) == EPERM
+        && spawn_caps("sandbox-probe", &["no-console-child"], &[(0, R_RECV)]) == EPERM
+        && spawn_args("sandbox-probe", &["no-console-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64;
+    exit(if ok { HELD } else { 1 })
+}
+
+pub fn no_console_child() -> ! {
+    exit(if without_console() { HELD } else { 1 })
+}

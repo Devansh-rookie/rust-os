@@ -558,3 +558,26 @@ fn control_policies() {
     // a session whose policy refused it has nothing
     assert_eq!(t.s.session_for(402).err(), Some(EACCES));
 }
+
+/// Inode numbers come from one counter for the whole tree. A confined session that could read one,
+/// or test a guess at one, would see how many files other confined sessions have created.
+#[test]
+fn a_confined_session_sees_no_inode_numbers() {
+    let mut t = world();
+    assert_eq!(t.open(APP, "mine", O_WRITE | O_CREATE), OK);
+    assert_eq!(t.open(APP, "next", O_WRITE | O_CREATE), OK);
+    assert_eq!(t.call(APP, Request::Ident { path: "mine" }).status, EPERM);
+    assert_eq!(t.call(APP, Request::Fident { handle: 0 }).status, EPERM);
+    let id = t.call(
+        ROOT,
+        Request::Ident {
+            path: "/apps/a1/mine",
+        },
+    );
+    assert_eq!(id.status, OK);
+    for ino in [id.a, id.a + 1000] {
+        let (from, to, uid) = ("next", "mine", UID);
+        let r = t.call(APP, Request::ReplaceFromIf { from, to, ino, uid });
+        assert_eq!(r.status, EPERM, "a guess of {ino} was answered");
+    }
+}

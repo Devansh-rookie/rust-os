@@ -20,6 +20,8 @@ find kernel libs userland fuzz -name '*.rs' -not -path '*/target/*' | LC_ALL=C s
       t = trim(line)
       code = line
       sub(/\/\/.*$/, "", code) # drop the trailing comment so words in comments do not count
+      # a function-pointer type such as `unsafe extern "C" fn()` in a cast or a signature is not an unsafe site
+      gsub(/unsafe[ \t]+(extern[ \t]+"[^"]*"[ \t]+)?fn[ \t]*\(/, "fn(", code)
       is_comment = (t ~ /^\/\//)
       if (!is_comment && code ~ /(^|[^A-Za-z0-9_"])unsafe[ \t]*(\{|fn[ \t]|impl[ \t<]|extern[ \t]|trait[ \t])/) {
         is_fn = (code ~ /unsafe[ \t]+(extern[ \t]+"[^"]*"[ \t]+)?fn[ \t]/ || code ~ /unsafe[ \t]+trait[ \t]/)

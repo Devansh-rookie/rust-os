@@ -32,6 +32,8 @@ fn replays_fuzz_corpus() {
     for (name, data) in corpus() {
         let src = std::str::from_utf8(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
         let r = fsh::parse::parse(src);
+        // the mode the shell uses: stricter, so only "does not panic" holds for every seed
+        let _ = fsh::parse::parse_strict(src);
         match name.split('-').next() {
             Some("ok") => assert!(r.is_ok(), "{name}: {:?}", r.err()),
             Some("err") => assert!(r.is_err(), "{name} was accepted"),

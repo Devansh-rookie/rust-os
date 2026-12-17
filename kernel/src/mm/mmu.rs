@@ -81,9 +81,11 @@ impl TableMem for BootTables {
     }
 }
 
+#[cfg(feature = "selftest")]
 /// The static tables after the higher-half switch: addresses of statics are kernel virtual
 /// addresses, so a table's physical address is its virtual address minus KBASE. Read only.
 struct LiveTables;
+#[cfg(feature = "selftest")]
 impl TableMem for LiveTables {
     fn pa(&self, t: Table) -> u64 {
         match kvm::virt_to_phys(table_ptr(t) as u64) {
@@ -154,16 +156,19 @@ pub fn boot_guard() -> usize {
     (&raw const __boot_guard) as usize
 }
 
+#[cfg(feature = "selftest")]
 /// True when a kernel (EL1) read of va translates; probes the live page tables with AT.
 pub fn is_mapped(va: usize) -> bool {
     at_probe(va, false)
 }
 
+#[cfg(feature = "selftest")]
 /// True when a kernel (EL1) write to va would translate (mapped and writable).
 pub fn is_writable(va: usize) -> bool {
     at_probe(va, true)
 }
 
+#[cfg(feature = "selftest")]
 fn at_probe(va: usize, write: bool) -> bool {
     let par: u64;
     // SAFETY: AT only performs a translation and reports the result in PAR_EL1; it never faults.
@@ -261,6 +266,7 @@ pub fn drop_identity() {
     switch_root(empty_root());
 }
 
+#[cfg(feature = "selftest")]
 /// Audits the live tables against the layout: exact permissions on every page, W^X, guard pages
 /// unmapped, linear VA = KBASE + PA, nothing mapped beyond RAM. Panics with the violation otherwise.
 pub fn audit() -> kvm::AuditReport {
@@ -272,6 +278,7 @@ pub fn audit() -> kvm::AuditReport {
 }
 
 /// Boot-time checks of the higher-half switch (the page-table audit is the bulk of it).
+#[cfg(feature = "selftest")]
 pub fn selftest() {
     let r = audit();
     if let Err(e) = kvm::audit_boot_identity(&LiveTables, LiveTables.pa(Table::BootL1)) {

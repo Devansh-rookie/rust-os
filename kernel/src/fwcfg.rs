@@ -48,7 +48,8 @@ struct Dma {
     address: u64,
 }
 
-fn dma_write(sel: u16, data: &[u8]) {
+/// Writes data to the fw_cfg file sel. Returns false when the device reports an error.
+fn dma_write(sel: u16, data: &[u8]) -> bool {
     let d = Dma {
         control: (((sel as u32) << 16) | 0x8 | 0x10).to_be(),
         length: (data.len() as u32).to_be(),
@@ -62,8 +63,13 @@ fn dma_write(sel: u16, data: &[u8]) {
     unsafe {
         ((BASE + 0x10) as *mut u32).write_volatile(((p >> 32) as u32).to_be());
         ((BASE + 0x14) as *mut u32).write_volatile((p as u32).to_be());
-        while (&raw const d.control).read_volatile() != 0 {
-            core::hint::spin_loop();
+        loop {
+            // the device clears control when it is done, or leaves only the error bit (bit 0) set
+            match u32::from_be((&raw const d.control).read_volatile()) {
+                0 => return true,
+                1 => return false,
+                _ => core::hint::spin_loop(),
+            }
         }
     }
 }
@@ -81,10 +87,14 @@ pub fn ramfb_init(fb_pa: u64, w: u32, h: u32) -> bool {
     cfg[16..20].copy_from_slice(&w.to_be_bytes());
     cfg[20..24].copy_from_slice(&h.to_be_bytes());
     cfg[24..28].copy_from_slice(&(w * 4).to_be_bytes());
-    dma_write(sel, &cfg);
+    if !dma_write(sel, &cfg) {
+        crate::println!("fw_cfg: the device refused the ramfb configuration (DMA error)");
+        return false;
+    }
     true
 }
 
+#[cfg(feature = "selftest")]
 /// Reads a fw_cfg file (for example one given with `-fw_cfg name=opt/...,string=...`) into `out`.
 /// Returns its length, or None when the file does not exist or does not fit.
 pub fn read_file(name: &str, out: &mut [u8]) -> Option<usize> {

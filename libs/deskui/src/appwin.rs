@@ -33,15 +33,17 @@ pub(crate) struct AppState {
     next_id: u32,
 }
 
-fn untitled(home: &str) -> String {
-    apps::files::join(home, "untitled.txt")
+fn untitled(home: &str) -> Editor {
+    let mut e = Editor::untitled(&apps::files::join(home, "untitled.txt"));
+    e.set_home(home);
+    e
 }
 
 impl AppState {
     pub fn new(home: &str, settings: Settings) -> AppState {
         AppState {
             calc: Calculator::new(),
-            editor: Editor::new(&untitled(home)),
+            editor: untitled(home),
             files: Files::new(home),
             settings,
             out: Vec::new(),
@@ -709,7 +711,15 @@ impl Desk {
     /// A user signed in: the applications start fresh in their home directory.
     pub fn session_started(&mut self, home: &str) {
         let s = self.apps.settings;
+        // request numbers go on counting, so a late answer to the old session matches nothing
+        let next_id = self.apps.next_id;
         self.apps = AppState::new(home, s);
+        self.apps.next_id = next_id;
+        if let Some(mut editor) = self.take_kept_editor() {
+            editor.set_home(home);
+            self.apps.editor = editor;
+            self.open(Kind::Editor);
+        }
     }
 
     /// Called when the Files window opens: read the folder again.

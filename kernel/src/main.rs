@@ -1,4 +1,7 @@
 //! Ferrite kernel. M3: traps, GICv3 + 100 Hz timer interrupt, wfi idle; plus the desktop and shell.
+//!
+//! A kernel built with the `selftest` feature runs the boot tests of `selftest.rs` on its way up; one
+//! built without it (the product) goes straight to the desktop or the console login.
 #![no_std]
 #![no_main]
 
@@ -8,6 +11,7 @@ mod boot;
 mod console;
 mod cpu;
 mod deskd;
+#[cfg(feature = "selftest")]
 mod deskd_selftest;
 mod desktop;
 mod display;
@@ -19,12 +23,15 @@ mod input;
 mod ipc;
 mod irq;
 mod mm;
+#[cfg(feature = "selftest")]
 mod negtest;
 mod netdev;
 mod pipe;
 mod power;
 mod proc;
 mod sched;
+#[cfg(feature = "selftest")]
+mod selftest;
 mod semihosting;
 mod sys;
 mod syscall;
@@ -53,6 +60,9 @@ impl IrqSafeHeap {
     }
     pub fn used(&self) -> usize {
         sched::without_irq(|| self.0.lock().used())
+    }
+    pub fn free(&self) -> usize {
+        sched::without_irq(|| self.0.lock().free())
     }
 }
 
@@ -86,53 +96,30 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     println!("  current EL = {}", boot::current_el());
     sys::probe_dtb(dtb); // before mm::init: the heap will cover the blob
     mm::init();
-    selftest();
-    mm::mmu::selftest();
+    #[cfg(feature = "selftest")]
+    selftest::memory();
     irq::init();
     sched::init();
     console::init_rx();
     irq::enable();
     cpu::start_secondaries();
-    irq_selftest();
-    sched_selftest();
-    smp_selftest();
-    mm::kstack::selftest();
+    #[cfg(feature = "selftest")]
+    selftest::scheduling();
     // before the user-mode tests: the login scenario's file service keeps its files on this disk
-    if let Some(dev) = virtio_blk::selftest() {
+    #[cfg(feature = "selftest")]
+    let disk = selftest::disk();
+    #[cfg(not(feature = "selftest"))]
+    let disk = virtio_blk::probe();
+    if let Some(dev) = disk {
         virtio_blk::install(dev);
     }
-    if sys::persist_check() {
-        // second boot of the persistence test: only the login scenario runs, on the files the
-        // first boot left on the disk
-        login_selftest();
-        println!("selftest: persistence OK (the second boot found the first boot's files)");
-        virtio_blk::shutdown_flush();
-        semihosting::exit(0)
-    }
-    user_selftest();
-    negtest::run();
+    #[cfg(feature = "selftest")]
+    selftest::user_mode();
     entropy::init();
-    netdev::selftest();
-
-    #[cfg(feature = "fault-test")]
-    {
-        println!("fault-test: writing to read-only kernel text...");
-        // SAFETY: intentionally violates W^X to verify the MMU raises a permission fault.
-        unsafe { (mm::mmu::rodata_start() as *mut u8).write_volatile(0) };
-        println!("fault-test: NOT PROTECTED");
-    }
-
-    if let Some(what) = sys::power_test() {
-        // the firmware ends the boot here: QEMU stops (off) or, with -no-reboot, stops on the reset;
-        // scripts/power-tests.sh checks which one it saw. Coming back means PSCI did not work.
-        println!("power-test: asking the firmware to {what:?}");
-        let e = match what {
-            fdt::PowerTest::Off => power::power_off(),
-            fdt::PowerTest::Reset => power::restart(),
-        };
-        println!("power-test: FAILED, the call returned: {e}");
-        semihosting::exit(1)
-    }
+    #[cfg(feature = "selftest")]
+    selftest::network();
+    #[cfg(not(feature = "selftest"))]
+    netdev::init("net: no virtio-net device attached");
 
     if sys::login() {
         // the interactive login owns the serial console until the machine is stopped
@@ -143,6 +130,12 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
+        if sys::login() {
+            // the login on the serial console is the session: stay up, asleep, until the machine is stopped
+            loop {
+                sched::sleep_ms(1000);
+            }
+        }
         virtio_blk::shutdown_flush();
         semihosting::exit(0)
     };
@@ -170,475 +163,13 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         if !damaged.is_empty() {
             disp.present(&canvas, &damaged);
         }
-        // sleep until the next timer tick (10 ms) or input interrupt
-        irq::wait();
+        // block until the next timer tick (10 ms; input is polled), leaving the CPU to other
+        // threads: waiting in wfi would keep this System thread runnable
+        sched::without_irq(|| {
+            sched::set_blocked(Some(irq::ticks() + 1));
+            sched::block();
+        });
     }
-}
-
-fn irq_selftest() {
-    let start = irq::ticks();
-    let t0 = desktop::uptime_ms();
-    while irq::ticks() < start + 10 {
-        irq::wait();
-        if desktop::uptime_ms() > t0 + 2000 {
-            panic!("timer interrupts are not firing");
-        }
-    }
-    println!(
-        "selftest: timer IRQ OK ({} ticks in {} ms)",
-        irq::ticks() - start,
-        desktop::uptime_ms() - t0
-    );
-}
-
-static COUNTERS: [core::sync::atomic::AtomicU64; 3] = [
-    core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
-];
-
-static STOP_SPINNERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn spinner(i: usize) {
-    // never yields: only preemption can let the other threads run; ends when told to
-    while !STOP_SPINNERS.load(core::sync::atomic::Ordering::Relaxed) {
-        COUNTERS[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-extern "C" fn sleeper(i: usize) {
-    for _ in 0..5 {
-        COUNTERS[i].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        sched::sleep_ms(20);
-    }
-}
-
-fn sched_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    let workers = [
-        sched::spawn("spin-a", spinner, 0).expect("spawn"),
-        sched::spawn("spin-b", spinner, 1).expect("spawn"),
-        sched::spawn("sleeper", sleeper, 2).expect("spawn"),
-    ];
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000 {
-        irq::wait();
-        if COUNTERS[0].load(Relaxed) > 0
-            && COUNTERS[1].load(Relaxed) > 0
-            && COUNTERS[2].load(Relaxed) >= 5
-        {
-            break;
-        }
-    }
-    let c: alloc::vec::Vec<u64> = COUNTERS.iter().map(|x| x.load(Relaxed)).collect();
-    assert!(
-        c[0] > 0 && c[1] > 0 && c[2] >= 5,
-        "scheduler did not run all threads: {c:?}"
-    );
-    STOP_SPINNERS.store(true, Relaxed);
-    // Wait (bounded) until the workers are gone and reaped: with several CPUs a thread reaped in the
-    // middle of a later self-test (kernel stack slots, frame counts) would change what it counts.
-    for id in workers {
-        wait_gone(id);
-    }
-    println!("selftest: scheduler OK (3 threads preempted; work counters {c:?})");
-}
-
-/// Worker of the SMP self-test: spins, recording which CPUs it has been scheduled on.
-extern "C" fn cpu_spinner(_: usize) {
-    use core::sync::atomic::Ordering::Relaxed;
-    while !SMP_STOP.load(Relaxed) {
-        SEEN_CPUS.fetch_or(1 << cpu::cpu_id(), Relaxed);
-        core::hint::spin_loop();
-    }
-}
-
-static SEEN_CPUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static SMP_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Every online CPU must take timer interrupts and run real (non-idle) threads, and the threads must be
-/// able to run on any of them. One spinner per CPU plus the boot thread keeps all CPUs busy; the test
-/// waits (bounded) until every CPU has been seen running a spinner, and checks the per-CPU counters.
-fn smp_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    let n = cpu::online_count();
-    assert_eq!(n, cpu::configured(), "not every configured CPU is online");
-    let all: u64 = (1u64 << n) - 1;
-    let workers: alloc::vec::Vec<u32> = (0..n + 1)
-        .map(|_| sched::spawn("cpu-spin", cpu_spinner, 0).expect("spawn cpu-spin"))
-        .collect();
-    let t0 = desktop::uptime_ms();
-    while SEEN_CPUS.load(Relaxed) & all != all {
-        irq::wait();
-        assert!(
-            desktop::uptime_ms() < t0 + 5000,
-            "threads never ran on every CPU: seen mask {:#x}, wanted {all:#x}",
-            SEEN_CPUS.load(Relaxed)
-        );
-    }
-    SMP_STOP.store(true, Relaxed);
-    // the spinners must be gone and reaped before the next self-test counts kernel stack slots
-    for id in workers {
-        wait_gone(id);
-    }
-    // the timer ticks on every CPU (a CPU whose timer is dead would never preempt)
-    for c in 0..n {
-        assert!(irq::cpu_ticks(c) > 0, "CPU {c} takes no timer interrupts");
-    }
-    let busy: alloc::vec::Vec<u64> = (0..n).map(sched::busy_ticks).collect();
-    let ipis: alloc::vec::Vec<u64> = (0..n).map(irq::cpu_ipis).collect();
-    println!(
-        "selftest: smp OK ({n} CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU {busy:?}, reschedule IPIs per CPU {ipis:?})"
-    );
-}
-
-fn user_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    let frames = mm::frame::free_count();
-    for p in ["asm-hello", "badread", "badwrite", "hello", "ptrcheck"] {
-        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
-    }
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000
-        && (syscall::EXITS_OK.load(Relaxed) < 3 || syscall::USER_FAULTS.load(Relaxed) < 2)
-    {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        3,
-        "a user program did not exit cleanly"
-    );
-    assert_eq!(
-        syscall::USER_FAULTS.load(Relaxed),
-        2,
-        "bad programs were not faulted"
-    );
-    // let the scheduler reap the finished processes, then check their frames were returned
-    settle();
-    // init -> echo-server + echo-client: capabilities, rendezvous IPC and shared memory
-    proc::spawn_demo("ipc-demo").unwrap_or_else(|e| panic!("spawn ipc-demo: {e}"));
-    let t1 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t1 + 3000 && syscall::EXITS_OK.load(Relaxed) < 6 {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        6,
-        "ipc-demo/echo-server/echo-client did not all succeed"
-    );
-    settle();
-    ipc_selftest();
-    kill_selftest();
-    sandbox_selftest();
-    settle();
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "address space frames leaked"
-    );
-    assert_eq!(
-        ipc::live_objects(),
-        (0, 0),
-        "endpoints or shared memory leaked"
-    );
-    assert_eq!(pipe::live(), 0, "pipes leaked");
-    proc::assert_utilities();
-    assert_eq!(netdev::live_sockets(), 0, "socket capabilities leaked");
-    println!(
-        "selftest: user mode OK (EL0 syscalls, isolation, fault kill, IPC, capabilities, shared memory, no leaks)"
-    );
-}
-
-/// Waits until every finished or killed process has been torn down and its memory returned. This is a
-/// condition, not a delay: it returns the moment [sched::pending_teardown] is zero and panics if that
-/// does not happen within the bound.
-fn settle() {
-    let t0 = desktop::uptime_ms();
-    while sched::pending_teardown() != 0 {
-        assert!(
-            desktop::uptime_ms() < t0 + 3000,
-            "{} processes were not torn down",
-            sched::pending_teardown()
-        );
-        sched::yield_now();
-        irq::wait();
-    }
-}
-
-/// A kill takes effect by the next timer tick, however many other processes are runnable: killed
-/// processes are scheduled before all others and their memory is back by then.
-fn kill_selftest() {
-    const SPINNERS: usize = 30;
-    const VICTIMS: usize = 2;
-    settle();
-    let frames = mm::frame::free_count();
-    let ids: alloc::vec::Vec<u32> = (0..SPINNERS)
-        .map(|_| proc::spawn_demo("spin").unwrap_or_else(|e| panic!("spawn spin: {e}")))
-        .collect();
-    // let them all run, so the kill finds them preempted at EL0 and not before their first instruction
-    let t0 = irq::ticks();
-    while irq::ticks() < t0 + SPINNERS as u64 + 2 {
-        irq::wait();
-    }
-    let t1 = irq::ticks();
-    for &id in &ids[SPINNERS - VICTIMS..] {
-        assert!(sched::kill(id), "kill of spinner {id} refused");
-    }
-    // the first time this thread runs again after a timer tick, the victims must be gone: they are
-    // scheduled before every other runnable process, so their number does not matter
-    while irq::ticks() == t1 {
-        irq::wait();
-    }
-    assert_eq!(
-        sched::pending_teardown(),
-        0,
-        "killed processes still alive after the first tick with {SPINNERS} runnable processes"
-    );
-    let last = sched::LAST_EXIT_TICK.load(core::sync::atomic::Ordering::Relaxed);
-    assert!(
-        (t1..=t1 + 1).contains(&last),
-        "the last victim exited at tick {last}, the kill was at tick {t1}"
-    );
-    for &id in &ids[SPINNERS - VICTIMS..] {
-        assert!(
-            sched::snapshot()
-                .iter()
-                .all(|t| t.0 != id || t.2 == sched::State::Dead),
-            "killed process {id} is still alive"
-        );
-    }
-    for &id in &ids[..SPINNERS - VICTIMS] {
-        assert!(sched::kill(id), "kill of spinner {id} refused");
-    }
-    settle();
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "killed processes leaked frames"
-    );
-    println!(
-        "selftest: kill OK ({VICTIMS} of {SPINNERS} runnable processes gone by the next tick, frames returned)"
-    );
-}
-
-/// The spawn policy against an unprivileged attacker: the probe checks the exact errors itself; the
-/// kernel's counters confirm what it refused and why, and that nothing is left over.
-fn sandbox_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    settle();
-    let frames = mm::frame::free_count();
-    let denied = |i: usize| syscall::SPAWN_DENIALS[i].load(Relaxed);
-    let before = [
-        denied(0),
-        denied(1),
-        denied(2),
-        denied(3),
-        denied(4),
-        denied(5),
-    ];
-    let quota0 = syscall::QUOTA_DENIALS.load(Relaxed);
-    let ok0 = syscall::EXITS_OK.load(Relaxed);
-    proc::spawn_demo("sandbox-probe").unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
-    let t0 = desktop::uptime_ms();
-    // sandbox-probe (system), its unprivileged copy, hello, the process started as a user and its
-    // child, and the no-network probe and its child exit with status 0; the bomb's children are killed
-    const FINISHERS: u32 = 7;
-    while desktop::uptime_ms() < t0 + 20_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok0 + FINISHERS,
-        "the sandbox probe did not finish"
-    );
-    settle();
-    let d = |i: usize| denied(i) - before[i];
-    // 5 system programs, each twice (plain and with arguments), plus one asked for as a user; one
-    // refusal ends the bomb; the dive chain ends with one depth refusal
-    assert_eq!(
-        d(0),
-        2 * sandbox::SYSTEM_PROGRAMS.len() as u32 + 1,
-        "system program refusals"
-    );
-    assert_eq!(d(1), 1, "depth refusals");
-    assert_eq!(d(2), 1, "job limit refusals");
-    assert_eq!(d(3), 0, "reserve refusals");
-    assert_eq!(
-        d(4),
-        4,
-        "refusals of a uid change by an unprivileged process"
-    );
-    assert_eq!(d(5), 1, "refusals of a uid that is no account");
-    assert_eq!(
-        syscall::QUOTA_DENIALS.load(Relaxed) - quota0,
-        1,
-        "the user's memory bomb ends with exactly one quota refusal"
-    );
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "the sandbox probe leaked frames"
-    );
-    println!(
-        "selftest: sandbox OK (system programs refused, spawn bomb and spawn chain stopped, uid changes only by a system process, memory bomb stopped by the job quota, no leaks)"
-    );
-}
-
-/// Waits (bounded) until a thread named name is in the given state.
-fn wait_state(name: &str, state: sched::State) -> u32 {
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000 {
-        if let Some((id, ..)) = sched::snapshot()
-            .into_iter()
-            .find(|(_, n, s, _)| n == name && *s == state)
-        {
-            return id;
-        }
-        irq::wait();
-    }
-    panic!("{name} never reached {state:?}");
-}
-
-fn wait_gone(id: u32) {
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000 {
-        if !sched::snapshot().iter().any(|t| t.0 == id) {
-            return;
-        }
-        sched::yield_now();
-        irq::wait();
-    }
-    panic!("thread {id} was not torn down after kill");
-}
-
-/// The text login, driven through the console by whoever started QEMU (scripts/ktest.sh feeds the
-/// serial input). It reads the console, so it only runs when asked to with `ferrite.login-test=1`.
-fn login_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    if !sys::login_test() {
-        println!("selftest: login SKIPPED: boot argument ferrite.login-test=1 not given");
-        return;
-    }
-    let ok0 = syscall::EXITS_OK.load(Relaxed);
-    proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
-    let t0 = desktop::uptime_ms();
-    // installer + login + sh + the sandboxed application and the program it starts + login-demo
-    // exit 0 (authd and vfsd are killed). On the second boot of the persistence test the sandbox
-    // escape test is skipped (an earlier boot of the disk ran it), so those two do not run.
-    let finishers: u32 = if sys::persist_check() { 4 } else { 6 };
-    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok0 + finishers,
-        "the login scenario did not finish"
-    );
-    // killed services are torn down by the scheduler shortly after: wait for that (a condition, not a
-    // number of ticks) before the frame accounting at the end of the user-mode selftest
-    settle();
-    println!(
-        "selftest: login OK (installer, authd, login, sh, console input, credentials at the file service)"
-    );
-}
-
-/// Stress, capability-table limits, and kills of processes blocked inside IPC.
-fn ipc_selftest() {
-    use core::sync::atomic::Ordering::Relaxed;
-    let ok0 = syscall::EXITS_OK.load(Relaxed);
-    for p in [
-        "capfill",
-        "stress",
-        "timeouts",
-        "vfs-demo",
-        "contest",
-        "args-demo",
-    ] {
-        proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
-    }
-    let t0 = desktop::uptime_ms();
-    // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
-    // + contest (1) + args-demo (1) + its 7 argcheck children
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 19 {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok0 + 19,
-        "capfill/stress did not all succeed"
-    );
-    // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script
-    // runs exit with status 0 (vfsd is killed)
-    let ok_sh = syscall::EXITS_OK.load(Relaxed);
-    proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
-    let t_sh = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_sh + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok_sh + 3,
-        "the shell session did not finish"
-    );
-    login_selftest();
-    deskd_selftest::run();
-    settle();
-    // headless compositor: renders the wm demo scene into a heap framebuffer and checks its checksum
-    let ok_wm = syscall::EXITS_OK.load(Relaxed);
-    proc::spawn_demo("wmdemo").unwrap_or_else(|e| panic!("spawn wmdemo: {e}"));
-    let t_wm = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_wm + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_wm + 1 {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok_wm + 1,
-        "wmdemo did not exit with status 0"
-    );
-    // kill a receiver and a sender (carrying a shared-memory capability) while they are blocked
-    for (name, what) in [
-        ("blocker-recv", "receiver"),
-        ("blocker-send", "sender"),
-        ("blocker-console", "console reader"),
-    ] {
-        let pid = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
-        let id = wait_state(name, sched::State::Blocked);
-        assert_eq!(id, pid, "wrong thread for {what}");
-        assert!(sched::kill(id), "kill refused for blocked {what}");
-        wait_gone(id);
-    }
-    // init supervises crasher (restarted 3 times, then given up), capfill and hello
-    proc::spawn_demo("init").unwrap_or_else(|e| panic!("spawn init: {e}"));
-    let ok1 = syscall::EXITS_OK.load(Relaxed);
-    let t1 = desktop::uptime_ms();
-    // init + capfill + hello exit with status 0
-    while desktop::uptime_ms() < t1 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok1 + 3 {
-        irq::wait();
-    }
-    assert_eq!(
-        syscall::EXITS_OK.load(Relaxed),
-        ok1 + 3,
-        "init did not settle its services"
-    );
-    assert!(!sched::kill(0), "kmain must not be killable");
-    println!("selftest: ipc OK (stress, cap table limits, kill while blocked in recv and send)");
-}
-
-fn selftest() {
-    use mm::frame;
-    let before = frame::free_count();
-    let a = frame::alloc().expect("alloc");
-    let b = frame::alloc_contig(4).expect("alloc4");
-    assert!(a != b && a.is_multiple_of(4096));
-    frame::free(a);
-    for i in 0..4 {
-        frame::free(b + i * 4096);
-    }
-    assert_eq!(before, frame::free_count());
-    let v: alloc::vec::Vec<u64> = (0..1000).collect();
-    assert_eq!(v.iter().sum::<u64>(), 499500);
-    println!("selftest: frame allocator + heap OK");
 }
 
 #[panic_handler]

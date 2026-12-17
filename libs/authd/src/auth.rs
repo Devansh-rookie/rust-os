@@ -324,6 +324,70 @@ mod tests {
     }
 
     #[test]
+    fn a_full_table_does_not_give_unlimited_guesses() {
+        let mut a = auth();
+        let mut s = scratch(&a);
+        for i in 0..8 {
+            let n = format!("u{i}");
+            for _ in 0..4 {
+                let _ = a.authenticate(&n, b"x", 0, &mut s);
+            }
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                a.authenticate("root", b"guess", 0, &mut s),
+                Err(AuthError::Busy)
+            );
+        }
+        // not checked at all any more, the right password included
+        for pw in [&b"guess"[..], b"toor"] {
+            assert!(matches!(
+                a.authenticate("root", pw, 0, &mut s),
+                Err(AuthError::Locked { .. })
+            ));
+        }
+        // once the locks have run out so has this one
+        assert!(a.authenticate("root", b"toor", 1000, &mut s).is_ok());
+    }
+
+    #[test]
+    fn flooding_answers_the_same_for_a_real_and_a_made_up_name() {
+        let run = |name: &str| {
+            let mut a = auth();
+            let mut s = scratch(&a);
+            let mut replies = Vec::new();
+            let mut now = 0;
+            for _ in 0..3 {
+                replies.push(a.authenticate(name, b"bad", now, &mut s));
+            }
+            for i in 0..40 {
+                let n = format!("flood{i}");
+                replies.push(a.authenticate(&n, b"bad", now, &mut s));
+            }
+            for _ in 0..3 {
+                replies.push(a.authenticate(name, b"bad", now, &mut s));
+            }
+            now += 1_000_000;
+            for i in 0..12 {
+                let n = format!("locked{i}");
+                for _ in 0..5 {
+                    replies.push(a.authenticate(&n, b"bad", now, &mut s));
+                }
+            }
+            for _ in 0..6 {
+                replies.push(a.authenticate(name, b"bad", now, &mut s));
+            }
+            replies
+        };
+        let real = run("alice");
+        assert_eq!(real, run("ghost"));
+        assert!(
+            matches!(real[44], Err(AuthError::Locked { .. })),
+            "the failures from before the flood still count"
+        );
+    }
+
+    #[test]
     fn small_scratch_is_reported_not_counted_as_a_failed_login() {
         let mut a = auth();
         let mut tiny = vec![ZERO_BLOCK; 2];

@@ -18,7 +18,13 @@ pub trait Streams {
 enum Input<F> {
     Stream,
     Null,
-    File { f: F, off: u64 },
+    /// `end` is the size the file had when it was opened; nothing past it is read, so output
+    /// appended to the same file is not read back.
+    File {
+        f: F,
+        off: u64,
+        end: u64,
+    },
 }
 
 enum Output<F> {
@@ -56,12 +62,22 @@ impl<'a, S: Sys> Stdio<'a, S> {
         let input = match &stage.stdin {
             In::Cap => Input::Stream,
             In::Null => Input::Null,
-            In::File(p) => Input::File {
-                f: sys
+            In::File(p) => {
+                let f = sys
                     .open(p, O_READ)
-                    .map_err(|e| format!("{who}: {p}: {}", errmsg(e)))?,
-                off: 0,
-            },
+                    .map_err(|e| format!("{who}: {p}: {}", errmsg(e)))?;
+                match sys.stat(p) {
+                    Ok(st) => Input::File {
+                        f,
+                        off: 0,
+                        end: st.size,
+                    },
+                    Err(e) => {
+                        let _ = sys.close(f);
+                        return Err(format!("{who}: {p}: {}", errmsg(e)));
+                    }
+                }
+            }
         };
         let output = match &stage.stdout {
             Out::Cap => Output::Stream,
@@ -103,8 +119,12 @@ impl<'a, S: Sys> Stdio<'a, S> {
         match &mut self.input {
             Input::Stream => self.streams.read_in(buf),
             Input::Null => Ok(0),
-            Input::File { f, off } => {
-                let n = sys.read(f, *off, buf)?;
+            Input::File { f, off, end } => {
+                let want = usize::try_from(*end - *off).map_or(buf.len(), |l| l.min(buf.len()));
+                if want == 0 {
+                    return Ok(0);
+                }
+                let n = sys.read(f, *off, &mut buf[..want])?;
                 *off += n as u64;
                 Ok(n)
             }

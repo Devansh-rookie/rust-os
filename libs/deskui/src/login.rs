@@ -1,8 +1,44 @@
 //! The login and lock screens' state: which fields hold what, the message, a sign-in attempt in
-//! flight. Pure data and rules; authentication itself happens in `Desk` against `authd`.
+//! flight. Pure data and rules; authentication itself happens in `Desk` against `authd`, or in the
+//! desktop's owner.
 use alloc::{format, string::String, vec::Vec};
 use authd::auth::AuthError;
+use authd::firstboot::{ACCOUNT, MIN_PASSWORD};
 use authd::userdb::MAX_NAME_LEN;
+
+/// A password on its way to whoever checks it: not printed by Debug, overwritten when dropped.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub fn new(bytes: Vec<u8>) -> Secret {
+        Secret(bytes)
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        core::hint::black_box(&self.0);
+    }
+}
+
+/// What an attempt that was handed to the desktop's owner is waiting to hear about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Asked {
+    SignIn,
+    Setup,
+}
 
 /// Longest password accepted from the keyboard (bytes).
 pub const MAX_PASSWORD: usize = 128;
@@ -18,6 +54,8 @@ pub enum Field {
 pub enum Notice {
     /// Nothing was typed in the user name field.
     EmptyName,
+    /// "Log out" was pressed on the lock screen with the password field empty.
+    PasswordNeeded,
     /// Wrong name or password (the two are not told apart).
     Denied,
     /// Too many recent failures for this name; the lock ends at this uptime (ms).
@@ -33,6 +71,28 @@ pub enum Notice {
     BadAccount,
     /// There is no account database to check against.
     NoAccounts,
+    /// The login service could not be asked, or did not finish.
+    Unavailable,
+    /// The first password as typed is shorter than the system accepts.
+    TooShort,
+    /// The first password was typed differently the second time.
+    Mismatch,
+    /// The machine has no random number source, so a first password cannot be stored.
+    NoEntropy,
+    /// The first password could not be stored.
+    NotStored,
+    /// Some account has a password already, so there is no first one to set.
+    AlreadySet,
+    /// The first password is set. Not an error.
+    PasswordSet,
+    /// The disk with the accounts cannot be used, so nobody can sign in.
+    DiskUnusable,
+    /// The sign-in of this boot is the one on the serial console.
+    ConsoleLogin,
+    /// The session service ended and is being started again.
+    Restarting,
+    /// The session service ended and is not coming back in this boot.
+    ServiceLost,
 }
 
 impl Notice {
@@ -54,6 +114,7 @@ impl Notice {
     pub fn text(&self, now_ms: u64) -> String {
         match *self {
             Notice::EmptyName => "Enter a user name".into(),
+            Notice::PasswordNeeded => "Enter your password to log out".into(),
             Notice::Denied => "Incorrect user name or password".into(),
             Notice::Locked { until_ms } => {
                 let left = until_ms.saturating_sub(now_ms).div_ceil(1000);
@@ -68,6 +129,17 @@ impl Notice {
             Notice::Misconfigured => "Sign-in is misconfigured (authd scratch memory)".into(),
             Notice::BadAccount => "This account cannot sign in (too many groups)".into(),
             Notice::NoAccounts => "No accounts are available".into(),
+            Notice::Unavailable => "The login service is not available".into(),
+            Notice::TooShort => format!("Use at least {MIN_PASSWORD} characters"),
+            Notice::Mismatch => "The passwords do not match. Choose one again".into(),
+            Notice::NoEntropy => "No random number source: cannot store a password".into(),
+            Notice::NotStored => "The password could not be stored".into(),
+            Notice::AlreadySet => "A password is already set. Sign in with it".into(),
+            Notice::PasswordSet => "Password set. Sign in as root".into(),
+            Notice::DiskUnusable => "The disk cannot be used. Sign-in is disabled".into(),
+            Notice::ConsoleLogin => "Sign in on the serial console".into(),
+            Notice::Restarting => "The session service stopped. Starting it again".into(),
+            Notice::ServiceLost => "The session service stopped. Restart the computer".into(),
         }
     }
 
@@ -97,6 +169,16 @@ pub struct Login {
     pub focus: Field,
     pub notice: Option<Notice>,
     pub pending: Option<Pending>,
+    /// The attempt on the lock screen is for logging out, not for unlocking.
+    pub(crate) logging_out: bool,
+    /// The pending attempt is with the desktop's owner.
+    pub(crate) awaiting: Option<Asked>,
+    /// No account has a password yet: the form chooses the first one.
+    setup: bool,
+    /// The first password as typed once, waiting to be typed again.
+    first: Option<Secret>,
+    /// Nobody can sign in on this screen, for this reason: the form takes nothing.
+    pub(crate) closed: Option<Notice>,
 }
 
 impl Login {
@@ -109,7 +191,54 @@ impl Login {
             focus: Field::Password,
             notice: None,
             pending: None,
+            logging_out: false,
+            awaiting: None,
+            setup: false,
+            first: None,
+            closed: None,
         }
+    }
+
+    /// Whether the form is for choosing the system's first password.
+    pub fn setup(&self) -> bool {
+        self.setup
+    }
+
+    /// Whether the first password has been typed once and is wanted again.
+    pub fn confirming(&self) -> bool {
+        self.first.is_some()
+    }
+
+    /// Replaces the accounts offered. A name somebody is typing is left alone.
+    pub(crate) fn set_accounts(&mut self, users: Vec<String>, setup: bool) {
+        self.users = users;
+        if setup {
+            self.name = ACCOUNT.into();
+        } else {
+            self.first = None;
+            if self.selected().is_none() && (self.name.is_empty() || self.setup) {
+                self.name = self.users.first().cloned().unwrap_or_default();
+            }
+        }
+        self.setup = setup;
+    }
+
+    /// Takes what was typed as one of the two entries of the first password. Returns the password
+    /// once both entries are in and equal; otherwise the form says what it wants next.
+    pub(crate) fn chosen(&mut self) -> Option<Vec<u8>> {
+        let mut typed = self.take_password();
+        self.notice = None;
+        match self.first.take() {
+            None if typed.len() < MIN_PASSWORD => self.notice = Some(Notice::TooShort),
+            None => {
+                self.first = Some(Secret::new(typed));
+                return None;
+            }
+            Some(first) if first.expose() == typed => return Some(typed),
+            Some(_) => self.notice = Some(Notice::Mismatch),
+        }
+        typed.fill(0);
+        None
     }
 
     pub fn password_len(&self) -> usize {
@@ -217,9 +346,16 @@ impl Login {
             p.password.fill(0);
         }
         self.pending = None;
-        self.notice = None;
+        self.awaiting = None;
+        self.first = None;
+        self.logging_out = false;
+        self.notice = self.closed;
         self.focus = Field::Password;
-        self.name = self.users.first().cloned().unwrap_or_default();
+        self.name = if self.setup {
+            ACCOUNT.into()
+        } else {
+            self.users.first().cloned().unwrap_or_default()
+        };
     }
 }
 

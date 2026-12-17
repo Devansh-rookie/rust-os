@@ -10,12 +10,15 @@
 #![allow(clippy::result_large_err)]
 
 extern crate alloc;
+use alloc::string::String;
 use alloc::vec;
 use fsproto::wire::*;
 use perm::{Access, Cred};
 use vfs::{Errno, Ino, Kind, Vfs};
 
+mod outbox;
 mod policy;
+pub use outbox::{Outbox, Sent};
 pub use policy::{APP_ID_MIN, BindPolicy, Confine};
 
 pub const MAX_SESSIONS: usize = 16;
@@ -73,6 +76,17 @@ struct Session {
     /// [Vfs::enter_confinement]) and never sees an absolute path.
     root: Option<Ino>,
     handles: [Option<Handle>; MAX_HANDLES],
+    /// Where this session's last ReadDir ended.
+    listing: Option<Listing>,
+}
+
+/// The entry a ReadDir answered with. While no directory entry has changed since, the next index
+/// is the name after it, so listing a directory does not walk it from the start for every entry.
+struct Listing {
+    dir: Ino,
+    index: u32,
+    name: String,
+    name_changes: u64,
 }
 
 pub struct Server {
@@ -85,6 +99,8 @@ pub struct Server {
     /// (delegated badge, the badge that delegated it)
     delegated: alloc::vec::Vec<(u64, u64)>,
     next_delegate: u64,
+    /// ReadDir requests that had to count entries from the start of their directory.
+    listing_walks: u64,
 }
 
 fn status(e: Errno) -> i32 {
@@ -117,10 +133,12 @@ fn abs(path: &str) -> Result<&str, Reply> {
 }
 
 impl Server {
-    /// capacity: byte limit of the in-memory filesystem.
+    /// capacity: byte limit of the in-memory filesystem's contents, and separately of what its
+    /// nodes and names are charged.
     pub fn new(capacity: usize) -> Server {
         let mut vfs = Vfs::new();
         vfs.capacity = capacity;
+        vfs.metadata_capacity = capacity;
         Server {
             vfs,
             sessions: [const { None }; MAX_SESSIONS],
@@ -128,7 +146,15 @@ impl Server {
             bindings: [const { None }; MAX_BINDINGS],
             delegated: alloc::vec::Vec::new(),
             next_delegate: DELEGATE_BASE,
+            listing_walks: 0,
         }
+    }
+
+    /// How many ReadDir requests had to walk their directory from its first entry. For tests of
+    /// what a listing costs.
+    #[doc(hidden)]
+    pub fn listing_walks(&self) -> u64 {
+        self.listing_walks
     }
 
     pub fn vfs(&self) -> &Vfs {
@@ -174,12 +200,13 @@ impl Server {
             cred,
             root,
             handles: [None; MAX_HANDLES],
+            listing: None,
         });
         Ok(i)
     }
 
     /// Makes a free slot unusable for new sessions. The server program calls this for a slot whose
-    /// shared-memory window cannot be mapped again (there is no unmap yet), so the next client is
+    /// shared-memory window cannot be mapped again, so the next client is
     /// never given a slot it cannot attach to. A slot with a live session cannot be retired.
     pub fn retire_slot(&mut self, slot: usize) -> Result<(), i32> {
         match self.sessions.get(slot) {
@@ -518,6 +545,59 @@ impl Server {
         if confined { Ok(path) } else { abs(path) }
     }
 
+    /// Inode numbers are handed out from one counter for the whole tree, so a confined session
+    /// that could see one (or test a guess at one) could watch what other confined sessions
+    /// create. Requests that show or compare them are not for confined sessions.
+    fn unconfined(&self, slot: usize) -> Result<(), Reply> {
+        match self.sessions.get(slot).and_then(|s| s.as_ref()) {
+            Some(s) if s.root.is_some() => Err(Reply::err(EPERM)),
+            _ => Ok(()),
+        }
+    }
+
+    /// ReplaceFrom, and with `expect` (file id, owner) ReplaceFromIf.
+    fn replace_from(
+        &mut self,
+        slot: usize,
+        from: &str,
+        to: &str,
+        expect: Option<(u64, u32)>,
+    ) -> Result<Reply, Reply> {
+        let cred = self.cred_of(slot)?;
+        // the source loses its name and gives up its contents, the target is written
+        self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+        let src = self
+            .vfs
+            .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+            .map_err(fail)?;
+        self.vfs.check_access(&cred, src, Access::R).map_err(fail)?;
+        // only a file of the caller's own: contents that somebody else can still change are not
+        // what the caller finished writing
+        if !cred.is_root() && self.vfs.node(src).map_err(fail)?.uid != cred.uid() {
+            return Err(Reply::err(EACCES));
+        }
+        let target = self
+            .vfs
+            .resolve_as(&cred, "/", self.path_arg(slot, to)?, true)
+            .map_err(fail)?;
+        let node = self.vfs.node(target).map_err(fail)?;
+        if matches!(node.kind, Kind::Dir { .. }) {
+            return Err(Reply::err(EISDIR));
+        }
+        let found = (self.vfs.file_id(target).map_err(fail)?, node.uid);
+        // before the comparison: who may not write the file learns nothing about which it is
+        self.vfs
+            .check_access(&cred, target, Access::W)
+            .map_err(fail)?;
+        if expect.is_some_and(|want| want != found) {
+            return Err(Reply::err(ESTALE));
+        }
+        self.vfs
+            .replace_from("/", self.path_arg(slot, from)?, target)
+            .map_err(fail)?;
+        Ok(Reply::new(OK, 0, 0))
+    }
+
     fn exec(&mut self, slot: usize, req: Request<'_>, buf: &mut dyn Buf) -> Result<Reply, Reply> {
         if self.sessions.get(slot).is_none_or(|s| s.is_none()) {
             return Err(Reply::err(EPROTO));
@@ -608,6 +688,40 @@ impl Server {
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, n as u64, 0))
             }
+            Request::Replace { handle, len } => {
+                let h = self.handle_of(slot, handle, O_WRITE)?;
+                let len = len as usize;
+                if len > buf.len() {
+                    return Err(Reply::err(EINVAL));
+                }
+                let mut tmp = vec![0u8; len];
+                buf.copy_out(0, &mut tmp);
+                self.vfs.replace_contents(h.ino, &tmp).map_err(fail)?;
+                Ok(Reply::new(OK, len as u64, 0))
+            }
+            Request::ReplaceFrom { from, to } => self.replace_from(slot, from, to, None),
+            Request::ReplaceFromIf { from, to, ino, uid } => {
+                self.unconfined(slot)?;
+                self.replace_from(slot, from, to, Some((ino, uid)))
+            }
+            Request::Fident { handle } => {
+                self.unconfined(slot)?;
+                let h = self.handle_of(slot, handle, 0)?;
+                let st = self.vfs.stat_ino(h.ino).map_err(fail)?;
+                let id = self.vfs.file_id(h.ino).map_err(fail)?;
+                Ok(Reply::new(OK, id, st.uid as u64))
+            }
+            Request::Ident { path } => {
+                self.unconfined(slot)?;
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .map_err(fail)?;
+                let st = self.vfs.stat_ino(ino).map_err(fail)?;
+                let id = self.vfs.file_id(ino).map_err(fail)?;
+                Ok(Reply::new(OK, id, st.uid as u64))
+            }
             Request::Truncate { handle, len } => {
                 let h = self.handle_of(slot, handle, O_WRITE)?;
                 let len = usize::try_from(len).map_err(|_| Reply::err(EINVAL))?;
@@ -629,12 +743,9 @@ impl Server {
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
-                let ino = self
-                    .vfs
-                    .mkdir("/", self.path_arg(slot, path)?, 0o755)
-                    .map_err(fail)?;
+                let path = self.path_arg(slot, path)?;
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
+                    .mkdir_owned("/", path, 0o755, cred.uid(), cred.gid())
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
@@ -654,11 +765,12 @@ impl Server {
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Rename { from, to } => {
+            Request::Rename { from, to } | Request::RenameNew { from, to } => {
                 let cred = self.cred_of(slot)?;
-                let (from_parent, _) =
+                let (from_parent, from_name) =
                     self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
-                let (to_parent, _) = self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
+                let (to_parent, to_name) =
+                    self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
                 if from_parent != to_parent {
                     // moving a directory to another parent rewrites its ".." entry: needs write on it
                     let src = self
@@ -669,6 +781,17 @@ impl Server {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
                     }
                 }
+                // nothing else runs between this and the rename, so the name is still free then
+                if matches!(req, Request::RenameNew { .. })
+                    && self
+                        .vfs
+                        .entry_ino(to_parent, &to_name)
+                        .map_err(fail)?
+                        .is_some()
+                {
+                    return Err(Reply::err(EEXIST));
+                }
+                self.check_rename_depth((from_parent, &from_name), (to_parent, &to_name))?;
                 self.vfs
                     .rename("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
                     .map_err(fail)?;
@@ -681,19 +804,78 @@ impl Server {
                     .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
-                let entries = self.vfs.readdir(ino).map_err(fail)?;
-                let mut names = entries
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .filter(|n| *n != "." && *n != "..");
-                match names.nth(index as usize) {
-                    Some(n) => Reply::new(OK, 0, 0)
-                        .with_name(n)
-                        .map_err(|_| Reply::err(ENAMETOOLONG)),
-                    None => Ok(Reply::err(END)),
-                }
+                self.read_dir(slot, ino, index)
             }
         }
+    }
+
+    /// The index-th name in directory `dir`: found from the session's previous answer when this
+    /// is the next index and no entry has changed since, by counting otherwise.
+    fn read_dir(&mut self, slot: usize, dir: Ino, index: u32) -> Result<Reply, Reply> {
+        let name_changes = self.vfs.name_changes();
+        let Some(s) = self.sessions[slot].as_mut() else {
+            return Err(Reply::err(EPROTO));
+        };
+        let last = s.listing.take();
+        let found = match &last {
+            Some(l)
+                if l.dir == dir
+                    && l.name_changes == name_changes
+                    && l.index.checked_add(1) == Some(index) =>
+            {
+                self.vfs.entry_after(dir, &l.name)
+            }
+            _ => {
+                self.listing_walks += 1;
+                self.vfs.entry_at(dir, index as usize)
+            }
+        };
+        let Some(name) = found.map_err(fail)? else {
+            return Ok(Reply::err(END));
+        };
+        s.listing = Some(Listing {
+            dir,
+            index,
+            name: String::from(name),
+            name_changes,
+        });
+        Reply::new(OK, 0, 0)
+            .with_name(name)
+            .map_err(|_| Reply::err(ENAMETOOLONG))
+    }
+
+    /// Refuses (ENAMETOOLONG) moving a directory to where something below it would have a path
+    /// longer than a request can carry, and so could no longer be named. Paths are measured as
+    /// the tree has them (no symlinks), from the confinement root for a confined session. A move
+    /// that does not make the longest path longer is always allowed.
+    fn check_rename_depth(
+        &self,
+        (from_parent, from_name): (Ino, &str),
+        (to_parent, to_name): (Ino, &str),
+    ) -> Result<(), Reply> {
+        let Ok(Some(src)) = self.vfs.entry_ino(from_parent, from_name) else {
+            return Ok(()); // the rename itself reports it
+        };
+        if !matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
+            return Ok(());
+        }
+        let below = self.vfs.longest_path_below(src).map_err(fail)?;
+        if below == 0 {
+            return Ok(());
+        }
+        let (top, lead) = match self.vfs.confinement_root() {
+            Some(root) => (root, 1), // relative paths have no leading '/'
+            None => (0, 0),
+        };
+        let at = |parent: Ino, name: &str| -> Result<usize, Reply> {
+            let dir = self.vfs.dir_path_len(parent, top).map_err(fail)?;
+            Ok(dir + 1 + name.len() + below - lead)
+        };
+        let after = at(to_parent, to_name)?;
+        if after > MAX_PATH && after > at(from_parent, from_name)? {
+            return Err(Reply::err(ENAMETOOLONG));
+        }
+        Ok(())
     }
 
     fn open(&mut self, slot: usize, flags: u32, path: &str) -> Result<Reply, Reply> {
@@ -713,11 +895,10 @@ impl Server {
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;
-                let ino = self.vfs.create_file("/", path, 0o644).map_err(fail)?;
+                let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
                 self.vfs
-                    .set_owner(ino, cred.uid(), cred.gid())
-                    .map_err(fail)?;
-                ino
+                    .create_file_owned("/", path, mode, cred.uid(), cred.gid())
+                    .map_err(fail)?
             }
             Err(e) => return Err(fail(e)),
         };

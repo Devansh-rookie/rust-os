@@ -29,11 +29,13 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// Timer interrupts CPU `cpu` has taken since it came up.
 pub fn cpu_ticks(cpu: usize) -> u64 {
     CPU_TICKS[cpu].load(Ordering::Relaxed)
 }
 
+#[cfg(feature = "selftest")]
 /// Reschedule IPIs CPU `cpu` has taken.
 pub fn cpu_ipis(cpu: usize) -> u64 {
     CPU_IPIS[cpu].load(Ordering::Relaxed)

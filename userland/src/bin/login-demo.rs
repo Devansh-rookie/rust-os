@@ -1,7 +1,7 @@
-//! Boot orchestration for the login scenario: starts the file service, the installer, authd and
-//! login, in that order, and checks the result from the outside.
+//! The console login (`ferrite.login=1`), and the boot test's login scenario: starts the file
+//! service, the installer, authd and login, in that order.
 //!
-//! Test mode (no arguments, used by the boot test): login takes one session (`--sessions 1`), and
+//! Test mode (no arguments, only in a build with the `selftest` feature): login takes one session (`--sessions 1`), and
 //! when it is done this program checks, as root, what the session left behind: the owner of the
 //! file the user created, the mode and owner of /etc/shadow, that nothing was created where the
 //! user had no right, and that the closed session's badge is refused. Exits 0 only if all hold.
@@ -10,9 +10,14 @@
 #![no_std]
 #![no_main]
 
-use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, SESSION_BADGE_BASE};
+#[cfg(feature = "selftest")]
+use authproto::SESSION_BADGE_BASE;
+use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG};
+#[cfg(feature = "selftest")]
 use fsproto::wire::*;
-use userland::fs::{Control, Fs, FsError};
+#[cfg(feature = "selftest")]
+use userland::fs::Fs;
+use userland::fs::{Control, FsError};
 use userland::*;
 
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -21,11 +26,24 @@ use core::sync::atomic::{AtomicI64, Ordering};
 /// outlive the test).
 static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
 
+/// How long the file service may take to start answering: before its first receive it mounts the
+/// disk, or formats a blank one, which takes many seconds on a slow disk.
+const VFSD_START_MS: u64 = 60_000;
+
+/// The capability for console input the kernel starts this program with. It goes to login and to
+/// nothing else.
+const CONSOLE_IN: u64 = 0;
+
 const INSTALLER_BADGE: u64 = 1;
+#[cfg(feature = "selftest")]
 const CHECKER_BADGE: u64 = 2;
+#[cfg(feature = "selftest")]
 /// The badge of the sandboxed application started after the login scenario, and its uid and root.
+#[cfg(feature = "selftest")]
 const APP_BADGE: u64 = 3;
+#[cfg(feature = "selftest")]
 const APP_UID: u32 = 10000;
+#[cfg(feature = "selftest")]
 const APP_ROOT: &str = "/apps/escape";
 
 fn fail(why: &str) -> ! {
@@ -45,6 +63,24 @@ fn check(ok: bool, why: &str) {
     }
 }
 
+/// Opens the control channel to a file service that was just started, trying again for as long as
+/// it is still getting ready.
+fn connect_control(cap: u64) -> Control {
+    let t0 = uptime_ms();
+    loop {
+        match Control::connect(cap) {
+            Ok(c) => return c,
+            Err(FsError(e)) if i64::from(e) == ETIMEDOUT && uptime_ms() < t0 + VFSD_START_MS => {
+                // a service that has given up (an unusable disk) will never answer
+                if wait_timeout(0).0 >= 0 {
+                    fail("the file service exited");
+                }
+            }
+            Err(_) => fail("cannot reach the file service control channel"),
+        }
+    }
+}
+
 /// Waits for one particular child; any other child that exits first is a failure of the setup.
 fn wait_for(pid: i64, what: &str) -> i64 {
     let (p, code) = wait();
@@ -60,6 +96,7 @@ fn wait_for(pid: i64, what: &str) -> i64 {
     fail("a service died")
 }
 
+#[cfg(feature = "selftest")]
 /// Makes the sandboxed application's private directory (uid 10000), a canary that must never be
 /// readable, changed or removed by the app, and the app's confined session; returns the capability.
 ///
@@ -107,6 +144,41 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
     Some(cap as u64)
 }
 
+#[cfg(feature = "selftest")]
+/// The program the console session runs from the filesystem (see userland/diskprog).
+static DISKPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
+
+#[cfg(feature = "selftest")]
+/// Stores what the boot test's console session runs with `run PATH`: an executable, the same bytes
+/// without an execute bit, and an executable file that is not a program. Files that an earlier boot
+/// of the disk left are kept.
+fn stage_programs(fs: &Fs) {
+    match fs.mkdir("/bin") {
+        Ok(()) => {}
+        Err(FsError(EEXIST)) => return,
+        Err(_) => fail("cannot make /bin"),
+    }
+    for (path, bytes, mode) in [
+        ("/bin/diskprog", DISKPROG, 0o755),
+        ("/bin/noexec", DISKPROG, 0o644),
+        ("/bin/garbage", b"this is not a program\n".as_slice(), 0o755),
+    ] {
+        let f = fs
+            .open(path, O_WRITE | O_CREATE)
+            .unwrap_or_else(|_| fail("cannot create a program file"));
+        check(
+            f.write(0, bytes) == Ok(bytes.len()),
+            "cannot write a program file",
+        );
+        drop(f);
+        check(
+            fs.chmod(path, mode).is_ok(),
+            "cannot set a program file's mode",
+        );
+    }
+}
+
+#[cfg(feature = "selftest")]
 /// Starts the sandboxed application (uid 10000, session confined to its private directory, no
 /// network) that tries to get out, and checks from outside that it only touched its own directory.
 fn escape_test(fs: &Fs, cap: u64) {
@@ -139,93 +211,22 @@ fn escape_test(fs: &Fs, cap: u64) {
     uprintln!("login-demo: sandboxed application stayed in its root");
 }
 
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
-    let interactive = match args(ptr, len) {
-        Ok(a) if a.is_empty() => false,
-        Ok(a) if a.len() == 1 && a.get(0) == Some("--interactive") => true,
-        _ => {
-            print("usage: login-demo [--interactive]\n");
-            exit(2)
-        }
-    };
-
-    // the file service, and the control channel to it (the unbadged capability)
-    let ep = ep_create();
-    check(ep >= 0, "no endpoint");
-    let ep = ep as u64;
-    // the one file service that keeps its files on the disk (when the machine has one)
-    let vfsd = spawn_args("vfsd", &["--disk"], ep, R_RECV | R_SEND | R_GRANT);
-    check(vfsd >= 0, "cannot start vfsd");
-    SERVICES[0].store(vfsd, Ordering::Relaxed);
-    let root_cap = cap_derive(ep, R_SEND | R_GRANT);
-    check(root_cap >= 0, "cannot derive the control capability");
-    let root_cap = root_cap as u64;
-    let control = Control::connect(root_cap)
-        .unwrap_or_else(|_| fail("cannot reach the file service control channel"));
-    for (badge, uid, gid) in [
-        (INSTALLER_BADGE, 0, 0),
-        (CHECKER_BADGE, 0, 0),
-        (AUTHD_BADGE, AUTHD_UID, AUTHD_GID),
-    ] {
-        check(
-            control.bind(badge, uid, gid, &[]).is_ok(),
-            "cannot bind a service badge",
-        );
-    }
-
-    // installer, as root
-    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, INSTALLER_BADGE);
-    check(cap >= 0, "cannot derive the installer capability");
-    let installer = spawn("installer", cap as u64, R_SEND);
-    cap_close(cap as u64);
-    check(installer >= 0, "cannot start the installer");
-    check(
-        wait_for(installer, "the installer") == 0,
-        "the installer failed",
-    );
-    check(
-        control.unbind(INSTALLER_BADGE).is_ok(),
-        "cannot retire the installer session",
-    );
-
-    // the checker session (root), and the sandboxed application's private root with its confined
-    // binding: both are set up now because authd takes over the control channel when it starts
+#[cfg(feature = "selftest")]
+fn prepare_scenario(control: &Control, ep: u64, interactive: bool) -> (Fs, Option<u64>) {
     let c = cap_derive_badged(ep, R_SEND | R_GRANT, CHECKER_BADGE);
     check(c >= 0, "cannot derive the checker capability");
     let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
     check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
-    let app_cap = prepare_app(&control, &fs, ep);
-
-    // authd: its request endpoint is handle 0; the root capability follows as its first message
-    let auth_ep = ep_create();
-    check(auth_ep >= 0, "no endpoint for authd");
-    let auth_ep = auth_ep as u64;
-    let authd = spawn("authd", auth_ep, R_RECV);
-    check(authd >= 0, "cannot start authd");
-    SERVICES[1].store(authd, Ordering::Relaxed);
-    check(
-        send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
-        "authd did not take its bootstrap message",
-    );
-
-    // login
-    let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant
-    check(login_cap >= 0, "cannot derive the login capability");
-    let login_args: &[&str] = if interactive {
-        &[]
-    } else {
-        &["--sessions", "1"]
-    };
-    let login = spawn_args("login", login_args, login_cap as u64, R_SEND);
-    cap_close(login_cap as u64);
-    check(login >= 0, "cannot start login");
-    if interactive {
-        loop {
-            wait_for(login, "login");
-        }
+    let app_cap = prepare_app(control, &fs, ep);
+    if !interactive {
+        stage_programs(&fs);
     }
+    (fs, app_cap)
+}
+
+/// Waits for the one session of the scenario to end and checks, as root, what it left behind.
+#[cfg(feature = "selftest")]
+fn check_scenario(login: i64, fs: &Fs, app_cap: Option<u64>, ep: u64, authd: i64, vfsd: i64) -> ! {
     check(wait_for(login, "login") == 0, "login failed");
 
     // what the session left behind, seen as root (the checker session was opened before authd
@@ -253,6 +254,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "/etc/shadow is not 0600 owned by authd",
     );
     uprintln!("login-demo: /etc/shadow is mode 0600 owned by uid {AUTHD_UID} gid {AUTHD_GID}");
+    for home in ["/home/alice", "/home/bob"] {
+        check(
+            fs.stat(home).is_ok_and(|st| st.mode == 0o700),
+            "a home directory is not mode 0700",
+        );
+    }
     check(
         fs.stat("/etc/evil").is_err(),
         "the user created a file in /etc",
@@ -271,7 +278,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
     if let Some(cap) = app_cap {
-        escape_test(&fs, cap);
+        escape_test(fs, cap);
     }
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
@@ -286,4 +293,97 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(wait().0 == ECHILD, "a process is left running");
     print("login-demo: login session OK\n");
     exit(0)
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let interactive = match args(ptr, len) {
+        Ok(a) if a.is_empty() && cfg!(feature = "selftest") => false,
+        Ok(a) if a.len() == 1 && a.get(0) == Some("--interactive") => true,
+        _ => {
+            print("usage: login-demo [--interactive]\n");
+            exit(2)
+        }
+    };
+
+    // the file service, and the control channel to it (the unbadged capability)
+    let ep = ep_create();
+    check(ep >= 0, "no endpoint");
+    let ep = ep as u64;
+    // the one file service that keeps its files on the disk (when the machine has one)
+    let vfsd = spawn_args("vfsd", &["--disk"], ep, R_RECV | R_SEND | R_GRANT);
+    check(vfsd >= 0, "cannot start vfsd");
+    SERVICES[0].store(vfsd, Ordering::Relaxed);
+    let root_cap = cap_derive(ep, R_SEND | R_GRANT);
+    check(root_cap >= 0, "cannot derive the control capability");
+    let root_cap = root_cap as u64;
+    let control = connect_control(root_cap);
+    for (badge, uid, gid) in [
+        (INSTALLER_BADGE, 0, 0),
+        #[cfg(feature = "selftest")]
+        (CHECKER_BADGE, 0, 0),
+        (AUTHD_BADGE, AUTHD_UID, AUTHD_GID),
+    ] {
+        check(
+            control.bind(badge, uid, gid, &[]).is_ok(),
+            "cannot bind a service badge",
+        );
+    }
+
+    // installer, as root
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, INSTALLER_BADGE);
+    check(cap >= 0, "cannot derive the installer capability");
+    let installer = spawn("installer", cap as u64, R_SEND);
+    cap_close(cap as u64);
+    check(installer >= 0, "cannot start the installer");
+    check(
+        wait_for(installer, "the installer") == 0,
+        "the installer failed",
+    );
+    check(
+        control.unbind(INSTALLER_BADGE).is_ok(),
+        "cannot retire the installer session",
+    );
+
+    // the checker session (root), and the sandboxed application's private root with its confined
+    // binding: both are set up now because authd takes over the control channel when it starts
+    #[cfg(feature = "selftest")]
+    let (fs, app_cap) = prepare_scenario(&control, ep, interactive);
+
+    // authd: its request endpoint is handle 0; the root capability follows as its first message
+    let auth_ep = ep_create();
+    check(auth_ep >= 0, "no endpoint for authd");
+    let auth_ep = auth_ep as u64;
+    let authd = spawn("authd", auth_ep, R_RECV);
+    check(authd >= 0, "cannot start authd");
+    SERVICES[1].store(authd, Ordering::Relaxed);
+    check(
+        send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
+        "authd did not take its bootstrap message",
+    );
+
+    // login
+    let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant
+    check(login_cap >= 0, "cannot derive the login capability");
+    let login_args: &[&str] = if interactive {
+        &[]
+    } else {
+        &["--sessions", "1"]
+    };
+    let login = spawn_caps(
+        "login",
+        login_args,
+        &[(login_cap as u64, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)],
+    );
+    cap_close(login_cap as u64);
+    cap_close(CONSOLE_IN);
+    check(login >= 0, "cannot start login");
+    #[cfg(feature = "selftest")]
+    if !interactive {
+        check_scenario(login, &fs, app_cap, ep, authd, vfsd);
+    }
+    loop {
+        wait_for(login, "login");
+    }
 }

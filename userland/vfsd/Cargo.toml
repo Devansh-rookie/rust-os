@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
 
+[lints]
+workspace = true
+
 [dependencies]
 userland = { path = "..", version = "0.1.0" }
 fsproto = { path = "../../libs/fsproto", version = "0.1.0" }
-perm = { path = "../../libs/perm", version = "0.1.0" }
 ffs = { path = "../../libs/ffs", version = "0.1.0" }
 persist = { path = "../../libs/persist", version = "0.1.0" }
 fsserver = { path = "../../libs/fsserver", version = "0.1.0" }

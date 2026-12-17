@@ -8,6 +8,18 @@
 //! Waiting follows the usual condition-variable discipline: the waiter changes its state to Blocked
 //! while still holding the endpoint lock, and after every wake-up it re-checks its condition under
 //! the lock instead of assuming why it was woken.
+//!
+//! Peer death: an endpoint remembers the processes that have received on it. Once somebody has, and
+//! all of them have exited, senders (waiting or new) get [IpcError::PeerDead] instead of blocking
+//! forever. An endpoint nobody has received on yet is not dead (its server may still be starting),
+//! and a new receiver (a restarted server) brings a dead one back. This does not depend on who still
+//! holds a receive capability, because the creator of a service endpoint usually keeps one. A process
+//! that only looked for a message (its receive timed out) before anybody was served does not count.
+//!
+//! The other direction is opt-in, because a server may wait for clients that do not exist yet: a
+//! client that waits for an answer says so ([recv] with `reply`), and the wait ends with PeerDead as
+//! soon as every capability that could send the answer is in the client's own table. Endpoints count
+//! the capabilities that carry the send right for this (see [EpRef]).
 use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
@@ -27,6 +39,7 @@ const MAX_CAPS: usize = 64;
 
 static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "selftest")]
 /// Live kernel objects (endpoints, shared memory); both are 0 once every process is gone.
 pub fn live_objects() -> (usize, usize) {
     (
@@ -40,9 +53,122 @@ struct Sender {
     msg: Msg,
 }
 
+/// An endpoint and what is known about it without taking its lock.
+pub struct Ep {
+    state: Mutex<Endpoint>,
+    /// Live [EpRef]s that carry the send right.
+    send_refs: AtomicUsize,
+    /// Threads waiting for an answer on the endpoint, which want to know when `send_refs` drops.
+    reply_waiters: AtomicUsize,
+}
+
+impl Ep {
+    fn lock(&self) -> spin::MutexGuard<'_, Endpoint> {
+        self.state.lock()
+    }
+}
+
+/// The reference to an endpoint inside a capability. References with the send right are counted, so
+/// every clone and drop of a capability keeps the endpoint's count right.
+///
+/// Dropping one can take the endpoint lock and then the scheduler lock: like every capability, it
+/// must not be dropped while either is held. Cloning takes no lock.
+pub struct EpRef {
+    ep: Arc<Ep>,
+    sends: bool,
+}
+
+impl EpRef {
+    fn new(ep: Arc<Ep>, sends: bool) -> EpRef {
+        if sends {
+            ep.send_refs.fetch_add(1, Ordering::SeqCst);
+        }
+        EpRef { ep, sends }
+    }
+    fn is_sending_to(&self, ep: &Arc<Ep>) -> bool {
+        self.sends && Arc::ptr_eq(&self.ep, ep)
+    }
+}
+
+impl Clone for EpRef {
+    fn clone(&self) -> EpRef {
+        EpRef::new(self.ep.clone(), self.sends)
+    }
+}
+
+impl Drop for EpRef {
+    fn drop(&mut self) {
+        // SeqCst on both counters: either this sees the waiter and wakes it, or the waiter's check
+        // of send_refs (made after it announced itself) sees the decrement
+        if !self.sends
+            || self.ep.send_refs.fetch_sub(1, Ordering::SeqCst) == 0
+            || self.ep.reply_waiters.load(Ordering::SeqCst) == 0
+        {
+            return;
+        }
+        let d = sched::irq_save();
+        let waiting: Vec<u32> = self.ep.lock().receivers.iter().copied().collect();
+        for id in waiting {
+            sched::wake(id);
+        }
+        sched::irq_restore(d);
+    }
+}
+
 pub struct Endpoint {
     senders: VecDeque<Sender>,
     receivers: VecDeque<u32>,
+    /// Live threads that have received on this endpoint.
+    servers: Vec<u32>,
+    /// Live threads that have come to receive on this endpoint, with or without getting a message.
+    lookers: Vec<u32>,
+    /// The thread that last came to receive on this endpoint.
+    last_looker: Option<u32>,
+    /// Some thread has taken a message from this endpoint, or died while serving it.
+    served: bool,
+}
+
+impl Endpoint {
+    fn peer_dead(&self) -> bool {
+        self.served && self.servers.is_empty()
+    }
+    /// Takes the i-th waiting sender out of the queue. An empty queue gives its memory back:
+    /// endpoints are many, and each would otherwise stay as large as its busiest moment.
+    fn take_sender(&mut self, i: usize) -> Option<Sender> {
+        let s = self.senders.remove(i);
+        if self.senders.is_empty() && self.senders.capacity() > 4 {
+            self.senders.shrink_to(4);
+        }
+        s
+    }
+}
+
+/// Called by an exiting thread for every endpoint it received on.
+pub fn receiver_gone(ep: &Arc<Ep>, id: u32) {
+    let d = sched::irq_save();
+    let waiting: Vec<u32> = {
+        let mut e = ep.lock();
+        e.lookers.retain(|&l| l != id);
+        // a receiver that only looked and gave up is not registered any more and changes nothing,
+        // unless senders have queued and they would wait for it: it was the last to look, or
+        // everybody else who looked is gone too (the last one possibly before they queued). While
+        // somebody who looked later is alive, they wait for that one.
+        let waited_for = e.last_looker == Some(id) || e.lookers.is_empty();
+        if e.servers.contains(&id) || (!e.senders.is_empty() && waited_for) {
+            e.served = true;
+        }
+        e.servers.retain(|&s| s != id);
+        e.receivers.retain(|&r| r != id);
+        if e.peer_dead() {
+            e.senders.iter().map(|s| s.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for sender in waiting {
+        sched::wake(sender);
+    }
+    sched::irq_restore(d);
 }
 
 impl Endpoint {
@@ -51,6 +177,10 @@ impl Endpoint {
         Endpoint {
             senders: VecDeque::new(),
             receivers: VecDeque::new(),
+            servers: Vec::new(),
+            lookers: Vec::new(),
+            last_looker: None,
+            served: false,
         }
     }
 }
@@ -63,7 +193,7 @@ impl Drop for Endpoint {
 
 #[derive(Clone)]
 pub enum Obj {
-    Endpoint(Arc<Mutex<Endpoint>>),
+    Endpoint(EpRef),
     Shm(Arc<Shm>),
     /// One end of a byte pipe (see [crate::pipe]).
     Pipe(Arc<crate::pipe::End>),
@@ -94,7 +224,14 @@ pub struct Cap {
 impl Cap {
     pub fn new_endpoint() -> Cap {
         Cap {
-            obj: Obj::Endpoint(Arc::new(Mutex::new(Endpoint::new()))),
+            obj: Obj::Endpoint(EpRef::new(
+                Arc::new(Ep {
+                    state: Mutex::new(Endpoint::new()),
+                    send_refs: AtomicUsize::new(0),
+                    reply_waiters: AtomicUsize::new(0),
+                }),
+                true,
+            )),
             rights: R_SEND | R_RECV | R_GRANT,
             badge: 0,
         }
@@ -109,11 +246,12 @@ impl Cap {
             Some(0) => return Err(BadgeError::Zero),
             Some(b) => b,
         };
-        Ok(Cap {
-            obj: self.obj.clone(),
-            rights: self.rights & mask,
-            badge,
-        })
+        let rights = self.rights & mask;
+        let obj = match &self.obj {
+            Obj::Endpoint(r) => Obj::Endpoint(EpRef::new(r.ep.clone(), rights & R_SEND != 0)),
+            o => o.clone(),
+        };
+        Ok(Cap { obj, rights, badge })
     }
 }
 
@@ -153,6 +291,29 @@ impl CapTable {
         self.slots.push(Some(cap));
         Ok(self.slots.len() - 1)
     }
+    /// A capability in the table for console input that carries all of the rights `need`.
+    pub fn console_input(&self, need: u8) -> Option<&Cap> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|c| matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need)
+    }
+    /// Removes `rights` from every socket capability in the table.
+    pub fn strip_socket_rights(&mut self, rights: u8) {
+        for c in self.slots.iter_mut().flatten() {
+            if matches!(c.obj, Obj::Socket(_)) {
+                c.rights &= !rights;
+            }
+        }
+    }
+    /// Capabilities in the table that can send on `ep`.
+    fn send_caps_to(&self, ep: &Arc<Ep>) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|c| matches!(&c.obj, Obj::Endpoint(r) if r.is_sending_to(ep)))
+            .count()
+    }
     /// Free slots left.
     pub fn free_slots(&self) -> usize {
         MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()
@@ -176,34 +337,35 @@ pub enum IpcError {
     Killed,
     /// The deadline passed first; nothing was delivered or received.
     Timeout,
+    /// Sending: every process that served the endpoint has exited; nothing was delivered. Waiting
+    /// for an answer: nobody else holds a capability to send it; nothing was received.
+    PeerDead,
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
-pub fn send(
-    ep: &Arc<Mutex<Endpoint>>,
-    me: u32,
-    msg: Msg,
-    deadline: Option<u64>,
-) -> Result<(), IpcError> {
+pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let d = sched::irq_save();
-    let r = send_masked(ep, me, msg, deadline);
+    let r = send_masked(&ep.ep, me, msg, deadline);
     sched::irq_restore(d);
     r
 }
 
-fn send_masked(
-    ep: &Arc<Mutex<Endpoint>>,
-    me: u32,
-    mut msg: Msg,
-    deadline: Option<u64>,
-) -> Result<(), IpcError> {
+fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let mut e = ep.lock();
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
         match sched::deliver(r, msg) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                e.served = true;
+                return Ok(());
+            }
             Err(back) => msg = back,
         }
+    }
+    if e.peer_dead() {
+        drop(e);
+        drop(msg); // the transferred capability is dropped outside the endpoint lock
+        return Err(IpcError::PeerDead);
     }
     e.senders.push_back(Sender { id: me, msg });
     loop {
@@ -214,11 +376,21 @@ fn send_masked(
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
             Some(i) if sched::killed_user() => {
-                e.senders.remove(i);
+                let undelivered = e.take_sender(i);
+                drop(e);
+                drop(undelivered);
                 return Err(IpcError::Killed);
             }
+            Some(i) if e.peer_dead() => {
+                let undelivered = e.take_sender(i);
+                drop(e);
+                drop(undelivered);
+                return Err(IpcError::PeerDead);
+            }
             Some(i) if sched::deadline_passed(deadline) => {
-                e.senders.remove(i);
+                let undelivered = e.take_sender(i);
+                drop(e);
+                drop(undelivered);
                 return Err(IpcError::Timeout);
             }
             Some(_) => {} // spurious wake-up: wait again
@@ -226,22 +398,52 @@ fn send_masked(
     }
 }
 
-/// Blocks until a message arrives. The caller must have checked that a capability slot is free.
-pub fn recv(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
+/// Blocks until a message arrives. The caller must have checked that a capability slot is free. With
+/// `reply` the caller waits for an answer to a request of its own, and the wait also ends (PeerDead)
+/// once every capability that can send on the endpoint is in the caller's own table.
+pub fn recv(ep: &EpRef, me: u32, deadline: Option<u64>, reply: bool) -> Result<Msg, IpcError> {
     let d = sched::irq_save();
-    let r = recv_masked(ep, me, deadline);
+    let r = if reply {
+        ep.ep.reply_waiters.fetch_add(1, Ordering::SeqCst);
+        // Stable while we wait: only this thread changes its table. `ep` itself is a copy of one of
+        // the capabilities, made for the duration of the call.
+        let own = sched::with_current(|t| t.caps.send_caps_to(&ep.ep)) + usize::from(ep.sends);
+        let r = recv_masked(&ep.ep, me, deadline, Some(own));
+        ep.ep.reply_waiters.fetch_sub(1, Ordering::SeqCst);
+        r
+    } else {
+        recv_masked(&ep.ep, me, deadline, None)
+    };
     sched::irq_restore(d);
     r
 }
 
-fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Result<Msg, IpcError> {
+fn recv_masked(
+    ep: &Arc<Ep>,
+    me: u32,
+    deadline: Option<u64>,
+    own: Option<usize>,
+) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
+    e.last_looker = Some(me);
+    if !e.lookers.contains(&me) {
+        e.lookers.push(me);
+    }
+    if !e.servers.contains(&me) {
+        e.servers.push(me);
+        sched::note_serving(ep);
+    }
     loop {
-        if let Some(s) = e.senders.pop_front() {
+        if let Some(s) = e.take_sender(0) {
             e.receivers.retain(|&r| r != me);
+            e.served = true;
             drop(e);
             sched::wake(s.id);
             return Ok(s.msg);
+        }
+        if own.is_some_and(|own| ep.send_refs.load(Ordering::SeqCst) <= own) {
+            give_up(&mut e, me);
+            return Err(IpcError::PeerDead);
         }
         // (Re-)register: a sender that found this thread awake because of an unrelated wake-up
         // (a child exiting, say) skipped it and removed it from the queue, then queued itself.
@@ -262,9 +464,18 @@ fn recv_masked(ep: &Arc<Mutex<Endpoint>>, me: u32, deadline: Option<u64>) -> Res
             return Err(IpcError::Killed);
         }
         if sched::deadline_passed(deadline) {
-            e.receivers.retain(|&r| r != me);
+            give_up(&mut e, me);
             return Err(IpcError::Timeout);
         }
         // spurious wake-up: look for senders again and make sure we are queued
+    }
+}
+
+/// A receiver stops waiting without a message. Before anybody was served that leaves no trace: a
+/// process that only looked is not the server, and its exit must not make the endpoint look dead.
+fn give_up(e: &mut Endpoint, me: u32) {
+    e.receivers.retain(|&r| r != me);
+    if !e.served {
+        e.servers.retain(|&s| s != me);
     }
 }

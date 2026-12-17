@@ -45,12 +45,25 @@ pub enum WireError {
 pub enum Request<'a> {
     /// Check a name and password. The capability sent with the message is the reply endpoint.
     Login { user: &'a str, password: &'a [u8] },
-    /// End a login session created by this service.
+    /// End a login session created by this service, and the sessions shared from it.
     Logout { session: u64 },
+    /// Does the system need its first password? Answered with [Status::SetupNeeded] or
+    /// [Status::SetupDone].
+    Setup,
+    /// Sets the system's first password (root's). Refused with [Status::Denied] once any account
+    /// has a password. Answered with [Status::SetupDone] when it is stored.
+    SetFirst { password: &'a [u8] },
+    /// Another file-service session with the identity of the login session `session`, for a
+    /// program that needs one next to the shell's. Answered like an accepted login; it ends with
+    /// the login session.
+    Share { session: u64 },
 }
 
 const OP_LOGIN: u8 = 1;
 const OP_LOGOUT: u8 = 2;
+const OP_SETUP: u8 = 16;
+const OP_SET_FIRST: u8 = 17;
+const OP_SHARE: u8 = 18;
 
 fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
     let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
@@ -118,6 +131,18 @@ impl<'a> Request<'a> {
                 put(out, &mut n, &[OP_LOGOUT])?;
                 put(out, &mut n, &session.to_le_bytes())?;
             }
+            Request::Setup => put(out, &mut n, &[OP_SETUP])?,
+            Request::SetFirst { password } => {
+                if password.len() > MAX_PASSWORD {
+                    return Err(WireError::TooLong);
+                }
+                put(out, &mut n, &[OP_SET_FIRST, password.len() as u8])?;
+                put(out, &mut n, password)?;
+            }
+            Request::Share { session } => {
+                put(out, &mut n, &[OP_SHARE])?;
+                put(out, &mut n, &session.to_le_bytes())?;
+            }
         }
         Ok(n)
     }
@@ -142,6 +167,17 @@ impl<'a> Request<'a> {
                 }
             }
             OP_LOGOUT => Request::Logout { session: i.u64()? },
+            OP_SETUP => Request::Setup,
+            OP_SET_FIRST => {
+                let pl = i.u8()? as usize;
+                if pl > MAX_PASSWORD {
+                    return Err(WireError::TooLong);
+                }
+                Request::SetFirst {
+                    password: i.take(pl)?,
+                }
+            }
+            OP_SHARE => Request::Share { session: i.u64()? },
             _ => return Err(WireError::BadOp),
         };
         i.done()?;
@@ -165,6 +201,14 @@ pub enum Status {
     BadRequest = 5,
     /// A logout that worked.
     LoggedOut = 6,
+    /// No account has a password yet: the first one has to be set.
+    SetupNeeded = 16,
+    /// Some account has a password (also the answer to a [Request::SetFirst] that worked).
+    SetupDone = 17,
+    /// A first password shorter than the system accepts.
+    TooShort = 18,
+    /// A first password cannot be stored safely: the machine has no random number source.
+    NoEntropy = 19,
 }
 
 impl Status {
@@ -177,6 +221,10 @@ impl Status {
             4 => Status::Failed,
             5 => Status::BadRequest,
             6 => Status::LoggedOut,
+            16 => Status::SetupNeeded,
+            17 => Status::SetupDone,
+            18 => Status::TooShort,
+            19 => Status::NoEntropy,
             _ => return None,
         })
     }
@@ -307,6 +355,42 @@ mod tests {
             rt(Request::Logout { session: u64::MAX }),
             Request::Logout { session: u64::MAX }
         );
+    }
+
+    #[test]
+    fn setup_and_share_round_trip() {
+        for r in [
+            Request::Setup,
+            Request::SetFirst {
+                password: b"correct horse",
+            },
+            Request::Share { session: 42 },
+        ] {
+            assert_eq!(rt(r), r);
+        }
+        let mut b = [0u8; MAX_MSG];
+        assert_eq!(
+            Request::SetFirst {
+                password: &[0; MAX_PASSWORD + 1]
+            }
+            .encode(&mut b),
+            Err(WireError::TooLong)
+        );
+        assert_eq!(Request::decode(&[OP_SETUP, 0]), Err(WireError::Trailing));
+        assert_eq!(
+            Request::decode(&[OP_SET_FIRST, 3, 1]),
+            Err(WireError::Truncated)
+        );
+        for s in [
+            Status::SetupNeeded,
+            Status::SetupDone,
+            Status::TooShort,
+            Status::NoEntropy,
+        ] {
+            let r = Reply::new(s, 0, "").unwrap();
+            let n = r.encode(&mut b).unwrap();
+            assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
+        }
     }
 
     #[test]

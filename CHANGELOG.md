@@ -6,18 +6,53 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- Files saved at the desktop are kept on the virtio-blk disk and survive a reboot. The console login and the desktop check the same `/etc/shadow` through `authd`.
+- First boot without built-in passwords: an image built without the `dev-accounts` feature has only a root account and asks for its password at the login screen or the console login.
+- `run /path args` in the shell starts a program from a file on the file service (at most 1 MiB; the shell checks the execute bit). New system calls behind it and the items under Security: `SYS_SPAWN_IMAGE` (35), `SYS_FILTER` (33), `SYS_RECV_REPLY` (32), `SYS_SHM_MAP_EXACT` (29), `SYS_KILL_JOB` (30), `SYS_SPAWN_CAPS_USER` (31).
+- The desktop restarts `vfsd`, `authd` and its session daemon when one of them dies, with a growing pause, and gives up after five failures in a row (an image without `dev-accounts` and without a disk is not restarted).
+- `scripts/desktop-test.sh`: a boot test of the product kernel (desktop sign-in, lock, unlock and log out over QMP; unusable disks; the console login).
+- `libs/virtq`: one host-tested split virtqueue shared by the virtio-blk, net, rng, gpu and input drivers.
+- CI: a Miri job over a subset of the host-tested crates, all twelve cargo-fuzz targets, supply-chain checks for the userland workspace, and a system-call fuzzer in the boot test.
 - Release tooling: `scripts/release.sh` builds the kernel image and a blank data disk reproducibly and writes `SHA256SUMS`
   (`--verify` rebuilds from scratch and compares; the build uses a fixed stage directory because cargo hashes absolute paths of out-of-workspace path dependencies into symbols). A tag `v*` runs the release workflow.
-- CI: stable toolchain job next to the pinned one, boot-test matrix (debug and release images; with and
+- CI: stable toolchain job next to the pinned one, boot-test matrix (test kernel in the debug and release profiles; with and
   without disk, NIC and entropy device), userland clippy, a reproducibility check, and an unsafe ratchet (`scripts/check-unsafe.sh`).
-- `KTEST_PROFILE=release` runs the boot test against the release image.
+- `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
+- The boot self-tests, the scripted scenarios and the programs they run are behind the `selftest` cargo feature. Without it the kernel boots straight to the desktop or the console login. `scripts/release.sh` refuses an image that contains self-tests or development accounts.
+- The public development accounts exist only with the `dev-accounts` feature (`cargo kbuild` and `cargo krun` enable it).
+- Home directories are created with mode 0700, and `cp` gives a copy under a new name the source's permission bits.
+- The Editor saves through a temporary file and replaces the contents of the target in one request; a new document never takes the name of an existing file. Log out, Shut down and Restart ask first when the Editor holds unsaved text.
+- With `ferrite.login=1` sign-in is on the serial console only; the desktop does not start a second set of services.
+- A TCP socket is single use: once connected or accepted it cannot connect, bind or listen again. DNS needs virtio-rng, like TCP.
+
+### Removed
+- `libs/widget` and `libs/session`, which nothing used, and the in-kernel shell in `libs/fsh`; `libs/fsh` is now only the parser that the userspace shell uses.
+
+### Fixed
+- Data loss: a normal boot no longer writes test patterns to the disk; a failed `cp` keeps the existing destination; an Editor whose open failed no longer saves over the file; a first format or an installation interrupted by a power cut is finished on the next boot.
+- A slow virtio-blk request no longer marks the disk broken until reboot (the driver sleeps, times out after 10 s and waits for the outstanding request before the next one).
+- Kernel: a kill that raced with the victim going to sleep was lost; senders to a server that had exited waited forever; an interrupt during entry to a new thread could replace its user entry point; TPIDR_EL0 was not switched between threads.
+- Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again.
+- Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
+
+### Security
+- Console input is a capability: the login passes it to the session's shell, and a program that was not handed it cannot read what is typed.
+- `ps` lists only the processes of the caller's uid (system processes see all).
+- Per-process syscall filter: a 64-bit allowlist that can only be narrowed and is inherited by children; the utilities the shell starts get a small one. What each system call requires of its caller is declared in one table, and a call number without an entry is refused.
+- A program started by a confined process is confined too, and a utility can end only processes of its own user.
+- Kernel heap reserve: with less than 32 MiB of kernel heap free, calls that create kernel objects fail with ENOMEM for unprivileged processes. Page tables for shared-memory mappings are charged to the job, and a mapping that cannot be completed maps nothing.
+- Per-user quota in the file service: one user can take at most 3/8 of its space and metadata, all users together 7/8.
+- Logging out of a locked session requires the password. A disk that holds the accounts but cannot be used disables sign-in instead of offering a first password. Guessing under many made-up names no longer resets an account's failure count.
+- An Editor save goes only into the file that was opened, so another user who controls the directory cannot receive the text. If the file was replaced, the text is saved as a copy in the home directory instead.
+- TLS: certificates with nameConstraints are refused (they are not enforced), and the number of empty records or key updates a server can send in a row is limited.
+- DNS transaction ids and source ports come from a CSPRNG seeded by virtio-rng, and answers naming loopback or other special addresses are refused.
 
 ### Known gaps (hardening, see docs/ROADMAP.md M21)
 - No stack protector: it needs a nightly compiler for this target. The kernel relies on guard pages (fault-tested) and Rust's bounds checks.
-- No KASLR, user ASLR, PAC/BTI, Miri or sanitiser builds yet.
+- No KASLR, user ASLR, PAC/BTI or sanitiser builds yet. Miri runs on a subset of the host-tested crates only.
 
 ## Version plan for the first beta
 

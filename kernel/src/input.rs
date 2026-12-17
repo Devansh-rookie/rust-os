@@ -1,8 +1,8 @@
 //! virtio-input (keyboard / tablet / mouse), polled.
 use crate::mm::{frame, phys_to_virt};
-use crate::virtio::{self, Transport};
+use crate::virtio::{self, Queue, Transport};
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering, fence};
+use virtq::Buf;
 
 const QN: usize = 64; // QEMU virtio-input allows at most 64
 
@@ -15,9 +15,16 @@ pub struct Event {
 
 pub struct Dev {
     t: Transport,
-    q: usize,
-    last_used: u16,
-    avail_idx: u16,
+    /// A chain's token is the number of its event buffer.
+    q: Queue<QN>,
+    /// Physical address of the QN event buffers.
+    events: usize,
+    reported: bool,
+}
+
+/// The queue entry for event buffer `i` of the buffers at physical address `events`.
+fn event_buf(events: usize, i: u16) -> Buf {
+    Buf::writable((events + usize::from(i) * 8) as u64, 8)
 }
 
 pub fn init() -> Vec<Dev> {
@@ -28,64 +35,57 @@ pub fn init() -> Vec<Dev> {
 
 fn setup(base: usize) -> Option<Dev> {
     let t = Transport::begin(base)?;
-    let q_pa = frame::alloc_contig(3)?; // rings (2 pages) + event buffers
-    let q = phys_to_virt(q_pa);
-    let avail = q + QN * 16;
-    if !t.setup_queue(0, QN, q_pa) {
-        return None;
-    }
-    // SAFETY: q..q+12288 was just allocated for exclusive use by this queue.
-    unsafe {
-        for i in 0..QN {
-            let d = (q + i * 16) as *mut u64;
-            d.write((q_pa + 8192 + i * 8) as u64); // device-visible (physical) address of event buffer i
-            ((d as usize + 8) as *mut u32).write(8);
-            ((d as usize + 12) as *mut u16).write(2); // VRING_DESC_F_WRITE
-            ((avail + 4 + i * 2) as *mut u16).write(i as u16);
-        }
-        ((avail + 2) as *mut u16).write(QN as u16);
+    let events = frame::alloc_contig(1)?;
+    let mut q = t.queue::<QN>(0).ok()?;
+    for i in 0..QN as u16 {
+        q.add(i, &[event_buf(events, i)]).ok()?;
     }
     t.driver_ok();
     t.notify(0);
     Some(Dev {
         t,
         q,
-        last_used: 0,
-        avail_idx: QN as u16,
+        events,
+        reported: false,
     })
 }
 
 impl Dev {
     pub fn poll(&mut self, mut f: impl FnMut(Event)) {
-        let used = self.q + 4096;
-        let avail = self.q + QN * 16;
         let mut requeued = false;
         loop {
-            fence(Ordering::SeqCst);
-            // SAFETY: reading the used ring the device writes into our queue memory.
-            let idx = unsafe { ((used + 2) as *const u16).read_volatile() };
-            if idx == self.last_used {
-                break;
-            }
-            // SAFETY: indices are masked into the QN-entry rings allocated in setup().
-            unsafe {
-                let slot = self.last_used as usize % QN;
-                let id = ((used + 4 + slot * 8) as *const u32).read_volatile() as usize % QN;
-                let b = self.q + 8192 + id * 8;
-                f(Event {
+            let used = match self.q.pop() {
+                Ok(Some(used)) => used,
+                Ok(None) => break,
+                Err(e) => {
+                    if !self.reported {
+                        self.reported = true;
+                        crate::println!(
+                            "input: device no longer used, it broke the protocol: {e:?}"
+                        );
+                    }
+                    break;
+                }
+            };
+            let b = phys_to_virt(self.events) + usize::from(used.token) * 8;
+            // SAFETY: the token is the number of one of the QN 8-byte buffers in the frame
+            // allocated in setup(), and the device has handed that buffer back.
+            let event = unsafe {
+                Event {
                     kind: (b as *const u16).read_volatile(),
                     code: ((b + 2) as *const u16).read_volatile(),
                     value: ((b + 4) as *const u32).read_volatile(),
-                });
-                ((avail + 4 + (self.avail_idx as usize % QN) * 2) as *mut u16)
-                    .write_volatile(id as u16);
+                }
+            };
+            f(event);
+            if self
+                .q
+                .add(used.token, &[event_buf(self.events, used.token)])
+                .is_err()
+            {
+                break; // a fault, which the next poll reports
             }
-            self.avail_idx = self.avail_idx.wrapping_add(1);
-            self.last_used = self.last_used.wrapping_add(1);
             requeued = true;
-            fence(Ordering::SeqCst);
-            // SAFETY: publishes the new avail index to the device.
-            unsafe { ((avail + 2) as *mut u16).write_volatile(self.avail_idx) };
         }
         if requeued {
             self.t.notify(0);

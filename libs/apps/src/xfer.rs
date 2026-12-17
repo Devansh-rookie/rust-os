@@ -1,6 +1,6 @@
 //! Whole-file transfers over the daemon's chunked file requests, one request at a time.
 use alloc::{format, string::String, vec::Vec};
-use deskproto::{FsRep, FsReq, MAX_DATA};
+use deskproto::{FsRep, FsReq, Ident, MAX_DATA};
 
 /// Largest file the desktop's applications load or save.
 pub const MAX_FILE: usize = 64 * 1024;
@@ -33,11 +33,14 @@ pub const EIO: i32 = -5;
 
 /// Text for a file-service error number.
 pub fn errno_message(e: i32) -> String {
-    use fsproto::wire::{EACCES, EEXIST, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
+    use fsproto::wire::{
+        EACCES, EEXIST, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, ESTALE,
+    };
     match e {
         EIO => "the session is not available".into(),
         ENOENT => "no such file or directory".into(),
         EACCES => "permission denied".into(),
+        ESTALE => "somebody replaced the file since it was opened".into(),
         EEXIST => "already exists".into(),
         ENOTDIR => "not a directory".into(),
         EISDIR => "is a directory".into(),
@@ -56,10 +59,12 @@ pub enum Step<T> {
     Failed(XferError),
 }
 
-/// Reads a whole file.
+/// Reads a whole document, and learns which file it is.
 #[derive(Debug)]
 pub struct Loader {
     path: String,
+    /// The file the chunks so far were read from.
+    file: Option<Ident>,
     data: Vec<u8>,
 }
 
@@ -67,6 +72,7 @@ impl Loader {
     pub fn start(path: &str) -> (Loader, FsReq) {
         let l = Loader {
             path: path.into(),
+            file: None,
             data: Vec::new(),
         };
         let r = l.next();
@@ -74,23 +80,26 @@ impl Loader {
     }
 
     fn next(&self) -> FsReq {
-        FsReq::Read {
+        FsReq::Load {
             path: self.path.clone(),
             offset: self.data.len() as u64,
             len: MAX_DATA as u32,
         }
     }
 
-    pub fn reply(&mut self, rep: FsRep) -> Step<Vec<u8>> {
+    pub fn reply(&mut self, rep: FsRep) -> Step<(Ident, Vec<u8>)> {
         match rep {
-            FsRep::Data(d) => {
+            FsRep::Loaded { file, data: d } => {
+                if *self.file.get_or_insert(file) != file {
+                    return Step::Failed(XferError::Protocol);
+                }
                 if self.data.len() + d.len() > MAX_FILE {
                     return Step::Failed(XferError::TooLarge);
                 }
                 let last = d.len() < MAX_DATA;
                 self.data.extend_from_slice(&d);
                 if last {
-                    Step::Done(core::mem::take(&mut self.data))
+                    Step::Done((file, core::mem::take(&mut self.data)))
                 } else {
                     Step::Request(self.next())
                 }
@@ -101,7 +110,7 @@ impl Loader {
     }
 }
 
-/// Writes a whole file (creating or emptying it first).
+/// Writes a whole document into the temporary file that was created as `path`.
 #[derive(Debug)]
 pub struct Saver {
     path: String,
@@ -128,10 +137,9 @@ impl Saver {
     fn next(&mut self) -> FsReq {
         let end = (self.sent + MAX_DATA).min(self.data.len());
         self.chunk = end - self.sent;
-        FsReq::Write {
+        FsReq::Stage {
             path: self.path.clone(),
             offset: self.sent as u64,
-            truncate: self.sent == 0,
             data: self.data[self.sent..end].to_vec(),
         }
     }

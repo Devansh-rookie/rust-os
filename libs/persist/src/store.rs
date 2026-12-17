@@ -14,6 +14,9 @@ const INODES: u32 = 64;
 pub enum Probe {
     /// Every block of the device is zero: a new disk, safe to format.
     Blank,
+    /// The power went out while a blank disk was being formatted: nothing is stored on it, so the
+    /// format is done again.
+    Interrupted,
     /// Block 0 holds something: it must be a valid ffs volume, whatever its state.
     InUse,
 }
@@ -82,6 +85,8 @@ pub struct Opened<D: BlockDevice> {
 pub struct Store<D: BlockDevice> {
     fs: Fs<D>,
     generation: u64,
+    /// [Vfs::changes] of the tree when it was loaded or last committed.
+    saved: u64,
 }
 
 fn is_zero(b: &[u8; BLOCK_SIZE]) -> bool {
@@ -94,7 +99,11 @@ pub fn probe<D: BlockDevice>(dev: &mut D) -> Result<Probe, OpenError> {
     let mut b = [0u8; BLOCK_SIZE];
     dev.read_block(0, &mut b)?;
     if !is_zero(&b) {
-        return Ok(Probe::InUse);
+        return Ok(if ffs::interrupted_format(dev, INODES)? {
+            Probe::Interrupted
+        } else {
+            Probe::InUse
+        });
     }
     for blk in 1..dev.block_count() {
         dev.read_block(blk, &mut b)?;
@@ -111,7 +120,7 @@ impl<D: BlockDevice> Store<D> {
     /// policy: nothing that fails verification is ever formatted.
     pub fn open(mut dev: D, capacity: usize) -> Result<Opened<D>, OpenError> {
         let origin = match probe(&mut dev)? {
-            Probe::Blank => {
+            Probe::Blank | Probe::Interrupted => {
                 Fs::format(&mut dev, INODES)?;
                 Origin::Formatted
             }
@@ -135,12 +144,17 @@ impl<D: BlockDevice> Store<D> {
             Err(Error::NotFound) => {
                 let mut v = Vfs::new();
                 v.capacity = capacity;
+                v.metadata_capacity = capacity;
                 (v, 0, false)
             }
             Err(e) => return Err(e.into()),
         };
         Ok(Opened {
-            store: Store { fs, generation },
+            store: Store {
+                fs,
+                generation,
+                saved: vfs.changes(),
+            },
             vfs,
             origin,
             found_snapshot: found,
@@ -166,7 +180,18 @@ impl<D: BlockDevice> Store<D> {
         }
         self.fs.write_file(SNAPSHOT_PATH, &bytes)?;
         self.generation = generation;
+        self.saved = vfs.changes();
         Ok(generation)
+    }
+
+    /// [Store::commit], unless nothing in `vfs` has changed since it was loaded or last committed
+    /// (a request that was refused, say): then the disk is not touched and this returns None.
+    /// `vfs` must be the tree this store loaded ([Opened::vfs]).
+    pub fn commit_if_changed(&mut self, vfs: &Vfs) -> Result<Option<u64>, CommitError> {
+        if vfs.changes() == self.saved {
+            return Ok(None);
+        }
+        self.commit(vfs).map(Some)
     }
 
     /// Asks the device to make everything written so far durable.

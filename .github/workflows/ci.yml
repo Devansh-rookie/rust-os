@@ -1,77 +1,88 @@
+# What every pull request has to pass. Slower or rarely-changing checks (Miri, fuzzing, the stable compiler,
+# reproducible builds, the advisory database) are in nightly.yml.
 name: CI
-on: { push: { branches: [main] }, pull_request: {} }
+on:
+  push: { branches: [main] }
+  pull_request: {}
 permissions: { contents: read }
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "clippy,rustfmt,llvm-tools,rust-src" }
-      - run: cargo fmt --all --check
-      - run: cargo clippy -p kernel --target aarch64-unknown-none-softfloat -- -D warnings
-      - name: Clippy for the userland workspace (separate workspace, not covered by the root one)
-        run: cd userland && cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat -- -D warnings
-      - run: cd userland && cargo fmt --all --check
-      - run: cargo hosttest
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
+        with: { tool: "cargo-nextest@0.9,cargo-vet@0.10" }
+      - name: Format (both workspaces)
+        run: |
+          cargo fmt --all --check
+          (cd userland && cargo fmt --all --check)
       - name: Unsafe ratchet (every unsafe site documented, count never grows unnoticed)
         run: sh scripts/check-unsafe.sh
-  # Newest stable compiler: the kernel needs unstable-free Rust only, so a stable regression shows up here first.
-  # Not gating the pinned job: a new stable lint must not block merges, but the build and host tests must pass.
-  stable:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
-      - name: Build the kernel image with the stable toolchain
-        run: cargo +stable build -p kernel --target aarch64-unknown-none-softfloat
-      - run: cargo +stable test --workspace --exclude kernel
-  # There is no older supported compiler: 1.95 and older fail to build the workspace, so the pinned toolchain is the
-  # minimum and rust-toolchain.toml is the single place that names it.
-  # Boot tests: image profile x which virtio devices are present. A missing device is a named variant with
-  # the kernel's explicit SKIPPED line, never a silent skip; a missing host tool fails the job.
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: cargo-deny for the userland workspace (own Cargo.lock, same deny.toml)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with: { manifest-path: userland/Cargo.toml }
+      - name: cargo-vet (every third-party crate audited or exempted; both workspaces share one store)
+        run: |
+          cargo vet --locked
+          cargo vet --locked --manifest-path userland/Cargo.toml --store-path supply-chain
+      - name: Clippy for the kernel, as the product and as the test build, each with and without the development accounts
+        run: |
+          for features in "" dev-accounts selftest selftest,dev-accounts; do
+            echo "clippy: features '$features'"
+            cargo clippy -p kernel --target aarch64-unknown-none-softfloat --features "$features" -- -D warnings
+          done
+      - name: Clippy for the userland workspace (separate workspace, not covered by the root one), without and with the test code
+        run: |
+          cd userland
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat -- -D warnings
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat --features userland/selftest,userland/dev-accounts -- -D warnings
+      # nextest runs the test binaries in parallel; it does not run doctests, and the workspace has none
+      - name: Host tests
+        run: cargo nextest run --workspace --exclude kernel
+  # Every boot-test configuration of one profile: 1, 2 and 4 CPUs, and without disk, NIC or entropy device.
+  # A missing device is a named variant with the kernel's explicit SKIPPED line, never a silent skip.
+  # No `needs: check`: a lint failure must not hide whether the OS still boots.
   boot:
     runs-on: ubuntu-latest
-    needs: check
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         profile: [debug, release]
-        variant: ["", KTEST_NO_DISK, KTEST_NO_NET, KTEST_NO_RNG]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
-      - name: Boot test (QEMU TCG, ${{ matrix.profile }}, ${{ matrix.variant || 'all devices' }})
-        run: |
-          if [ -n "${{ matrix.variant }}" ]; then export "${{ matrix.variant }}=1"; fi
-          KTEST_PROFILE=${{ matrix.profile }} sh scripts/ktest.sh
-      - name: Boot test on 2 CPUs (PSCI bring-up, shared run queue, IPIs)
-        if: matrix.variant == ''
-        run: KTEST_PROFILE=${{ matrix.profile }} KTEST_SMP=2 sh scripts/ktest.sh
-      - name: Boot test on 4 CPUs
-        if: matrix.variant == ''
-        run: KTEST_PROFILE=${{ matrix.profile }} KTEST_SMP=4 sh scripts/ktest.sh
-  faults:
+      - name: Boot tests (QEMU TCG, ${{ matrix.profile }}, all configurations)
+        env: { KTEST_JOBS: "3" }
+        run: sh scripts/ktest-all.sh ${{ matrix.profile }}
+      - name: Keep the serial logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-logs-${{ matrix.profile }}
+          path: target/ktest-logs
+  # The product kernel on the desktop and the console, and the kernels that must crash or power off.
+  system:
     runs-on: ubuntu-latest
-    needs: check
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+      - name: Product boot and desktop test (headless)
+        run: sh scripts/desktop-test.sh
       - name: Fault tests (W^X, stack overflow, heap exhaustion)
         run: sh scripts/fault-tests.sh
       - name: Power tests (PSCI shut down and restart reach QEMU)
         run: sh scripts/power-tests.sh
-  # The release image must rebuild bit for bit from a clean export (same stage directory, fresh target directory).
-  reproducible:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
-      - run: sh scripts/release.sh --verify

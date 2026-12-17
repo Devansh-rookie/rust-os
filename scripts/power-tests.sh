@@ -13,7 +13,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 command -v python3 >/dev/null || { echo "power-tests: python3 is required"; exit 1; }
-cargo kbuild
+cargo kbuild-selftest
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cat >"$dir/qmp.py" <<'PYEOF'
@@ -75,5 +75,13 @@ run() {
   ! grep -q "power-test: FAILED\|Hello Ferrite" "$log" || fail "the kernel went on after the request"
   echo "power test $mode passed"
 }
-run off guest-shutdown Off
-run reset guest-reset Reset
+# the two boots share nothing but the kernel image, so they run side by side
+( run off guest-shutdown Off ) >"$dir/off.out" 2>&1 &
+off=$!
+( run reset guest-reset Reset ) >"$dir/reset.out" 2>&1 &
+reset=$!
+failed=0
+wait "$off" || failed=1
+wait "$reset" || failed=1
+cat "$dir/off.out" "$dir/reset.out"
+exit $failed

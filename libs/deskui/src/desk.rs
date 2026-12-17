@@ -3,7 +3,8 @@
 use crate::clock::Wall;
 use crate::gx::Gx;
 use crate::layout::{R, UserItem, contains, grow, union};
-use crate::login::{Field, Login, Notice, Pending};
+use crate::login::{Asked, Field, Login, Notice, Pending, Secret};
+use crate::paint::{monitor_bars, monitor_rows, monitor_strips};
 use crate::term::TermBuf;
 use crate::theme::*;
 use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
@@ -106,6 +107,9 @@ pub enum Popup {
     Quick,
     /// The user menu (lock, log out, shut down, restart).
     User,
+    /// Asks before this log out, shut down or restart throws away unsaved Editor text. Modal, and
+    /// shown on the login and lock screens too.
+    Confirm(UserItem),
 }
 
 /// Network state for the tray, from the kernel's network stack.
@@ -129,12 +133,35 @@ pub enum Event {
         name: String,
         cred: Cred,
     },
+    /// A name and password to check (only after [`Desk::set_remote_auth`]); the answer goes to
+    /// [`Desk::auth_result`]. `unlock` means the attempt is made on the lock screen: the session
+    /// exists already.
+    Authenticate {
+        name: String,
+        password: Secret,
+        unlock: bool,
+    },
+    /// The system's first password was chosen (only after [`Desk::set_remote_auth`]); the answer
+    /// goes to [`Desk::setup_result`].
+    SetPassword {
+        password: Secret,
+    },
     /// The session ended (its Terminal must be dropped).
     LoggedOut,
     Locked,
     Unlocked,
     Shutdown,
     Restart,
+}
+
+/// Who checks what is typed into the login and lock screens.
+enum Checker {
+    /// Nobody: there is no login screen.
+    None,
+    /// The desktop itself, against an account database it was given (tests, previews).
+    Local(Box<Authenticator>),
+    /// The desktop's owner: attempts go out as events and the answers come back.
+    Remote,
 }
 
 /// The signed-in user.
@@ -217,6 +244,20 @@ fn inflate(r: (i32, i32, i32, i32), m: i32) -> Rect {
 
 type WSnap = (Kind, (i32, i32, i32, i32), bool);
 
+/// What the login or lock screen's form shows; compared before and after an event to damage only
+/// the parts that changed.
+#[derive(PartialEq)]
+struct FormLook {
+    mode: Mode,
+    name: String,
+    dots: usize,
+    focus: Field,
+    notice: Option<Notice>,
+    busy: bool,
+    /// The first password was typed once and is wanted again.
+    confirming: bool,
+}
+
 #[derive(PartialEq)]
 struct Snap {
     wins: Vec<WSnap>,
@@ -239,6 +280,9 @@ pub struct Desk {
     grab: Grab,
     pub term: TermBuf,
     pub(crate) apps: crate::appwin::AppState,
+    /// Editors that held unsaved text when their user's session ended by itself, by user name.
+    /// Each goes back to that user at their next sign-in.
+    kept: Vec<(String, apps::editor::Editor)>,
     pub(crate) fonts: Fonts,
     pub(crate) pointer: Pointer,
     pub(crate) version: &'static str,
@@ -254,7 +298,7 @@ pub struct Desk {
     mode: Mode,
     pub(crate) popup: Popup,
     user: Option<SessionUser>,
-    auth: Option<Authenticator>,
+    auth: Checker,
     pub(crate) login: Login,
     events: Vec<Event>,
     switcher: Option<Switcher>,
@@ -288,6 +332,7 @@ impl Desk {
             grab: Grab::None,
             term: TermBuf::new(),
             apps: crate::appwin::AppState::new("/", apps::settings::Settings::default()),
+            kept: Vec::new(),
             fonts: Self::fonts_for(scale),
             pointer: Self::pointer_for(scale),
             version,
@@ -302,7 +347,7 @@ impl Desk {
             mode: Mode::Desktop,
             popup: Popup::None,
             user: None,
-            auth: None,
+            auth: Checker::None,
             login: Login::new(Vec::new()),
             events: Vec::new(),
             switcher: None,
@@ -353,7 +398,49 @@ impl Desk {
             .map(|u| u.name.clone())
             .collect();
         self.login = Login::new(users);
-        self.auth = Some(auth);
+        self.auth = Checker::Local(Box::new(auth));
+    }
+
+    /// Leaves the checking of passwords to the desktop's owner: an attempt is reported as
+    /// [`Event::Authenticate`] and waits for [`Desk::auth_result`]. No accounts are offered until
+    /// [`Desk::set_accounts`] names them.
+    pub fn set_remote_auth(&mut self) {
+        self.login = Login::new(Vec::new());
+        self.auth = Checker::Remote;
+    }
+
+    /// The accounts to offer on the login screen. With `setup`, no account has a password yet and
+    /// the screen asks for one to be chosen ([`Event::SetPassword`]).
+    pub fn set_accounts(&mut self, users: Vec<String>, setup: bool) {
+        if !matches!(self.auth, Checker::Remote) {
+            return;
+        }
+        self.login.set_accounts(users, setup);
+        self.damage_all();
+    }
+
+    /// Takes the form out of service: no account is offered, nothing can be typed or submitted and
+    /// `why` stays on the screen. Shutting down and restarting still work. A session that is open
+    /// is ended (its unsaved Editor text is kept, as when its shell exits).
+    pub fn close_login(&mut self, why: Notice) {
+        if !matches!(self.auth, Checker::Remote) {
+            return;
+        }
+        self.logout();
+        self.login.closed = Some(why);
+        self.login.set_accounts(Vec::new(), false);
+        self.login.reset();
+        self.login.name.clear();
+        self.damage_all();
+    }
+
+    /// Puts a form that [Desk::close_login] took out of service back into service, for the accounts
+    /// that are set next.
+    pub fn reopen_login(&mut self) {
+        if self.login.closed.take().is_some() {
+            self.login.reset();
+            self.damage_all();
+        }
     }
 
     /// Replaces the audio device behind the volume control.
@@ -385,7 +472,7 @@ impl Desk {
     /// Shows the login screen. Refused when no account database was installed: a login screen that
     /// cannot check anything would be a door without a lock.
     pub fn begin_login(&mut self) -> Result<(), NoAccounts> {
-        if self.auth.is_none() {
+        if matches!(self.auth, Checker::None) {
             return Err(NoAccounts);
         }
         self.user = None;
@@ -453,9 +540,84 @@ impl Desk {
         self.damage_all();
     }
 
-    /// Ends the session and shows the login screen.
+    /// Ends the session and shows the login screen. This is for a session that ends without the
+    /// user having been asked (its shell exited): unsaved Editor text is kept for that user's next
+    /// sign-in. Logging out from the menu or the lock screen asks first and then discards it.
     pub fn logout(&mut self) {
-        if self.user.is_none() || self.auth.is_none() {
+        if matches!(self.auth, Checker::None) {
+            return;
+        }
+        let Some(u) = &self.user else {
+            return;
+        };
+        if self.apps.editor.unsaved() {
+            let name = u.name.clone();
+            let mut editor =
+                core::mem::replace(&mut self.apps.editor, apps::editor::Editor::new("/"));
+            editor.interrupted();
+            self.kept.retain(|(n, _)| *n != name);
+            self.kept.push((name, editor));
+        }
+        self.end_session();
+    }
+
+    /// Gives the signed-in user back the Editor text their previous session left unsaved.
+    pub(crate) fn take_kept_editor(&mut self) -> Option<apps::editor::Editor> {
+        let name = &self.user.as_ref()?.name;
+        let i = self.kept.iter().position(|(n, _)| n == name)?;
+        Some(self.kept.remove(i).1)
+    }
+
+    /// Whether going ahead with `item` would throw away unsaved Editor text.
+    fn loses_text(&self, item: UserItem) -> bool {
+        match item {
+            UserItem::Lock => false,
+            UserItem::Logout => self.apps.editor.unsaved(),
+            UserItem::Shutdown | UserItem::Restart => {
+                self.apps.editor.unsaved() || !self.kept.is_empty()
+            }
+        }
+    }
+
+    /// Does what the user asked for, or first asks them when unsaved text would be lost.
+    fn leave(&mut self, item: UserItem) {
+        if self.loses_text(item) {
+            self.set_popup(Popup::Confirm(item));
+        } else {
+            self.leave_now(item);
+        }
+    }
+
+    fn leave_now(&mut self, item: UserItem) {
+        match item {
+            UserItem::Lock => self.lock(),
+            UserItem::Logout => self.end_session(),
+            UserItem::Shutdown => self.request_power(false),
+            UserItem::Restart => self.request_power(true),
+        }
+    }
+
+    /// A press while the question about unsaved text is up.
+    fn click_confirm(&mut self, item: UserItem) {
+        let (mx, my) = (self.mx, self.my);
+        let l = self.confirm_layout();
+        if contains(l.proceed, mx, my) {
+            self.set_popup(Popup::None);
+            self.leave_now(item);
+        } else if contains(l.cancel, mx, my) || !contains(l.panel, mx, my) {
+            self.set_popup(Popup::None);
+        }
+    }
+
+    /// The question takes every key: Escape and Enter both answer "Cancel".
+    fn key_confirm(&mut self, key: Key) {
+        if matches!(key, Key::Escape | Key::Enter) {
+            self.set_popup(Popup::None);
+        }
+    }
+
+    fn end_session(&mut self) {
+        if self.user.is_none() || matches!(self.auth, Checker::None) {
             return;
         }
         self.user = None;
@@ -662,6 +824,7 @@ impl Desk {
             Popup::None => None,
             Popup::Quick => Some(self.quick_layout().panel),
             Popup::User => Some(self.menu_layout().panel),
+            Popup::Confirm(_) => Some(self.confirm_layout().panel),
         }
     }
 
@@ -896,6 +1059,10 @@ impl Desk {
     fn click_popups(&mut self, mx: i32, my: i32) -> bool {
         match self.popup {
             Popup::None => false,
+            Popup::Confirm(item) => {
+                self.click_confirm(item);
+                true
+            }
             Popup::Quick => {
                 let q = self.quick_layout();
                 if contains(q.panel, mx, my) {
@@ -917,7 +1084,7 @@ impl Desk {
                     if let Some((item, _)) = m.items.iter().find(|(_, r)| contains(*r, mx, my)) {
                         let item = *item;
                         self.set_popup(Popup::None);
-                        self.run_user_item(item);
+                        self.leave(item);
                     }
                     return true;
                 }
@@ -953,29 +1120,78 @@ impl Desk {
         }
     }
 
-    fn run_user_item(&mut self, item: UserItem) {
-        match item {
-            UserItem::Lock => self.lock(),
-            UserItem::Logout => self.logout(),
-            UserItem::Shutdown => self.request_power(false),
-            UserItem::Restart => self.request_power(true),
+    fn form_look(&self) -> FormLook {
+        FormLook {
+            mode: self.mode,
+            name: self.login.name.clone(),
+            dots: self.login.dots(),
+            focus: self.login.focus,
+            notice: self.login.notice,
+            busy: self.login.pending.is_some(),
+            confirming: self.login.confirming(),
+        }
+    }
+
+    /// Damages what the form shows differently now than it did at `before`.
+    fn damage_form(&mut self, before: &FormLook) {
+        let after = self.form_look();
+        if after == *before {
+            return;
+        }
+        if after.mode != before.mode {
+            self.damage_all();
+            return;
+        }
+        let l = self.login_layout();
+        // the name picks the highlighted account and the avatar's initial, a running attempt
+        // changes the button and the focus rings: both are the whole card
+        if after.name != before.name || after.busy != before.busy {
+            self.damage.add(rr(l.card));
+        }
+        if after.focus != before.focus {
+            self.damage.add(rr(l.name));
+            self.damage.add(rr(l.pass));
+        }
+        if after.dots != before.dots {
+            self.damage.add(rr(l.pass));
+        }
+        if after.notice != before.notice || after.confirming != before.confirming {
+            self.damage.add(rr(grow(l.notice, 4)));
         }
     }
 
     fn click_login(&mut self) {
+        if let Popup::Confirm(item) = self.popup {
+            self.click_confirm(item);
+            return;
+        }
         let (mx, my) = (self.mx, self.my);
         let l = self.login_layout();
         if self.login.pending.is_some() {
             return; // an attempt is being checked
         }
+        let before = self.form_look();
         let locked = self.mode == Mode::Locked;
         if locked {
             if contains(l.pass, mx, my) {
                 self.login.focus = Field::Password;
             } else if contains(l.button, mx, my) {
+                self.login.logging_out = false;
                 self.submit();
             } else if contains(l.logout, mx, my) {
-                self.logout();
+                // ending somebody's session takes their password, like unlocking it
+                if self.login.password_len() == 0 {
+                    self.login.notice = Some(Notice::PasswordNeeded);
+                } else {
+                    self.login.logging_out = true;
+                    self.submit();
+                }
+            }
+        } else if self.login.closed.is_some() {
+            if contains(l.shutdown, mx, my) {
+                self.leave(UserItem::Shutdown);
+            } else if contains(l.restart, mx, my) {
+                self.leave(UserItem::Restart);
             }
         } else if let Some((i, _)) = l.chips.iter().find(|(_, r)| contains(*r, mx, my)) {
             self.login.select(*i);
@@ -986,11 +1202,11 @@ impl Desk {
         } else if contains(l.button, mx, my) {
             self.submit();
         } else if contains(l.shutdown, mx, my) {
-            self.request_power(false);
+            self.leave(UserItem::Shutdown);
         } else if contains(l.restart, mx, my) {
-            self.request_power(true);
+            self.leave(UserItem::Restart);
         }
-        self.damage_all();
+        self.damage_form(&before);
     }
 
     fn toggle_max(&mut self, i: usize) {
@@ -1068,6 +1284,10 @@ impl Desk {
     }
 
     fn key_desktop(&mut self, key: Key, m: Mods) -> bool {
+        if matches!(self.popup, Popup::Confirm(_)) {
+            self.key_confirm(key);
+            return true;
+        }
         if key == Key::Tab && m.alt {
             self.alt_tab(m.shift);
             return true;
@@ -1165,6 +1385,14 @@ impl Desk {
         if self.login.pending.is_some() {
             return; // an attempt is being checked
         }
+        if matches!(self.popup, Popup::Confirm(_)) {
+            self.key_confirm(key);
+            return;
+        }
+        if self.login.closed.is_some() {
+            return;
+        }
+        let before = self.form_look();
         let locked = self.mode == Mode::Locked;
         match key {
             Key::Char(c) if !m.ctrl && !m.alt => self.login.type_char(c),
@@ -1184,11 +1412,12 @@ impl Desk {
                 if !locked && self.login.focus == Field::Name && !self.login.name.is_empty() {
                     self.login.focus = Field::Password;
                 } else {
+                    self.login.logging_out = false;
                     self.submit();
                 }
             }
         }
-        self.damage_all();
+        self.damage_form(&before);
     }
 
     /// Starts an attempt with the name and password typed so far. The hash is computed on a later
@@ -1206,42 +1435,116 @@ impl Desk {
             self.login.notice = Some(Notice::EmptyName);
             return;
         }
-        let password = self.login.take_password();
+        let password = if self.login.setup() && self.mode == Mode::Login {
+            // the first password is typed twice before anything is asked
+            match self.login.chosen() {
+                Some(p) => p,
+                None => return,
+            }
+        } else {
+            self.login.take_password()
+        };
         self.login.notice = None;
         self.login.pending = Some(Pending {
             name,
             password,
             painted: false,
         });
-        self.damage_all();
     }
 
     /// Runs the pending attempt once its busy state is on screen.
     fn run_pending(&mut self) {
         let ready = self.login.pending.as_ref().is_some_and(|p| p.painted);
-        if !ready {
+        if !ready || self.login.awaiting.is_some() {
             return;
         }
-        let Some(mut p) = self.login.pending.take() else {
+        let setup = self.login.setup() && self.mode == Mode::Login;
+        let before = self.form_look();
+        let Some(p) = self.login.pending.as_mut() else {
             return;
         };
-        let result = match self.auth.as_mut() {
-            None => Err(Notice::NoAccounts),
-            Some(a) => {
+        let result = match &mut self.auth {
+            Checker::None => Err(Notice::NoAccounts),
+            Checker::Local(a) => {
                 let mut scratch = vec![ZERO_BLOCK; a.scratch_blocks()];
                 let r = a.authenticate(&p.name, &p.password, self.now_ms, &mut scratch);
                 scratch.fill(ZERO_BLOCK);
                 r.map_err(|e| Notice::from_auth(e, self.now_ms))
             }
+            Checker::Remote => {
+                // the form stays busy until the answer arrives
+                let password = Secret::new(core::mem::take(&mut p.password));
+                let (asked, event) = if setup {
+                    (Asked::Setup, Event::SetPassword { password })
+                } else {
+                    let event = Event::Authenticate {
+                        name: p.name.clone(),
+                        password,
+                        unlock: self.mode == Mode::Locked,
+                    };
+                    (Asked::SignIn, event)
+                };
+                self.login.awaiting = Some(asked);
+                self.events.push(event);
+                return;
+            }
+        };
+        let Some(mut p) = self.login.pending.take() else {
+            return;
         };
         p.password.fill(0);
+        self.finish_attempt(p.name, result);
+        self.damage_form(&before);
+    }
+
+    /// The answer to [`Event::Authenticate`]: the account's credential, or why not. Ignored when no
+    /// attempt is waiting for one (the screen was reset meanwhile); returns whether it was taken.
+    pub fn auth_result(&mut self, result: Result<Cred, Notice>) -> bool {
+        if self.login.awaiting != Some(Asked::SignIn) {
+            return false;
+        }
+        let before = self.form_look();
+        self.login.awaiting = None;
+        let Some(p) = self.login.pending.take() else {
+            return false;
+        };
+        self.finish_attempt(p.name, result);
+        self.damage_form(&before);
+        true
+    }
+
+    /// The answer to [`Event::SetPassword`]. On success the screen becomes the ordinary login.
+    pub fn setup_result(&mut self, result: Result<(), Notice>) -> bool {
+        if self.login.awaiting != Some(Asked::Setup) {
+            return false;
+        }
+        self.login.awaiting = None;
+        self.login.pending = None;
+        match result {
+            Ok(()) => {
+                self.login
+                    .set_accounts(vec![authd::firstboot::ACCOUNT.into()], false);
+                self.login.notice = Some(Notice::PasswordSet);
+            }
+            Err(n) => self.login.notice = Some(n),
+        }
+        self.damage_all();
+        true
+    }
+
+    fn finish_attempt(&mut self, name: String, result: Result<Cred, Notice>) {
         match result {
             Err(n) => self.login.notice = Some(n),
             Ok(cred) if self.mode == Mode::Locked => {
                 if self.user.as_ref().is_some_and(|u| u.cred == cred) {
-                    self.mode = Mode::Desktop;
-                    self.login.reset();
-                    self.events.push(Event::Unlocked);
+                    if self.login.logging_out {
+                        self.login.reset();
+                        self.leave(UserItem::Logout);
+                    } else {
+                        self.mode = Mode::Desktop;
+                        self.login.reset();
+                        self.events.push(Event::Unlocked);
+                    }
                 } else {
                     // the password of a different account: not an unlock
                     self.login.notice = Some(Notice::Denied);
@@ -1249,17 +1552,16 @@ impl Desk {
             }
             Ok(cred) => {
                 self.user = Some(SessionUser {
-                    name: p.name.clone(),
+                    name: name.clone(),
                     cred,
                 });
                 self.mode = Mode::Desktop;
                 self.login.reset();
                 self.wins.clear();
                 self.open_default_windows();
-                self.events.push(Event::LoggedIn { name: p.name, cred });
+                self.events.push(Event::LoggedIn { name, cred });
             }
         }
-        self.damage_all();
     }
 
     /// Re-flows the desktop after the screen size changed.
@@ -1316,39 +1618,63 @@ impl Desk {
         if s != self.clock_s || self.frames == 0 {
             self.clock_s = s;
             let mut st = gather();
-            st.redraws = self.frames;
             st.scale = self.scale as u32;
             st.screen_w = (self.w * self.scale) as u32;
             st.screen_h = (self.h * self.scale) as u32;
-            let monitor_changed = Stats {
-                net: self.stats.net,
-                unix_time: self.stats.unix_time,
-                ..st.clone()
-            } != self.stats;
+            // "Frames drawn" is refreshed only together with another number: repainting it is
+            // itself a frame, so on its own it would keep the Monitor repainting forever
+            let shown = |s: &Stats| (monitor_rows(s), monitor_bars(s));
+            let old = shown(&self.stats);
+            st.redraws = self.stats.redraws;
+            if shown(&st) != old {
+                st.redraws = self.frames;
+            }
+            let new = shown(&st);
+            let net_changed = st.net != self.stats.net;
             self.stats = st;
             let wall = Wall::pick(self.stats.unix_time, self.stats.uptime_s);
             let power = self.supply.status();
+            let power_changed = power != self.power;
+            let bar_changed =
+                net_changed || power_changed || wall.bar_text() != self.wall.bar_text();
+            let big_clock_changed = wall.big_text() != self.wall.big_text();
+            let source_changed = wall.source_label() != self.wall.source_label();
             // the bar's right side (clock, tray) is laid out from the wall clock and the power
             // state: damage both the old and the new layout, then update
             let old_bar = self.bar_layout().right;
             self.wall = wall;
             self.power = power;
-            let new_bar = self.bar_layout().right;
-            self.damage.add(rr(union(old_bar, new_bar)));
-            if self.mode != Mode::Desktop {
+            if self.mode == Mode::Desktop {
+                if bar_changed {
+                    let new_bar = self.bar_layout().right;
+                    self.damage.add(rr(union(old_bar, new_bar)));
+                }
+                if self.popup == Popup::Quick && (net_changed || power_changed || source_changed) {
+                    self.damage_popup_area();
+                }
+                let monitor = self
+                    .wins
+                    .iter()
+                    .find(|w| w.kind == Kind::Monitor && !w.minimized);
+                if let Some(strips) = monitor.map(monitor_strips) {
+                    let rows = old.0.iter().zip(&new.0).map(|(a, b)| a != b);
+                    let bars = old.1.iter().zip(&new.1).map(|(a, b)| a != b);
+                    for (strip, changed) in strips.into_iter().zip(rows.chain(bars)) {
+                        if changed {
+                            self.damage.add(rr(strip));
+                        }
+                    }
+                }
+            } else {
                 let l = self.login_layout();
-                if let Some((cx, ty, dy)) = l.clock {
+                if let Some((cx, ty, dy)) = l.clock
+                    && big_clock_changed
+                {
                     self.damage.add(rc(cx - 160, ty - 4, 320, dy - ty + 40));
                 }
                 if self.login.notice.is_some_and(|n| n.is_lock()) {
                     self.damage.add(rr(l.notice));
                 }
-            }
-            if self.popup != Popup::None {
-                self.damage_popup_area();
-            }
-            if monitor_changed {
-                self.damage_kind(Kind::Monitor);
             }
         }
     }

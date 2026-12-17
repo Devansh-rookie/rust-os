@@ -39,6 +39,12 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SPAWN_USER: u64 = 28;
+pub const SYS_SHM_MAP_EXACT: u64 = 29;
+pub const SYS_KILL_JOB: u64 = 30;
+pub const SYS_SPAWN_CAPS_USER: u64 = 31;
+pub const SYS_RECV_REPLY: u64 = 32;
+pub const SYS_FILTER: u64 = 33;
+pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -154,14 +160,28 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     (r0 as i64, r1 as i64)
 }
 
+/// Raw syscall with all six arguments, returning x0.
+pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
+    let r: u64;
+    // SAFETY: svc traps into the kernel, which validates every argument. The registers a call may
+    // set besides x0 (x1 and x2) are declared as outputs.
+    unsafe {
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => _,
+             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
+    }
+    r as i64
+}
+
 pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
 pub const EOVERFLOW: i64 = -75;
-/// Writing to a pipe nobody reads.
+/// Writing to a pipe nobody reads, or sending to an endpoint whose every receiver has exited.
 pub const EPIPE: i64 = -32;
 
-/// Sends a message (and optionally transfers a capability); blocks until received.
+/// Sends a message (and optionally transfers a capability); blocks until received. EPIPE: processes
+/// have received on the endpoint and all of them have exited (an endpoint nobody has received on
+/// yet is waited for).
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }
@@ -188,13 +208,27 @@ pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
 
 /// Like recv_timeout, but also returns the badge of the capability the sender used (0 = unbadged).
 pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
+    recv_call(SYS_RECV, ep, buf, timeout_ms)
+}
+
+/// The two receive calls: same arguments, same three results.
+fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
     unsafe {
-        asm!("svc #0", in("x8") SYS_RECV, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
+        asm!("svc #0", in("x8") n, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
              inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
     }
     (r0 as i64, r1 as i64, r2)
+}
+
+/// Waits for the answer to a request: like [recv_timeout], but ends with EPIPE as soon as no other
+/// process holds a capability to send on `ep` (the server died, or dropped the capability without
+/// answering). Give the server a derived send capability and close your copy of it first; the
+/// capability for `ep` itself may keep its send right.
+pub fn recv_reply(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
+    let (n, h, _) = recv_call(SYS_RECV_REPLY, ep, buf, timeout_ms);
+    (n, h)
 }
 
 /// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no
@@ -352,7 +386,7 @@ pub fn net_resolve(name: &str, timeout_ms: u64) -> Result<[u8; 4], i64> {
 }
 
 /// Gives up network access for this process and everything it spawns later. Irreversible; sockets
-/// already held keep working.
+/// already held keep sending and receiving but can no longer connect, bind or listen.
 pub fn net_drop() -> i64 {
     syscall(SYS_NET_DROP, 0, 0, 0)
 }
@@ -413,8 +447,9 @@ pub fn kill(pid: i64) -> i64 {
     syscall(SYS_KILL, pid as u64, 0, 0)
 }
 
-/// Fills buf with one psinfo record per user process; returns how many, or a negative error
-/// (ERANGE if buf cannot hold them all: nothing is written then).
+/// Fills buf with one psinfo record per user process the caller may see (those of its own uid; a
+/// system process sees all); returns how many, or a negative error (ERANGE if buf cannot hold them
+/// all: nothing is written then).
 pub fn ps(buf: &mut [u8]) -> i64 {
     syscall(SYS_PS, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
@@ -424,6 +459,20 @@ pub fn ps(buf: &mut [u8]) -> i64 {
 pub fn signal_ready() {
     let pid = getpid().to_le_bytes();
     send(0, &pid, NO_CAP);
+}
+
+/// [filter] scope: this process and everything it starts from now on.
+pub const FILTER_SELF: u64 = 0;
+/// [filter] scope: only what this process starts from now on.
+pub const FILTER_CHILDREN: u64 = 1;
+
+/// Narrows the system calls this process or its future children may make: bit n of `mask` allows
+/// call number n, and a call that is not allowed fails with EPERM. The mask is intersected with the
+/// one in force, so nothing is ever given back; children inherit it. Exiting and this call itself
+/// stay allowed. Returns (0 or a negative error, the mask now in force for the scope).
+pub fn filter(mask: u64, scope: u64) -> (i64, u64) {
+    let (r, m) = syscall2(SYS_FILTER, mask, scope, 0);
+    (r, m as u64)
 }
 
 pub fn cap_close(h: u64) -> i64 {
@@ -436,6 +485,21 @@ pub fn shm_create(pages: u64) -> i64 {
 
 pub fn shm_map(h: u64, va: u64) -> i64 {
     syscall(SYS_SHM_MAP, h, va, 0)
+}
+
+/// Maps a shared-memory object at va only if it has exactly `pages` pages (EINVAL otherwise),
+/// writable or read-only as asked; a writable mapping needs R_WRITE on the capability (EPERM
+/// otherwise). Nothing is mapped on an error. Use this for objects received from a client.
+pub fn shm_map_exact(h: u64, va: u64, pages: u64, writable: bool) -> i64 {
+    syscall5(SYS_SHM_MAP_EXACT, [h, va, pages, u64::from(writable), 0]).0
+}
+
+/// Kills every live process of the job headed by `pid`, a child this system process started: the
+/// child itself and everything that descends from it. Keeps working after `pid` has exited, as long
+/// as a descendant lives. Returns how many processes were told to die, or ESRCH (-3) if the job has
+/// no live process or was not started by the caller.
+pub fn kill_job(pid: i64) -> i64 {
+    syscall(SYS_KILL_JOB, pid as u64, 0, 0)
 }
 
 /// Removes the mapping of a shared-memory object that starts at va.
@@ -454,7 +518,9 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
-/// A capability for the console's input (kind 0) or output (kind 1). Not available to utilities.
+/// A capability for the console's input or output. Not available to utilities. Output can be had by
+/// any other process; input is a copy of a capability for it that the caller holds with R_GRANT,
+/// and EPERM without one.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
@@ -500,6 +566,28 @@ const EINVAL_: i64 = -22;
 /// are the given (handle, rights mask) pairs, in order (at most 8). Negative errors as for [spawn];
 /// EBADF if a handle is not valid, EPERM if one may not be passed on.
 pub fn spawn_caps(name: &str, args: &[&str], caps: &[(u64, u64)]) -> i64 {
+    spawn_caps_call(SYS_SPAWN_CAPS, name, args, caps, 0)
+}
+
+/// Like [spawn_caps], but the child runs as the user `uid` (as with [spawn_user]: system processes
+/// only, never a system program).
+pub fn spawn_caps_user(name: &str, args: &[&str], caps: &[(u64, u64)], uid: u32) -> i64 {
+    spawn_caps_call(SYS_SPAWN_CAPS_USER, name, args, caps, (uid as u64) << 32)
+}
+
+/// [spawn_caps_user] for a child that must have no network access.
+pub fn spawn_caps_user_nonet(name: &str, args: &[&str], caps: &[(u64, u64)], uid: u32) -> i64 {
+    spawn_caps_call(
+        SYS_SPAWN_CAPS_USER,
+        name,
+        args,
+        caps,
+        1 << 8 | (uid as u64) << 32,
+    )
+}
+
+/// `high` is or-ed into the capability count (options and uid of SYS_SPAWN_CAPS_USER).
+fn spawn_caps_call(n_sys: u64, name: &str, args: &[&str], caps: &[(u64, u64)], high: u64) -> i64 {
     let mut blob = [0u8; spawnargs::MAX_BYTES];
     let Ok(n) = spawnargs::encode(args, &mut blob) else {
         return -22; // EINVAL
@@ -516,9 +604,9 @@ pub fn spawn_caps(name: &str, args: &[&str], caps: &[(u64, u64)]) -> i64 {
     // SAFETY: svc into the kernel with six arguments; the kernel validates the name, argument and
     // capability-list buffers (the list is not read when the count is zero).
     unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN_CAPS, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
+        asm!("svc #0", in("x8") n_sys, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
              in("x2") blob.as_ptr() as u64, in("x3") n as u64, in("x4") list.as_ptr() as u64,
-             in("x5") caps.len() as u64, options(nostack));
+             in("x5") caps.len() as u64 | high, options(nostack));
     }
     r as i64
 }
@@ -550,6 +638,36 @@ pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
     }
 }
 
+/// Starts a program from the bytes of an executable file, as [spawn_args] starts an embedded one.
+/// `argv[0]` must be the file's absolute path and becomes the new process's name; the program
+/// receives the arguments after it.
+pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(argv, &mut blob) {
+        Ok(n) => spawn_image_raw(
+            image.as_ptr() as u64,
+            image.len() as u64,
+            &blob[..n],
+            cap,
+            mask,
+        ),
+        Err(_) => -22, // EINVAL
+    }
+}
+
+/// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for
+/// tests of hostile values).
+pub fn spawn_image_raw(ptr: u64, len: u64, blob: &[u8], cap: u64, mask: u64) -> i64 {
+    let r: u64;
+    // SAFETY: svc into the kernel with six arguments; the kernel validates both buffers.
+    unsafe {
+        asm!("svc #0", in("x8") SYS_SPAWN_IMAGE, inlateout("x0") ptr => r, in("x1") len,
+             in("x2") blob.as_ptr() as u64, in("x3") blob.len() as u64, in("x4") cap,
+             in("x5") mask, options(nostack));
+    }
+    r as i64
+}
+
 /// Spawn with a raw argument blob (for tests that send malformed ones); empty means no arguments.
 pub fn spawn_blob(name: &str, cap: u64, mask: u64, blob: &[u8]) -> i64 {
     spawn_raw(name, cap, mask, blob.as_ptr() as u64, blob.len() as u64)
@@ -557,14 +675,8 @@ pub fn spawn_blob(name: &str, cap: u64, mask: u64, blob: &[u8]) -> i64 {
 
 /// Spawn with an argument pointer and length exactly as given (for tests of hostile values).
 pub fn spawn_raw(name: &str, cap: u64, mask: u64, ptr: u64, len: u64) -> i64 {
-    let r: u64;
-    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
-    // buffers and never reads them when the length is zero.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
-             in("x2") cap, in("x3") mask, in("x4") ptr, in("x5") len, options(nostack));
-    }
-    r as i64
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall6(SYS_SPAWN, [at, n, cap, mask, ptr, len])
 }
 
 /// Starts a program as the user `uid` (the kernel allows this only to a system process, and never for
@@ -601,14 +713,8 @@ pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32
 
 /// [spawn_user] with the mask word exactly as given (for tests of hostile values).
 pub fn spawn_user_raw(name: &str, cap: u64, mask_and_uid: u64, ptr: u64, len: u64) -> i64 {
-    let r: u64;
-    // SAFETY: svc into the kernel with six arguments; the kernel validates the name and argument
-    // buffers and never reads them when the length is zero.
-    unsafe {
-        asm!("svc #0", in("x8") SYS_SPAWN_USER, inlateout("x0") name.as_ptr() as u64 => r, in("x1") name.len() as u64,
-             in("x2") cap, in("x3") mask_and_uid, in("x4") ptr, in("x5") len, options(nostack));
-    }
-    r as i64
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall6(SYS_SPAWN_USER, [at, n, cap, mask_and_uid, ptr, len])
 }
 
 /// Pages the caller's job holds and the job's limit (SYS_SANDBOX_INFO, selector 1).
@@ -631,7 +737,8 @@ pub fn args<'a>(ptr: usize, len: usize) -> Result<spawnargs::Args<'a>, spawnargs
 
 /// Reads console input into buf: waits until at least one byte arrives (returns how many), or
 /// timeout_ms passes (-ETIMEDOUT; FOREVER waits without limit, 0 only looks), or input was lost
-/// since the last call (-EOVERFLOW, nothing consumed), or the process is killed.
+/// since the last call (-EOVERFLOW, nothing consumed), or the process is killed. Needs a capability
+/// for console input somewhere in the caller's table (-EPERM without one).
 pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
     syscall(
         SYS_CONSOLE_READ,

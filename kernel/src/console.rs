@@ -107,6 +107,11 @@ pub fn read(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError> {
 
 fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError> {
     loop {
+        // before anything is taken: a reader that was killed (its session ended) must not swallow
+        // input that is meant for the next one, such as a name typed at the login prompt
+        if crate::sched::killed_user() {
+            return Err(ReadError::Killed);
+        }
         poll_rx();
         {
             let mut ring = RX.lock();
@@ -116,9 +121,6 @@ fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError
             if !ring.is_empty() {
                 return Ok(ring.read(out));
             }
-        }
-        if crate::sched::killed_user() {
-            return Err(ReadError::Killed);
         }
         if crate::sched::deadline_passed(deadline) {
             return Err(ReadError::Timeout);
@@ -131,16 +133,47 @@ fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError
     }
 }
 
-/// Writes raw bytes (user program output) to the UART.
-pub fn write_bytes(b: &[u8]) {
-    with_out(|| {
-        for &c in b {
-            if c == b'\n' {
-                put(b'\r');
+/// A long write is split after the last line end within this many bytes.
+const WRITE_CHUNK: usize = 512;
+/// Most bytes written to the UART in one hold of the output lock. A line up to this long is never
+/// split, so output from other processes cannot land in the middle of it.
+const MAX_LINE: usize = 2048;
+
+/// Writes raw bytes (user program output) to the UART. A long write goes out in chunks of whole
+/// lines, with the lock released and interrupts let in between them (only a line longer than
+/// [MAX_LINE] is split); it stops early if the calling process is killed.
+pub fn write_bytes(mut b: &[u8]) {
+    loop {
+        let n = if b.len() <= WRITE_CHUNK {
+            b.len()
+        } else {
+            let end = |i: usize| i + 1;
+            match b[..WRITE_CHUNK].iter().rposition(|&c| c == b'\n') {
+                Some(i) => end(i),
+                None => {
+                    let cap = b.len().min(MAX_LINE);
+                    b[..cap].iter().position(|&c| c == b'\n').map_or(cap, end)
+                }
             }
-            put(c);
+        };
+        let (now, rest) = b.split_at(n);
+        with_out(|| {
+            for &c in now {
+                if c == b'\n' {
+                    put(b'\r');
+                }
+                put(c);
+            }
+        });
+        if rest.is_empty() {
+            return;
         }
-    });
+        b = rest;
+        crate::sched::preempt_point();
+        if crate::sched::killed_user() {
+            return;
+        }
+    }
 }
 
 pub fn _print(args: fmt::Arguments) {

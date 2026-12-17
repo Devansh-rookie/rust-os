@@ -9,7 +9,12 @@
 use sandbox::{Class, MAX_JOB_PROCS, MAX_SPAWN_DEPTH, SYSTEM_PROGRAMS};
 use userland::*;
 
+#[path = "probe/authority.rs"]
+mod authority;
+
 const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
 
@@ -44,6 +49,35 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
+        (Some("kernel"), _) => kernel(),
+        (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
+        (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("console-holder"), _) => authority::console_holder(),
+        (Some("ps-own"), _) => authority::ps_own(),
+        (Some("filter-self"), _) => authority::filter_self(),
+        (Some("filter-children"), _) => authority::filter_children(),
+        (Some("filter-image"), _) => authority::filter_image(),
+        (Some("filter-child"), _) => authority::filter_child(),
+        (Some("filter-grandchild"), _) => authority::filter_grandchild(),
+        (Some("fuzz"), _) => authority::fuzz(),
+        (Some("serve-once"), _) => serve_once(),
+        (Some("poll-once"), _) => poll_once(),
+        (Some("poll-and-die"), _) => poll_and_die(),
+        (Some("poll-then-serve"), _) => poll_then_serve(),
+        (Some("poll-until-told"), _) => poll_until_told(),
+        (Some("reply-server"), _) => reply_server(),
+        (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
+        (Some("linger"), _) => {
+            sleep_ms(1500);
+            exit(0)
+        }
+        (Some("orphaner"), _) => orphaner(),
+        (Some("caps-user"), _) => caps_user(),
+        (Some("confined"), _) => confined(),
+        (Some("confined-child"), _) => confined_child(),
+        (Some("thread-pointer"), _) => thread_pointer_child(),
+        (Some("read-counter"), _) => read_counter(),
+        (Some("mask-irqs"), _) => mask_irqs(),
         _ => fail(2, "unknown mode"),
     }
 }
@@ -133,6 +167,7 @@ fn asuser() -> ! {
     // exceeds the limit
     let (base, limit) = job_pages();
     let mut n = 0u64;
+    let mut map_refused = false;
     loop {
         if n == 600 {
             fail(65, "the memory bomb was never stopped");
@@ -144,8 +179,18 @@ fn asuser() -> ! {
         if h < 0 {
             fail(66, "the memory bomb failed with another error");
         }
-        if shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 {
-            fail(72, "cannot map the shared memory");
+        match shm_map(h as u64, SHM_BASE + n * 0x1_0000) {
+            0 => {}
+            // the page table for the mapping did not fit any more: with the object still held, the
+            // next object cannot fit either
+            ENOMEM => {
+                if shm_create(16) != ENOMEM || cap_close(h as u64) != 0 {
+                    fail(74, "the quota refused a mapping but not the next object");
+                }
+                map_refused = true;
+                break;
+            }
+            _ => fail(72, "cannot map the shared memory"),
         }
         if cap_close(h as u64) != 0 {
             fail(69, "cannot close a handle");
@@ -156,7 +201,9 @@ fn asuser() -> ! {
         }
     }
     let (full, _) = job_pages();
-    if limit - full >= 16 || n == 0 {
+    // (an object the quota refused to map has been closed again, which leaves exactly its pages free)
+    let short = limit - full < 16 || (map_refused && limit - full == 16);
+    if !short || n == 0 {
         fail(68, "the bomb stopped before the limit");
     }
     for i in 0..n {
@@ -218,6 +265,573 @@ fn nonet_child() -> ! {
     exit(0)
 }
 
+/// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
+/// exit status names the failing check.
+fn kernel() -> ! {
+    poller_is_not_a_server();
+    poller_that_dies_with_a_client_waiting();
+    poller_that_dies_after_the_server_looked();
+    poller_that_outlives_the_last_one();
+    file_session_after_an_abandoned_answer();
+    dead_server();
+    dead_reply_server();
+    map_exact();
+    kill_orphaned_job();
+    spawn_caps_as_user();
+    el0_state();
+    long_write();
+    authority::run();
+    uprintln!("sandbox-probe: kernel primitives OK");
+    exit(0)
+}
+
+/// shm_map_exact maps only an object of exactly the stated size, and writable only with R_WRITE.
+fn map_exact() {
+    let h = shm_create(2);
+    if h < 0 {
+        fail(130, "no shared memory");
+    }
+    let h = h as u64;
+    let va = SHM_BASE;
+    for pages in [0, 1, 3, u64::MAX] {
+        if shm_map_exact(h, va, pages, false) != EINVAL {
+            fail(131, "an object of another size was mapped");
+        }
+    }
+    if syscall5(SYS_SHM_MAP_EXACT, [h, va, 2, 2, 0]).0 != EINVAL {
+        fail(132, "a writable flag that is neither 0 nor 1 was accepted");
+    }
+    let ro = cap_derive(h, R_MAP);
+    let nomap = cap_derive(h, R_WRITE);
+    if ro < 0 || nomap < 0 {
+        fail(133, "cannot derive");
+    }
+    if shm_map_exact(ro as u64, va, 2, true) != EPERM {
+        fail(134, "a writable mapping without R_WRITE");
+    }
+    if shm_map_exact(nomap as u64, va, 2, false) != EPERM {
+        fail(135, "a mapping without R_MAP");
+    }
+    if shm_map_exact(63, va, 2, false) != EBADF {
+        fail(136, "a handle that does not exist was mapped");
+    }
+    // none of the refused calls mapped anything
+    if shm_unmap(va) != EINVAL {
+        fail(137, "a refused call left a mapping");
+    }
+    // whether the kernel may write into the mapping on our behalf tells how it was mapped
+    let writes = || syscall(SYS_PS, va, 2 * 4096, 0);
+    if shm_map_exact(h, va, 2, false) != 0 {
+        fail(138, "cannot map read-only");
+    }
+    if writes() != EFAULT {
+        fail(139, "a read-only mapping is writable");
+    }
+    if shm_unmap(va) != 0 || shm_map_exact(h, va, 2, true) != 0 {
+        fail(140, "cannot map writable");
+    }
+    if writes() < 0 {
+        fail(141, "a writable mapping is not writable");
+    }
+    if shm_unmap(va) != 0 {
+        fail(142, "cannot unmap");
+    }
+    for c in [h, ro as u64, nomap as u64] {
+        cap_close(c);
+    }
+}
+
+/// kill_job reaches a grandchild whose parent, the head of the job, has already exited.
+fn kill_orphaned_job() {
+    let Ok((r, w)) = pipe() else {
+        fail(150, "no pipe")
+    };
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(151, "a process could end a job it did not start");
+    }
+    let head = spawn_args("sandbox-probe", &["orphaner"], w, R_SEND | R_GRANT);
+    if head < 0 {
+        fail(152, "cannot start the head of the job");
+    }
+    cap_close(w);
+    if reap() != 0 {
+        fail(153, "the head of the job failed");
+    }
+    // the grandchild holds the only write end left, so end of file means it is gone
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 100) != ETIMEDOUT {
+        fail(154, "the grandchild is not running");
+    }
+    if kill_job(head) != 1 {
+        fail(155, "the orphaned grandchild was not reached");
+    }
+    if stream_read(r, &mut b, 5000) != 0 {
+        fail(156, "the orphaned grandchild did not die");
+    }
+    let t0 = uptime_ms();
+    while kill_job(head) != ESRCH {
+        if uptime_ms() > t0 + 3000 {
+            fail(157, "a job with no live process still exists");
+        }
+        sleep_ms(10);
+    }
+    cap_close(r);
+}
+
+/// Head of a job: starts a process that stays, hands it the pipe and exits.
+fn orphaner() -> ! {
+    if kill_job(getpid() as i64) != ESRCH {
+        fail(160, "an unprivileged process could end its own job");
+    }
+    if spawn_args("sandbox-probe", &["nap"], 0, R_SEND) < 0 {
+        fail(161, "cannot start the grandchild");
+    }
+    exit(0)
+}
+
+/// spawn_caps_user: the child runs as the uid and holds the capabilities it was given.
+fn spawn_caps_as_user() {
+    let Ok((r, w)) = pipe() else {
+        fail(170, "no pipe")
+    };
+    let caps = [(w, R_SEND)];
+    if spawn_caps_user("sandbox-probe", &["caps-user"], &caps, u32::MAX) != EINVAL {
+        fail(171, "uid u32::MAX was accepted");
+    }
+    if spawn_caps_user("login", &[], &caps, USER_UID) != EPERM {
+        fail(172, "a system program was started as a user");
+    }
+    let name = "sandbox-probe";
+    for (a5, want) in [
+        (1u64 << 9 | (USER_UID as u64) << 32, EINVAL),
+        (9 | (USER_UID as u64) << 32, -7),
+    ] {
+        let got: u64;
+        // SAFETY: svc into the kernel, which validates all six arguments; only registers come back.
+        unsafe {
+            core::arch::asm!("svc #0", in("x8") SYS_SPAWN_CAPS_USER, inlateout("x0") name.as_ptr() as u64 => got,
+                 in("x1") name.len() as u64, in("x2") 0u64, in("x3") 0u64, in("x4") 0u64,
+                 in("x5") a5, options(nostack));
+        }
+        if got as i64 != want {
+            fail(173, "stray bits or too many capabilities were accepted");
+        }
+    }
+    if spawn_caps_user(name, &["caps-user"], &caps, USER_UID) < 0 {
+        fail(174, "cannot start a child as a user with capabilities");
+    }
+    cap_close(w);
+    let mut b = [0u8; 1];
+    if stream_read(r, &mut b, 5000) != 1 || b[0] != b'u' {
+        fail(175, "the child did not use the capability it was given");
+    }
+    if reap() != 0 {
+        fail(176, "the user child failed");
+    }
+    cap_close(r);
+}
+
+fn caps_user() -> ! {
+    if identity() != (Class::Session.as_u64(), USER_UID as u64, 1) {
+        fail(180, "child is not (session, uid 1000, depth 1)");
+    }
+    // not for its own uid, not for root and not for anybody else
+    for uid in [USER_UID, 0, 1001] {
+        if spawn_caps_user("sandbox-probe", &["inherit"], &[], uid) != EPERM
+            || spawn_caps_user_nonet("sandbox-probe", &["inherit"], &[], uid) != EPERM
+        {
+            fail(181, "an unprivileged process used spawn_caps_user");
+        }
+    }
+    if stream_write(0, b"u", 1000) != 1 {
+        fail(182, "cannot write to the given pipe");
+    }
+    exit(0)
+}
+
+/// Started by the kernel under a utility's name, so it is confined. It starts a program that is no
+/// utility and reports over the pipe in handle 0 whether that child is confined too (a confined
+/// process cannot print), and then whether a confined child can kill what it should: its own
+/// child, and not its sibling.
+fn confined() -> ! {
+    let verdict = if console_cap(true) != EPERM {
+        b'p' // not confined itself: the test is not testing anything
+    } else if spawn_args("sandbox-probe", &["confined-child"], NO_CAP, 0) < 0 {
+        b's'
+    } else {
+        match reap() {
+            0 => kill_scope(),
+            _ => b'n',
+        }
+    };
+    stream_write(0, &[verdict], 1000);
+    exit(0)
+}
+
+/// Starts a sibling that ends by itself and a confined program that is told the sibling's pid.
+fn kill_scope() -> u8 {
+    let sibling = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
+    if sibling < 0 {
+        return b's';
+    }
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut n = sibling as u64;
+    while n != 0 {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let pid = core::str::from_utf8(&digits[at..]).unwrap_or("0");
+    let killer = spawn_args("sandbox-probe", &["confined-killer", pid], NO_CAP, 0);
+    if killer < 0 {
+        return b's';
+    }
+    let mut verdict = b'?';
+    let mut sibling_status = -1;
+    for _ in 0..2 {
+        let (p, code) = wait();
+        if p == killer {
+            verdict = match code {
+                0 => b'y',
+                1 => b'o',
+                2 => b'k',
+                _ => b'?',
+            };
+        } else if p == sibling {
+            sibling_status = code;
+        }
+    }
+    match (verdict, sibling_status) {
+        (b'y', 0) => b'y',
+        (b'y', _) => b'k',
+        (v, _) => v,
+    }
+}
+
+/// A confined program that is no utility: it may kill the child it starts (exit 1 if it cannot) and
+/// must not be able to kill its sibling (exit 2 if it can).
+fn confined_killer(sibling: &str) -> ! {
+    let Ok(sibling) = sibling.parse::<i64>() else {
+        exit(3)
+    };
+    if kill(sibling) != ESRCH {
+        exit(2)
+    }
+    let own = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
+    if own < 0 {
+        exit(3)
+    }
+    if kill(own) != 0 || reap() != 137 {
+        exit(1)
+    }
+    exit(0)
+}
+
+fn confined_child() -> ! {
+    let mut b = [0u8; 1];
+    let free = write(1, b"") != EPERM
+        || console_cap(false) != EPERM
+        || console_cap(true) != EPERM
+        || console_read(&mut b, 0) != EPERM;
+    exit(u64::from(free))
+}
+
+fn thread_pointer() -> u64 {
+    let v: u64;
+    // SAFETY: TPIDR_EL0 is readable at EL0 and reading it has no side effects.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn set_thread_pointer(v: u64) {
+    // SAFETY: TPIDR_EL0 is writable at EL0 and nothing in these programs uses it.
+    unsafe { core::arch::asm!("msr tpidr_el0, {}", in(reg) v, options(nomem, nostack)) };
+}
+
+/// TPIDR_EL0 belongs to one process, and EL0 can neither read the counters nor mask interrupts.
+fn el0_state() {
+    const MINE: u64 = 0x5ec2_e75e_c2e7_0001;
+    set_thread_pointer(MINE);
+    if spawn_args("sandbox-probe", &["thread-pointer"], NO_CAP, 0) < 0 {
+        fail(190, "cannot start the thread-pointer probe");
+    }
+    if reap() != 0 {
+        fail(191, "a process saw another process's TPIDR_EL0");
+    }
+    if thread_pointer() != MINE {
+        fail(192, "TPIDR_EL0 was not preserved across a context switch");
+    }
+    set_thread_pointer(0);
+    for (mode, what) in [
+        ("read-counter", "EL0 read the virtual counter"),
+        ("mask-irqs", "EL0 masked interrupts"),
+    ] {
+        if spawn_args("sandbox-probe", &[mode], NO_CAP, 0) < 0 {
+            fail(193, "cannot start a trap probe");
+        }
+        if reap() != 139 {
+            fail(194, what);
+        }
+    }
+}
+
+fn thread_pointer_child() -> ! {
+    let seen = thread_pointer();
+    set_thread_pointer(0xbad);
+    sleep_ms(30);
+    exit(u64::from(seen != 0 || thread_pointer() != 0xbad))
+}
+
+fn read_counter() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); it only writes a register if not.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) _, options(nomem, nostack)) };
+    exit(0)
+}
+
+fn mask_irqs() -> ! {
+    // SAFETY: expected to trap (the kernel ends the process); if not, the mask is cleared again.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #2",
+            "msr daifclr, #2",
+            options(nomem, nostack)
+        )
+    };
+    exit(0)
+}
+
+/// One console write of several chunks: it comes back whole, and the kernel's test script checks
+/// that every line of it arrived intact.
+fn long_write() {
+    const LINE: &[u8] = b"sandbox-probe: long write line\n";
+    let mut text = [0u8; 64 * LINE.len()];
+    for l in text.chunks_exact_mut(LINE.len()) {
+        l.copy_from_slice(LINE);
+    }
+    if write(1, &text) != text.len() as i64 {
+        fail(200, "a long console write did not complete");
+    }
+}
+
+/// Receives one message, stays alive for a while without receiving again, then exits.
+fn serve_once() -> ! {
+    let mut buf = [0u8; 256];
+    if recv(0, &mut buf).0 < 0 {
+        fail(110, "the server could not receive");
+    }
+    sleep_ms(300);
+    exit(0)
+}
+
+/// Looks once for a message on the endpoint in handle 0 and exits.
+fn poll_once() -> ! {
+    let mut buf = [0u8; 256];
+    if recv_timeout(0, &mut buf, 0).0 != ETIMEDOUT {
+        fail(100, "the poller received something");
+    }
+    exit(0)
+}
+
+/// A process that only looked for a message and went away was never the endpoint's server: senders
+/// keep waiting for the real one.
+fn poller_is_not_a_server() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(101, "no endpoint");
+    }
+    let ep = ep as u64;
+    if spawn_args("sandbox-probe", &["poll-once"], ep, R_RECV) < 0 {
+        fail(102, "cannot start the poller");
+    }
+    if reap() != 0 {
+        fail(103, "the poller failed");
+    }
+    if send_timeout(ep, b"early", NO_CAP, 50) != ETIMEDOUT {
+        fail(104, "a poller that exited made the endpoint look dead");
+    }
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(105, "cannot start the server");
+    }
+    if send(ep, b"one", NO_CAP) != 0 {
+        fail(106, "the real server was not reached");
+    }
+    if reap() != 0 {
+        fail(107, "the server failed");
+    }
+    if send(ep, b"two", NO_CAP) != EPIPE {
+        fail(108, "a sender was not told that the real server died");
+    }
+    cap_close(ep);
+}
+
+/// Is handed an endpoint over the one in handle 0, looks there once for a message, says that it has
+/// looked by receiving again, and exits a while later without ever receiving on it again.
+fn poll_and_die() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(122, "the poller could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 {
+        fail(123, "the poller was not asked whether it has looked");
+    }
+    sleep_ms(600);
+    exit(0)
+}
+
+/// A server that only ever looked (its receive timed out) and dies with a client queued behind it
+/// will not take that message: the client is told, instead of waiting for ever.
+fn poller_that_dies_with_a_client_waiting() {
+    let (ep, sync) = (ep_create(), ep_create());
+    if ep < 0 || sync < 0 {
+        fail(124, "no endpoint");
+    }
+    let (ep, sync) = (ep as u64, sync as u64);
+    if spawn_args("sandbox-probe", &["poll-and-die"], sync, R_RECV) < 0 {
+        fail(125, "cannot start the poller");
+    }
+    let theirs = cap_derive(ep, R_RECV | R_GRANT);
+    if theirs < 0 || send(sync, b"here", theirs as u64) != 0 || send(sync, b"looked?", NO_CAP) != 0
+    {
+        fail(126, "the poller did not look");
+    }
+    cap_close(theirs as u64);
+    if send_timeout(ep, b"anybody?", NO_CAP, 5000) != EPIPE {
+        fail(
+            127,
+            "a sender was not told that the poller it waited for died",
+        );
+    }
+    if reap() != 0 {
+        fail(128, "the poller failed");
+    }
+    cap_close(ep);
+    cap_close(sync);
+}
+
+/// Serves requests that come with a capability to answer on: "echo" is answered and the capability
+/// closed; "die" is taken, sat on for a while and never answered.
+fn reply_server() -> ! {
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, reply) = recv(0, &mut buf);
+        if n < 0 || reply < 0 {
+            fail(210, "the reply server got no request");
+        }
+        if &buf[..n as usize] == b"die" {
+            sleep_ms(400);
+            exit(0)
+        }
+        if send(reply as u64, b"ok", NO_CAP) != 0 {
+            fail(211, "the reply was not taken");
+        }
+        cap_close(reply as u64);
+    }
+}
+
+/// A client waiting for the answer of a server that died gets EPIPE: it waits with recv_reply, which
+/// ends when nobody else holds a capability to send the answer with.
+fn dead_reply_server() {
+    let (ep, reply) = (ep_create(), ep_create());
+    if ep < 0 || reply < 0 {
+        fail(212, "no endpoint");
+    }
+    let (ep, reply) = (ep as u64, reply as u64);
+    let mut buf = [0u8; 256];
+    // nobody was ever given a way to answer: there is nothing to wait for
+    if recv_reply(reply, &mut buf, FOREVER).0 != EPIPE {
+        fail(213, "waited for an answer nobody can send");
+    }
+    // a plain receive is what a server does and keeps waiting for capabilities yet to be handed out
+    if recv_timeout(reply, &mut buf, 30).0 != ETIMEDOUT {
+        fail(214, "a plain receive was ended");
+    }
+    let send_only = cap_derive(reply, R_SEND);
+    if send_only < 0 || recv_reply(send_only as u64, &mut buf, 30).0 != EPERM {
+        fail(215, "waited for an answer without the receive right");
+    }
+    cap_close(send_only as u64);
+    if spawn_args("sandbox-probe", &["reply-server"], ep, R_RECV) < 0 {
+        fail(216, "cannot start the reply server");
+    }
+    let ask = |what: &[u8]| {
+        let tx = cap_derive(reply, R_SEND | R_GRANT);
+        if tx < 0 || send(ep, what, tx as u64) != 0 {
+            fail(217, "the reply server did not take the request");
+        }
+        cap_close(tx as u64);
+    };
+    // answered, several times over: the server closes its capability right after each answer
+    for _ in 0..20 {
+        ask(b"echo");
+        if recv_reply(reply, &mut buf, FOREVER).0 != 2 || &buf[..2] != b"ok" {
+            fail(218, "the answer of a live server was lost");
+        }
+    }
+    // not answered: a deadline still works while the server lives, and without one the wait ends
+    // when the server is gone
+    ask(b"die");
+    if recv_reply(reply, &mut buf, 50).0 != ETIMEDOUT {
+        fail(219, "a live server that has not answered yet looks dead");
+    }
+    if recv_reply(reply, &mut buf, FOREVER).0 != EPIPE {
+        fail(
+            220,
+            "a client was not told that the server died before answering",
+        );
+    }
+    if reap() != 0 {
+        fail(221, "the reply server failed");
+    }
+    cap_close(ep);
+    cap_close(reply);
+}
+
+/// A client of a server that died gets EPIPE; a server that has not started yet does not look dead.
+fn dead_server() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(111, "no endpoint");
+    }
+    let ep = ep as u64;
+    if send_timeout(ep, b"early", NO_CAP, 50) != ETIMEDOUT {
+        fail(112, "an endpoint nobody has received on yet looks dead");
+    }
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(113, "cannot start the server");
+    }
+    if send(ep, b"one", NO_CAP) != 0 {
+        fail(114, "the server did not take the first message");
+    }
+    // the server is alive but not receiving: this waits until it exits, with no timeout
+    if send(ep, b"two", NO_CAP) != EPIPE {
+        fail(115, "a sender was not told that the server died");
+    }
+    if reap() != 0 {
+        fail(116, "the server failed");
+    }
+    if send(ep, b"three", NO_CAP) != EPIPE {
+        fail(117, "a new sender was not told that the server is dead");
+    }
+    // a restarted server brings the endpoint back
+    if spawn_args("sandbox-probe", &["serve-once"], ep, R_RECV) < 0 {
+        fail(118, "cannot restart the server");
+    }
+    let t0 = uptime_ms();
+    loop {
+        match send_timeout(ep, b"four", NO_CAP, 1000) {
+            0 => break,
+            EPIPE if uptime_ms() < t0 + 5000 => sleep_ms(10),
+            _ => fail(119, "the restarted server was not reached"),
+        }
+    }
+    if reap() != 0 {
+        fail(120, "the restarted server failed");
+    }
+    cap_close(ep);
+}
+
 /// The system process: starts the unprivileged probe, then shows system spawns still work.
 fn system() -> ! {
     if identity() != (Class::System.as_u64(), 0, 0) {
@@ -242,6 +856,216 @@ fn system() -> ! {
 }
 
 /// The attacker: a session process one spawn below the system probe.
+/// Like [poll_and_die], but it is the server: it comes back for the message after a while.
+fn poll_then_serve() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(143, "the server could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 {
+        fail(144, "the server was not asked whether it has looked");
+    }
+    // long enough for the other poller to have exited
+    sleep_ms(2000);
+    if recv_timeout(ep as u64, &mut buf, 5000).0 < 0 {
+        fail(145, "the server did not get the message that waited for it");
+    }
+    exit(0)
+}
+
+/// Another process's poll is over and done with once the real server has looked at the endpoint:
+/// its exit does not fail the clients that wait for that server.
+fn poller_that_dies_after_the_server_looked() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(146, "no endpoint");
+    }
+    let ep = ep as u64;
+    let mut syncs = [0u64; 2];
+    // one after the other: each has looked before the next one is started
+    for (sync, mode) in syncs.iter_mut().zip(["poll-and-die", "poll-then-serve"]) {
+        let s = ep_create();
+        if s < 0 {
+            fail(146, "no endpoint");
+        }
+        *sync = s as u64;
+        if spawn_args("sandbox-probe", &[mode], *sync, R_RECV) < 0 {
+            fail(147, "cannot start a poller");
+        }
+        let theirs = cap_derive(ep, R_RECV | R_GRANT);
+        if theirs < 0
+            || send(*sync, b"here", theirs as u64) != 0
+            || send(*sync, b"looked?", NO_CAP) != 0
+        {
+            fail(147, "a poller did not look");
+        }
+        cap_close(theirs as u64);
+    }
+    if send_timeout(ep, b"for the server", NO_CAP, 8000) != 0 {
+        fail(
+            148,
+            "an unrelated poller's exit failed a send to the server",
+        );
+    }
+    if reap() != 0 || reap() != 0 {
+        fail(149, "a poller or the server failed");
+    }
+    for c in syncs {
+        cap_close(c);
+    }
+    cap_close(ep);
+}
+
+/// Like [poll_and_die], but it exits only some time after it has been told to.
+fn poll_until_told() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, ep) = recv(0, &mut buf);
+    if n < 0 || ep < 0 || recv_timeout(ep as u64, &mut buf, 0).0 != ETIMEDOUT {
+        fail(230, "the poller could not look for a message");
+    }
+    if recv(0, &mut buf).0 < 0 || recv(0, &mut buf).0 < 0 {
+        fail(
+            231,
+            "the poller was not asked whether it has looked, or never told to go",
+        );
+    }
+    sleep_ms(600);
+    exit(0)
+}
+
+/// Two processes look at an endpoint and the later one dies before any client has come. A client
+/// that queues then waits for the earlier one, which is still alive, and is told when that one is
+/// gone too.
+fn poller_that_outlives_the_last_one() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(232, "no endpoint");
+    }
+    let ep = ep as u64;
+    let mut syncs = [0u64; 2];
+    for sync in syncs.iter_mut() {
+        let s = ep_create();
+        if s < 0 {
+            fail(232, "no endpoint");
+        }
+        *sync = s as u64;
+        if spawn_args("sandbox-probe", &["poll-until-told"], *sync, R_RECV) < 0 {
+            fail(233, "cannot start a poller");
+        }
+        let theirs = cap_derive(ep, R_RECV | R_GRANT);
+        if theirs < 0
+            || send(*sync, b"here", theirs as u64) != 0
+            || send(*sync, b"looked?", NO_CAP) != 0
+        {
+            fail(234, "a poller did not look");
+        }
+        cap_close(theirs as u64);
+    }
+    let [first, last] = syncs;
+    if send(last, b"go", NO_CAP) != 0 || reap() != 0 {
+        fail(235, "the last poller did not go");
+    }
+    if send(first, b"go", NO_CAP) != 0 {
+        fail(236, "the first poller did not take its order");
+    }
+    // the first poller exits while this waits
+    if send_timeout(ep, b"anybody?", NO_CAP, 8000) != EPIPE {
+        fail(
+            237,
+            "a sender was not told that everybody it could wait for died",
+        );
+    }
+    if reap() != 0 {
+        fail(238, "the first poller failed");
+    }
+    for c in [ep, first, last] {
+        cap_close(c);
+    }
+}
+
+/// The file service drops a session that sends a request while an answer is owed to it, which is
+/// what the Close of a file does when the answer before it came too late. After a reattach the
+/// session serves requests again, data included (the login service reads /etc/shadow back so).
+fn file_session_after_an_abandoned_answer() {
+    use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
+    use userland::fs::{Control, Fs};
+    const BADGE: u64 = 7;
+    let ep = ep_create();
+    if ep < 0 {
+        fail(240, "no endpoint");
+    }
+    let ep = ep as u64;
+    let service = spawn_args("vfsd", &[], ep, R_RECV | R_SEND | R_GRANT);
+    let root = cap_derive(ep, R_SEND | R_GRANT);
+    if service < 0 || root < 0 {
+        fail(241, "cannot start a file service");
+    }
+    let t0 = uptime_ms();
+    let control = loop {
+        match Control::connect(root as u64) {
+            Ok(c) => break c,
+            Err(_) if uptime_ms() < t0 + 30_000 => {}
+            Err(_) => fail(242, "the file service does not answer"),
+        }
+    };
+    if control.bind(BADGE, 0, 0, &[]).is_err() {
+        fail(243, "cannot bind a session");
+    }
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE);
+    if cap < 0 {
+        fail(243, "cannot derive the session capability");
+    }
+    let cap = cap as u64;
+    let Ok(mut fs) = Fs::connect(cap) else {
+        fail(244, "cannot open the session")
+    };
+    let text = b"stored before the answer was given up on";
+    let stored = fs
+        .open("/f", O_WRITE | O_CREATE)
+        .and_then(|f| f.write(0, text).and_then(|_| f.close()));
+    if stored.is_err() {
+        fail(245, "cannot write a file");
+    }
+    let read_back = |fs: &Fs, code: u64, what: &str| {
+        let mut buf = [0u8; 64];
+        match fs.open("/f", O_READ).and_then(|f| f.read(0, &mut buf)) {
+            Ok(n) if &buf[..n] == text => {}
+            _ => fail(code, what),
+        }
+    };
+    // with the session intact a reattach changes nothing
+    if fs.reattach().is_err() {
+        fail(246, "cannot reattach to a live session");
+    }
+    read_back(&fs, 247, "a reattached session does not read");
+    // a request whose answer is never waited for, and a Close behind it
+    for r in [Request::Stat { path: "/f" }, Request::Close { handle: 15 }] {
+        let mut m = [0u8; MAX_MSG];
+        let Ok(n) = r.encode(&mut m) else {
+            fail(248, "cannot encode a request")
+        };
+        if send_timeout(cap, &m[..n], NO_CAP, 5000) != 0 {
+            fail(248, "the file service did not take a request");
+        }
+    }
+    if fs.reattach().is_err() {
+        fail(249, "cannot reattach after the session was dropped");
+    }
+    read_back(
+        &fs,
+        250,
+        "a session that was dropped does not read after a reattach",
+    );
+    fs.close();
+    drop(control);
+    kill(service);
+    reap();
+    for c in [cap, root as u64, ep] {
+        cap_close(c);
+    }
+}
+
 fn unpriv() -> ! {
     if identity() != (Class::Session.as_u64(), 0, 1) {
         fail(
@@ -284,6 +1108,7 @@ fn unpriv() -> ! {
     if n != MAX_JOB_PROCS - 1 {
         fail(22, "the bomb stopped at the wrong count");
     }
+    refused_before_it_is_built();
     for &pid in &kids[..n] {
         if kill(pid) != 0 {
             fail(23, "cannot kill a bomb child");
@@ -310,6 +1135,50 @@ fn unpriv() -> ! {
     }
     uprintln!("sandbox-probe: unprivileged process confined");
     exit(0)
+}
+
+/// In a full job, a program from memory that asks for more pages than the job has left is refused
+/// for the job being full: the policy answers first, before anything is allocated for the image.
+fn refused_before_it_is_built() {
+    const PAGES: u64 = 2000;
+    let mut image = [0u8; 120];
+    let mut put = |at: usize, v: &[u8]| image[at..at + v.len()].copy_from_slice(v);
+    let base = 0x1_0000_0000u64;
+    put(0, &[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    put(16, &2u16.to_le_bytes()); // ET_EXEC
+    put(18, &183u16.to_le_bytes()); // EM_AARCH64
+    put(24, &base.to_le_bytes()); // entry
+    put(32, &64u64.to_le_bytes()); // program headers at 64
+    put(54, &56u16.to_le_bytes());
+    put(56, &1u16.to_le_bytes());
+    put(64, &1u32.to_le_bytes()); // PT_LOAD
+    put(68, &5u32.to_le_bytes()); // read and execute
+    put(80, &base.to_le_bytes());
+    put(96, &120u64.to_le_bytes()); // file size
+    put(104, &(PAGES * 4096).to_le_bytes()); // memory size
+    // mapped, with the handles closed again: the capability table is far too small for them
+    let mut n = 0u64;
+    loop {
+        let (used, limit) = job_pages();
+        if limit - used < PAGES {
+            break;
+        }
+        let h = shm_create(16);
+        if h < 0 || shm_map(h as u64, SHM_BASE + n * 0x1_0000) != 0 || cap_close(h as u64) != 0 {
+            fail(26, "cannot fill the job's memory quota");
+        }
+        n += 1;
+    }
+    let pid = spawn_image(&image, &["/t/big"], NO_CAP, 0);
+    if pid != EAGAIN {
+        uprintln!("sandbox-probe: the spawn returned {pid}");
+        fail(27, "an image was charged for before the policy refused it");
+    }
+    for i in 0..n {
+        if shm_unmap(SHM_BASE + i * 0x1_0000) != 0 {
+            fail(28, "cannot unmap");
+        }
+    }
 }
 
 /// Starts the next link of the chain until the kernel refuses; the last link exits with 100 + its depth.

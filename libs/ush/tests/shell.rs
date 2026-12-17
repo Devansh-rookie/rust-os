@@ -21,10 +21,13 @@ struct TestSys {
     slept: Vec<u64>,
     /// read errors injected after this many successful reads (None = never)
     fail_write_after: Option<usize>,
+    fail_read_after: Option<usize>,
     /// what whoami reports (None = the call fails)
     ident: Option<(u32, u32)>,
     /// every spawn: program and arguments
     spawned: Vec<(String, Vec<String>)>,
+    /// every start of a program file: its bytes and arguments
+    images: Vec<(Vec<u8>, Vec<String>)>,
     /// every utility start: name, arguments, stage header
     started: Vec<(String, Vec<String>, Stage)>,
     /// utilities that cannot be started (start_util fails with this error)
@@ -45,8 +48,10 @@ impl TestSys {
             exited: Default::default(),
             slept: Vec::new(),
             fail_write_after: None,
+            fail_read_after: None,
             ident: Some((1000, 100)),
             spawned: Vec::new(),
+            images: Vec::new(),
             started: Vec::new(),
             refuse: None,
         }
@@ -91,6 +96,12 @@ impl Sys for TestSys {
         Ok(self.call(Request::Open { flags, path })?.a as u32)
     }
     fn read(&mut self, f: &u32, off: u64, out: &mut [u8]) -> Res<usize> {
+        if let Some(n) = &mut self.fail_read_after {
+            if *n == 0 {
+                return Err(EPROTO);
+            }
+            *n -= 1;
+        }
         let mut done = 0;
         while done < out.len() {
             let want = (out.len() - done).min(BUF_SIZE);
@@ -154,6 +165,16 @@ impl Sys for TestSys {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
     }
+    fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
+        self.call(Request::Chmod { path, mode }).map(|_| ())
+    }
+    fn owner(&mut self, path: &str) -> Res<(u32, u32)> {
+        let r = self.call(Request::Owner { path })?;
+        Ok((r.a as u32, r.b as u32))
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()> {
+        self.call(Request::Chown { path, uid, gid }).map(|_| ())
+    }
     fn kill(&mut self, pid: u64) -> Res<()> {
         let i = self.alive.iter().position(|a| a.0 == pid).ok_or(ESRCH)?;
         self.alive.remove(i);
@@ -195,6 +216,17 @@ impl Procs for TestSys {
             _ => return Err(ENOENT),
         }
         self.next_pid += 1;
+        Ok(pid)
+    }
+    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+        // what the kernel does with bytes that are not an executable
+        if !image.starts_with(b"\x7fELF") {
+            return Err(EINVAL);
+        }
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.images.push((image.to_vec(), argv.to_vec()));
+        self.exited.push_back((pid, 7));
         Ok(pid)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
@@ -923,6 +955,66 @@ fn text_utilities() {
 }
 
 #[test]
+fn run_starts_an_executable_file() {
+    let mut t = T::new();
+    // room for a file over the size limit for programs
+    t.sys.server = Server::new(4 << 20);
+    t.sys.slot = t.sys.server.open_session(1, perm::Cred::ROOT).unwrap();
+    let elf = b"\x7fELF and the rest of a program";
+    t.out("mkdir /bin");
+    t.put("/bin/prog", elf);
+    // not executable: nothing is started
+    t.fails(
+        "run /bin/prog",
+        2,
+        "/bin/prog: permission denied (not executable)",
+    );
+    t.sys.chmod("/bin/prog", 0o755).unwrap();
+    assert_eq!(t.run("run /bin/prog a 'b c'").0, 7);
+    let (image, argv) = t.sys.images.pop().unwrap();
+    assert_eq!(image, elf);
+    assert_eq!(argv, ["/bin/prog", "a", "b c"]);
+    // a relative path is resolved against the working directory
+    t.out("cd /bin");
+    assert_eq!(t.run("run ./prog").0, 7);
+    assert_eq!(t.sys.images.pop().unwrap().1, ["/bin/prog"]);
+    assert!(t.sys.spawned.is_empty());
+
+    // the execute bit of the caller's class counts, not just any of them
+    t.sys.chmod("/bin/prog", 0o744).unwrap();
+    t.fails("run /bin/prog", 2, "not executable");
+    t.sys.chown("/bin/prog", 1000, 100).unwrap();
+    assert_eq!(t.run("run /bin/prog").0, 7);
+    t.sys.chown("/bin/prog", 0, 100).unwrap();
+    t.sys.chmod("/bin/prog", 0o754).unwrap();
+    assert_eq!(t.run("run /bin/prog").0, 7);
+    t.sys.images.clear();
+
+    t.put("/bin/junk", b"not a program");
+    t.sys.chmod("/bin/junk", 0o755).unwrap();
+    t.fails(
+        "run /bin/junk",
+        2,
+        "/bin/junk: not a program this system can run",
+    );
+    t.fails("run /bin/none", 2, "no such file or directory");
+    t.fails("run /bin", 2, "is a directory");
+    t.put("/bin/huge", &vec![0x7f; (1 << 20) + 1]);
+    t.sys.chmod("/bin/huge", 0o755).unwrap();
+    t.fails(
+        "run /bin/huge",
+        2,
+        "larger than the 1048576-byte limit for programs",
+    );
+    let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
+    t.fails(&long, 2, "file name too long");
+    t.fails("run '/bin/a\u{1}b'", 2, "no control characters");
+    t.sys.ident = None;
+    t.fails("run /bin/prog", 2, "permission denied");
+    assert!(t.sys.images.is_empty());
+}
+
+#[test]
 fn id_reports_what_the_file_service_says() {
     let mut t = T::new();
     assert_eq!(t.out("id"), "uid=1000 gid=100\n");
@@ -1131,4 +1223,277 @@ fn system_paths_cannot_be_removed_or_moved() {
     t.out("rm -rf /home/alice /scratch");
     assert!(t.sys.stat("/home/alice").is_err());
     t.out("echo x > /tmp/t; rm /tmp/t");
+}
+
+#[test]
+fn a_utility_that_appends_to_the_file_it_reads_stops_at_the_old_end() {
+    for (line, want) in [
+        ("cat /f >> /f", "ax\nb\nax\nb\n"),
+        ("cat < /f >> /f", "ax\nb\nax\nb\n"),
+        ("cat /f | cat >> /f", "ax\nb\nax\nb\n"),
+        ("grep x /f >> /f", "ax\nb\nax\n"),
+        ("grep x < /f >> /f", "ax\nb\nax\n"),
+        ("head -n 1000000 /f >> /f", "ax\nb\nax\nb\n"),
+        ("head -n 1000000 < /f >> /f", "ax\nb\nax\nb\n"),
+        ("tail -n 1 /f >> /f", "ax\nb\nb\n"),
+    ] {
+        let mut t = T::new();
+        t.put("/f", b"ax\nb\n");
+        t.out(line);
+        assert_eq!(t.file("/f"), want.as_bytes(), "{line}");
+    }
+    // more than one read chunk, so the read has to be cut in the middle of the file
+    let mut t = T::new();
+    let data = "line of text\n".repeat(1000);
+    t.put("/big", data.as_bytes());
+    t.out("cat /big >> /big");
+    assert_eq!(t.file("/big"), data.repeat(2).as_bytes());
+}
+
+#[test]
+fn a_wildcard_match_that_begins_with_a_dash_is_not_an_option() {
+    let mut t = T::new();
+    t.out("mkdir /d /d/sub");
+    t.put("/d/-rf", b"");
+    t.put("/d/keep", b"");
+    t.put("/d/sub/precious", b"data");
+    t.out("cd /d");
+    assert_eq!(t.out("echo *"), "./-rf keep sub\n");
+    t.fails("rm *", 1, "sub: is a directory (use -r)");
+    assert_eq!(t.file("/d/sub/precious"), b"data");
+    assert_eq!(
+        t.out("ls"),
+        "sub\n",
+        "the file called -rf was removed as a file"
+    );
+}
+
+#[test]
+fn only_wildcard_matches_get_the_dot_slash() {
+    let mut t = T::new();
+    t.out("mkdir /d /d/-x /d/sub");
+    t.put("/d/-x/a", b"");
+    t.put("/d/sub/-inner", b"");
+    t.out("cd /d");
+    // typed or quoted words are passed on as they are
+    assert_eq!(t.out("echo -rf '-rf' \"-*\" '-x'"), "-rf -rf -* -x\n");
+    // a match inside a directory whose name begins with a dash begins with a dash too
+    assert_eq!(t.out("echo -x/*"), "./-x/a\n");
+    assert_eq!(t.out("echo */a"), "./-x/a\n");
+    assert_eq!(t.out("echo -?"), "./-x\n");
+    // a dash that is not first is nobody's option
+    assert_eq!(t.out("echo sub/*"), "sub/-inner\n");
+    assert_eq!(t.out("echo /d/-*"), "/d/-x\n");
+}
+
+impl T {
+    fn chmod(&mut self, path: &str, mode: u16) {
+        self.sys.call(Request::Chmod { path, mode }).unwrap();
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) {
+        self.sys.call(Request::Chown { path, uid, gid }).unwrap();
+    }
+    fn owner(&mut self, path: &str) -> (u64, u64) {
+        let r = self.sys.call(Request::Owner { path }).unwrap();
+        (r.a, r.b)
+    }
+    /// From here on the shell and its utilities act as this user.
+    fn become_user(&mut self, uid: u32, gid: u32) {
+        let cred = perm::Cred::new(uid, gid, &[]).unwrap();
+        self.sys.slot = self.sys.server.open_session(2, cred).unwrap();
+    }
+}
+
+#[test]
+fn cp_that_fails_leaves_the_destination_as_it_was() {
+    let data = "new contents\n".repeat(2000);
+    // the disk fills up before the first chunk, and after it
+    for after in [0, 1, 3] {
+        let mut t = T::new();
+        t.out("mkdir /d");
+        t.put("/src", data.as_bytes());
+        t.put("/d/dst", b"the old version");
+        t.sys.fail_write_after = Some(after);
+        t.fails("cp /src /d/dst", 1, "no space left on device");
+        t.sys.fail_write_after = None;
+        assert_eq!(t.file("/d/dst"), b"the old version", "after {after} writes");
+        assert_eq!(t.out("ls /d"), "dst\n", "nothing is left behind");
+    }
+}
+
+#[test]
+fn cp_that_fails_reading_leaves_the_destination_as_it_was() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.put("/d/dst", b"the old version");
+    t.sys.fail_read_after = Some(2);
+    t.fails("cp /src /d/dst", 1, "cp: /src: ");
+    t.sys.fail_read_after = None;
+    assert_eq!(t.file("/d/dst"), b"the old version");
+    assert_eq!(t.out("ls /d"), "dst\n");
+}
+
+#[test]
+fn cp_to_a_new_name_that_fails_leaves_no_partial_file() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.sys.fail_write_after = Some(1);
+    t.fails("cp /src /d/new", 1, "no space left on device");
+    t.sys.fail_write_after = None;
+    assert_eq!(t.out("ls /d"), "");
+}
+
+#[test]
+fn cp_over_a_file_keeps_its_mode_and_owner() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", b"new");
+    t.put("/d/dst", b"old");
+    t.chmod("/d/dst", 0o600);
+    t.chown("/d/dst", 1000, 100);
+    t.out("cp /src /d/dst");
+    assert_eq!(t.file("/d/dst"), b"new");
+    assert_eq!(t.sys.stat("/d/dst").unwrap().mode, 0o600);
+    assert_eq!(t.owner("/d/dst"), (1000, 100));
+    assert_eq!(t.out("ls /d"), "dst\n");
+    assert_eq!(t.file("/src"), b"new", "the source stays");
+}
+
+#[test]
+fn cp_needs_write_permission_on_the_destination_itself() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.chown("/d", 1000, 100);
+    t.become_user(1000, 100);
+    t.put("/d/src", b"new");
+    t.put("/d/dst", b"old");
+    t.chmod("/d/dst", 0o400);
+    t.fails("cp /d/src /d/dst", 1, "permission denied");
+    assert_eq!(t.file("/d/dst"), b"old");
+    assert_eq!(t.out("ls /d"), "dst\nsrc\n");
+}
+
+#[test]
+fn cp_refuses_rather_than_change_who_owns_the_destination() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.chmod("/d", 0o777);
+    t.put("/d/dst", b"old");
+    t.chmod("/d/dst", 0o666);
+    t.become_user(1000, 100);
+    t.put("/d/src", b"new");
+    t.fails("cp /d/src /d/dst", 1, "owner");
+    assert_eq!(t.file("/d/dst"), b"old");
+    assert_eq!(t.out("ls /d"), "dst\nsrc\n");
+}
+
+#[test]
+fn cp_in_a_directory_that_cannot_be_written_leaves_the_destination_alone() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/d/dst", b"old");
+    t.chown("/d/dst", 1000, 100);
+    t.put("/src", b"new");
+    t.become_user(1000, 100);
+    t.fails("cp /src /d/dst", 1, "temporary file");
+    assert_eq!(t.file("/d/dst"), b"old");
+}
+
+#[test]
+fn cp_over_a_protected_file_is_refused_cleanly() {
+    let mut t = T::new();
+    t.out("mkdir /etc");
+    t.put("/etc/passwd", b"old");
+    t.put("/src", b"new");
+    t.fails("cp /src /etc/passwd", 1, "operation not permitted");
+    assert_eq!(t.file("/etc/passwd"), b"old");
+    assert_eq!(t.out("ls /etc"), "passwd\n");
+}
+
+#[test]
+fn cp_over_a_file_whose_path_is_as_long_as_a_path_can_be() {
+    for name in ["x", "name.txt"] {
+        let mut t = T::new();
+        let mut dir = String::from("/");
+        dir += &"a".repeat(MAX_PATH - 2 - name.len());
+        t.sys.mkdir(&dir).unwrap();
+        let dst = format!("{dir}/{name}");
+        assert_eq!(dst.len(), MAX_PATH);
+        t.put("/src", b"new");
+        t.put(&dst, b"old");
+        t.sys.fail_write_after = Some(0);
+        t.fails(&format!("cp /src {dst}"), 1, "no space left on device");
+        t.sys.fail_write_after = None;
+        assert_eq!(t.file(&dst), b"old");
+        t.out(&format!("cp /src {dst}"));
+        assert_eq!(t.file(&dst), b"new");
+        assert_eq!(t.out(&format!("ls {dir}")), format!("{name}\n"));
+    }
+}
+
+#[test]
+fn cp_over_ones_own_file_keeps_mode_owner_and_group() {
+    for (mode, gid) in [(0o600, 100), (0o640, 10)] {
+        let mut t = T::new();
+        t.out("mkdir /d");
+        t.chown("/d", 1000, 100);
+        t.put("/d/dst", b"old");
+        t.chown("/d/dst", 1000, gid);
+        t.chmod("/d/dst", mode);
+        let cred = perm::Cred::new(1000, 100, &[10]).unwrap();
+        t.sys.slot = t.sys.server.open_session(2, cred).unwrap();
+        t.put("/d/src", b"new");
+        t.out("cp /d/src /d/dst");
+        assert_eq!(t.file("/d/dst"), b"new");
+        assert_eq!(t.sys.stat("/d/dst").unwrap().mode, mode);
+        assert_eq!(t.owner("/d/dst"), (1000, u64::from(gid)));
+        assert_eq!(t.out("ls /d"), "dst\nsrc\n");
+    }
+}
+
+#[test]
+fn ls_lists_a_directory_of_any_size() {
+    // names are printed as they are read: collecting them ran the utility out of its heap
+    let mut t = T::new();
+    t.sys.server.vfs_mut().metadata_capacity = 4 << 20;
+    t.out("mkdir /many");
+    let mut want = String::new();
+    for i in 0..5000 {
+        let name = format!("f{i:04}");
+        let path = format!("/many/{name}");
+        t.sys
+            .server
+            .vfs_mut()
+            .create_file("/", &path, 0o644)
+            .unwrap();
+        want += &name;
+        want.push('\n');
+    }
+    assert!(
+        t.out("ls /many") == want,
+        "the listing is incomplete or out of order"
+    );
+}
+
+#[test]
+fn cp_to_a_new_name_keeps_the_mode_of_the_source() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.put("/src", b"contents");
+    // group and others never get write permission they did not ask for by chmod
+    for (mode, want) in [
+        (0o600, 0o600),
+        (0o644, 0o644),
+        (0o400, 0o400),
+        (0o750, 0o750),
+        (0o666, 0o644),
+    ] {
+        t.chmod("/src", mode);
+        t.out("cp /src /d/new");
+        assert_eq!(t.file("/d/new"), b"contents");
+        assert_eq!(t.sys.stat("/d/new").unwrap().mode, want, "{mode:o}");
+        t.out("rm /d/new");
+    }
 }

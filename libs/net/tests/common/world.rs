@@ -44,7 +44,11 @@ pub struct World {
 impl World {
     pub fn new() -> Self {
         World {
-            stack: Stack::new(US, 42),
+            stack: {
+                let mut s = Stack::new(US, 42);
+                s.seed_rng(std::array::from_fn(|i| (i * 7) as u8)).unwrap();
+                s
+            },
             now: 0,
             sent: vec![],
             answer_arp: true,

@@ -43,6 +43,9 @@ pub const LO_SLOTS: usize = 8;
 /// Bytes of loopback storage the caller provides.
 pub const LO_STORAGE: usize = LO_SLOTS * SEG_BUF;
 const EPHEMERAL_LO: u16 = 49152;
+/// Upper bound of the congestion window: the largest window a peer can advertise. The window
+/// grows with what the peer sends (duplicate and new acknowledgements), so it needs a ceiling.
+const MAX_CWND: u32 = 65535 << wire::MAX_WSCALE;
 
 /// Sequence-number arithmetic (RFC 9293 section 3.4.1).
 fn lt(a: u32, b: u32) -> bool {
@@ -177,6 +180,7 @@ pub struct Info {
     pub ooo_ranges: usize,
 }
 
+/// Event counters. They are driven by remote traffic, so they wrap instead of overflowing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     pub segs_in: u32,
@@ -212,6 +216,9 @@ struct Sock {
     remote_ip: Ipv4,
     remote_port: u16,
     bound: bool,
+    /// A connection was started or received on this socket. It is never cleared while the slot is
+    /// allocated: once that connection is over the socket cannot connect, bind or listen again.
+    spent: bool,
     /// The peer offered a window scale in its SYN.
     ws_ok: bool,
     rx: &'static mut [u8],
@@ -282,6 +289,7 @@ impl Sock {
             remote_ip: IP_ANY,
             remote_port: 0,
             bound: false,
+            spent: false,
             ws_ok: false,
             rx,
             tx,
@@ -542,11 +550,17 @@ impl Tcp {
             return Some(i);
         }
         // the table is full: the oldest TIME-WAIT connection makes room (its only purpose is to
-        // absorb stray segments of the old connection; losing it risks that, not correctness here)
-        let victim = (0..MAX_SOCKETS)
-            .filter(|&i| self.socks[i].state == State::TimeWait && self.socks[i].orphan)
-            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))?;
-        self.stats.time_wait_evicted += 1;
+        // absorb stray segments of the old connection; losing it risks that, not correctness here),
+        // and failing that a closed connection in FIN-WAIT-2: everything it sent has been
+        // acknowledged, it only waits for a peer that may never close
+        let socks = &self.socks;
+        let orphans = |state: State| {
+            (0..MAX_SOCKETS).filter(move |&i| socks[i].state == state && socks[i].orphan)
+        };
+        let victim = orphans(State::TimeWait)
+            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))
+            .or_else(|| orphans(State::FinWait2).min_by_key(|&i| self.socks[i].orphan_until))?;
+        self.stats.time_wait_evicted = self.stats.time_wait_evicted.wrapping_add(1);
         self.free(victim);
         Some(victim)
     }
@@ -599,6 +613,7 @@ impl Tcp {
     pub fn bind(&mut self, id: SockId, ip: Ipv4, port: u16) -> Result<(), Error> {
         let i = self.idx(id)?;
         if self.socks[i].bound
+            || self.socks[i].spent
             || self.socks[i].state != State::Closed
             || self.socks[i].err.is_some()
         {
@@ -634,7 +649,7 @@ impl Tcp {
     pub fn listen(&mut self, id: SockId, backlog: usize) -> Result<(), Error> {
         let i = self.idx(id)?;
         let s = &mut self.socks[i];
-        if !s.bound || s.state != State::Closed || s.err.is_some() {
+        if !s.bound || s.spent || s.state != State::Closed || s.err.is_some() {
             return Err(Error::InvalidState);
         }
         if backlog == 0 || backlog > MAX_SOCKETS {
@@ -655,7 +670,12 @@ impl Tcp {
         remote: (Ipv4, u16),
     ) -> Result<(), Error> {
         let i = self.idx(id)?;
-        if self.socks[i].state != State::Closed || self.socks[i].err.is_some() {
+        // single use: a closed connection leaves its buffers and, for an accepted socket, its
+        // provenance behind, so another connection needs a new socket
+        if self.socks[i].spent
+            || self.socks[i].state != State::Closed
+            || self.socks[i].err.is_some()
+        {
             return Err(Error::InvalidState);
         }
         if remote.1 == 0
@@ -704,6 +724,7 @@ impl Tcp {
         s.snd_max = iss;
         s.recover = iss;
         s.snd_shift = 0;
+        s.spent = true;
         s.state = State::SynSent;
         s.syn_due = true;
         Ok(())
@@ -984,7 +1005,7 @@ impl Tcp {
     }
 
     fn input(&mut self, now: u64, src: Ipv4, dst: Ipv4, h: &Header, data: &[u8], out: Out<'_>) {
-        self.stats.segs_in += 1;
+        self.stats.segs_in = self.stats.segs_in.wrapping_add(1);
         if let Some(i) = self.find_conn(dst, h.dst_port, src, h.src_port) {
             let s = &self.socks[i];
             let reopen = s.state == State::TimeWait
@@ -1030,11 +1051,11 @@ impl Tcp {
             .filter(|c| c.used && c.parent == Some(l as u8) && !c.accepted)
             .count();
         if waiting >= usize::from(self.socks[l].backlog) {
-            self.stats.syn_dropped += 1;
+            self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         }
         let Some(c) = self.alloc_slot() else {
-            self.stats.syn_dropped += 1;
+            self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         };
         let iss = self.isn(now, dst, h.dst_port, src, h.src_port);
@@ -1050,6 +1071,7 @@ impl Tcp {
         s.remote_ip = src;
         s.remote_port = h.src_port;
         s.bound = true;
+        s.spent = true;
         s.parent = Some(l as u8);
         s.state = State::SynRcvd;
         s.irs = h.seq;
@@ -1151,11 +1173,11 @@ impl Tcp {
             self.chal_count = 0;
         }
         if self.chal_count >= self.cfg.challenge_per_s {
-            self.stats.challenge_suppressed += 1;
+            self.stats.challenge_suppressed = self.stats.challenge_suppressed.wrapping_add(1);
             return;
         }
         self.chal_count += 1;
-        self.stats.challenge_acks += 1;
+        self.stats.challenge_acks = self.stats.challenge_acks.wrapping_add(1);
         self.socks[i].ack_pending = true;
     }
 
@@ -1286,16 +1308,18 @@ impl Tcp {
                     s.retx_one = true;
                     s.cwnd = s.cwnd.saturating_sub(data_acked);
                     if data_acked >= mss {
-                        s.cwnd += mss;
+                        s.cwnd = s.cwnd.saturating_add(mss);
                     }
+                    s.cwnd = s.cwnd.min(MAX_CWND);
                 }
             } else {
                 s.dup_acks = 0;
                 if s.cwnd < s.ssthresh {
-                    s.cwnd += data_acked.min(mss); // slow start, RFC 3465 with L = 1
+                    s.cwnd = s.cwnd.saturating_add(data_acked.min(mss)); // slow start, RFC 3465 with L = 1
                 } else {
-                    s.cwnd += (mss * mss / s.cwnd.max(1)).max(1);
+                    s.cwnd = s.cwnd.saturating_add((mss * mss / s.cwnd.max(1)).max(1));
                 }
+                s.cwnd = s.cwnd.min(MAX_CWND);
             }
             s.retries = 0;
             s.rto_at = if s.flight() > 0 || s.fin_in_flight() {
@@ -1328,9 +1352,9 @@ impl Tcp {
                 s.max_wnd = s.max_wnd.max(wnd_new);
             }
             if is_dup {
-                s.dup_acks += 1;
+                s.dup_acks = s.dup_acks.saturating_add(1);
                 if s.in_recovery {
-                    s.cwnd += mss; // window inflation
+                    s.cwnd = s.cwnd.saturating_add(mss).min(MAX_CWND); // window inflation
                 } else if s.dup_acks == 3 && gt(ack, s.recover) {
                     let flight = s.flight();
                     s.ssthresh = (flight / 2).max(2 * mss);
@@ -1339,7 +1363,7 @@ impl Tcp {
                     s.in_recovery = true;
                     s.retx_one = true;
                     s.rtt_probe = None;
-                    self.stats.fast_retx += 1;
+                    self.stats.fast_retx = self.stats.fast_retx.wrapping_add(1);
                 }
             }
         }
@@ -1448,9 +1472,9 @@ impl Tcp {
                     fin = false; // a FIN inside the merged data cannot be valid
                 }
             } else if !Self::ooo_insert(s, off as u32, d.len() as u32) {
-                self.stats.ooo_dropped += 1;
+                self.stats.ooo_dropped = self.stats.ooo_dropped.wrapping_add(1);
             } else {
-                self.stats.ooo_stored += 1;
+                self.stats.ooo_stored = self.stats.ooo_stored.wrapping_add(1);
             }
         }
         let s = &mut self.socks[i];
@@ -1525,7 +1549,7 @@ impl Tcp {
             self.rst_count = 0;
         }
         if self.rst_count >= self.cfg.rst_per_s {
-            self.stats.rsts_suppressed += 1;
+            self.stats.rsts_suppressed = self.stats.rsts_suppressed.wrapping_add(1);
             return;
         }
         self.rst_count += 1;
@@ -1546,7 +1570,7 @@ impl Tcp {
             wscale: None,
         };
         if let Ok(n) = wire::finish(&mut self.seg, local, remote, &rh, 0) {
-            self.stats.rsts_sent += 1;
+            self.stats.rsts_sent = self.stats.rsts_sent.wrapping_add(1);
             let _ = self.deliver(local, remote, n, out);
         }
     }
@@ -1557,9 +1581,9 @@ impl Tcp {
     /// otherwise the caller's callback.
     fn deliver(&mut self, src: Ipv4, dst: Ipv4, n: usize, out: Out<'_>) -> Result<(), Error> {
         if self.is_local(dst) {
-            self.stats.segs_out += 1;
+            self.stats.segs_out = self.stats.segs_out.wrapping_add(1);
             if self.lo_len == LO_SLOTS {
-                self.stats.lo_dropped += 1; // a full queue behaves like a full link: the segment is lost
+                self.stats.lo_dropped = self.stats.lo_dropped.wrapping_add(1); // a full queue behaves like a full link: the segment is lost
                 return Ok(());
             }
             let slot = (self.lo_head + self.lo_len) % LO_SLOTS;
@@ -1569,7 +1593,7 @@ impl Tcp {
             return Ok(());
         }
         out(src, dst, &self.seg[..n])?;
-        self.stats.segs_out += 1;
+        self.stats.segs_out = self.stats.segs_out.wrapping_add(1);
         Ok(())
     }
 
@@ -1666,7 +1690,7 @@ impl Tcp {
                 if r == Err(Error::NeedArp) {
                     return;
                 }
-                self.stats.rsts_sent += 1;
+                self.stats.rsts_sent = self.stats.rsts_sent.wrapping_add(1);
             }
             self.free(i);
             return;
@@ -1913,7 +1937,7 @@ impl Tcp {
                 s.recover = s.snd_max.wrapping_sub(1);
                 s.rto = (s.rto * 2).min(cfg.max_rto_ms);
                 s.snd_nxt = s.snd_una; // go back: everything unacknowledged is sent again
-                self.stats.rto_retx += 1;
+                self.stats.rto_retx = self.stats.rto_retx.wrapping_add(1);
             }
         }
     }
@@ -1950,13 +1974,13 @@ impl Tcp {
             self.socks[i].persist_at = Some(now + self.cfg.retry_ms);
             return;
         }
-        self.stats.zwp_sent += 1;
+        self.stats.zwp_sent = self.stats.zwp_sent.wrapping_add(1);
         let s = &mut self.socks[i];
         // the probe byte is not counted as sent, but an acknowledgement of it must be believed
         if gt(probe_end, s.snd_max) {
             s.snd_max = probe_end;
         }
-        s.persist_shift += 1;
+        s.persist_shift = s.persist_shift.saturating_add(1);
         let d = (s.rto << s.persist_shift.min(10)).min(max_rto);
         s.persist_at = Some(now + d);
     }
@@ -2007,4 +2031,163 @@ enum Flow {
     Sent,
     Retry,
     Dead,
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    fn engine() -> Tcp {
+        fn leak(n: usize) -> &'static mut [u8] {
+            std::boxed::Box::leak(std::vec![0u8; n].into_boxed_slice())
+        }
+        let storage = Storage {
+            rx: core::array::from_fn(|_| leak(1024)),
+            tx: core::array::from_fn(|_| leak(1024)),
+            lo: leak(LO_STORAGE),
+        };
+        let seed = core::array::from_fn(|i| (i * 7) as u8);
+        Tcp::new(Config::default(), storage, seed).unwrap()
+    }
+
+    const LOCAL: Ipv4 = [10, 0, 0, 1];
+    const REMOTE: Ipv4 = [10, 0, 0, 2];
+
+    /// An established socket in slot 0 with one segment in flight.
+    fn established(t: &mut Tcp) -> SockId {
+        t.set_local_ip(LOCAL);
+        let id = t.open().unwrap();
+        t.connect(id, 0, LOCAL, (REMOTE, 80)).unwrap();
+        let s = &mut t.socks[0];
+        s.state = State::Established;
+        s.syn_due = false;
+        s.snd_una = 1000;
+        s.snd_nxt = 1100;
+        s.snd_max = 1100;
+        s.tx_len = 100;
+        s.snd_wnd = 4096;
+        s.max_wnd = 4096;
+        s.irs = 4999;
+        s.rcv_nxt = 5000;
+        s.snd_wl1 = 5000;
+        s.snd_wl2 = 1000;
+        s.mss = MSS;
+        s.rto_at = Some(1_000_000);
+        id
+    }
+
+    fn ack(t: &mut Tcp, ack: u32) {
+        let s = &t.socks[0];
+        let h = Header {
+            src_port: s.remote_port,
+            dst_port: s.local_port,
+            seq: s.rcv_nxt,
+            ack,
+            flags: ACK,
+            window: 4096,
+            mss: None,
+            wscale: None,
+        };
+        let mut seg = [0u8; 64];
+        let n = wire::finish(&mut seg, REMOTE, LOCAL, &h, 0).unwrap();
+        t.rx_segment(1, REMOTE, LOCAL, &seg[..n], &mut |_, _, _| Ok(()))
+            .unwrap();
+    }
+
+    #[test]
+    fn duplicate_acks_in_fast_recovery_cannot_overflow_cwnd() {
+        let mut t = engine();
+        established(&mut t);
+        let s = &mut t.socks[0];
+        s.in_recovery = true;
+        s.recover = 1099;
+        s.cwnd = u32::MAX - 1;
+        s.dup_acks = u32::MAX;
+        for _ in 0..3 {
+            ack(&mut t, 1000);
+        }
+        assert!(t.socks[0].in_recovery);
+        assert!(t.socks[0].cwnd <= 65535 << wire::MAX_WSCALE);
+    }
+
+    #[test]
+    fn partial_acks_cannot_overflow_cwnd() {
+        let mut t = engine();
+        established(&mut t);
+        let s = &mut t.socks[0];
+        s.tx_len = 3000;
+        s.snd_nxt = 4000;
+        s.snd_max = 4000;
+        s.mss = 100;
+        s.in_recovery = true;
+        s.recover = 3999;
+        s.cwnd = u32::MAX;
+        ack(&mut t, 1100);
+        assert!(t.socks[0].cwnd <= 65535 << wire::MAX_WSCALE);
+    }
+
+    #[test]
+    fn congestion_avoidance_cannot_overflow_cwnd() {
+        let mut t = engine();
+        established(&mut t);
+        let s = &mut t.socks[0];
+        s.cwnd = u32::MAX;
+        s.ssthresh = 1;
+        ack(&mut t, 1050);
+        assert!(t.socks[0].cwnd <= 65535 << wire::MAX_WSCALE);
+    }
+
+    #[test]
+    fn a_full_table_gives_up_an_orphan_that_only_waits_for_the_peer_to_close() {
+        let mut t = engine();
+        for _ in 0..MAX_SOCKETS {
+            t.open().unwrap();
+        }
+        assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
+        // not one that still has data or a FIN to deliver
+        t.socks[2].state = State::FinWait1;
+        t.socks[2].orphan = true;
+        // and not one somebody still holds
+        t.socks[3].state = State::FinWait2;
+        assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
+        t.socks[5].state = State::FinWait2;
+        t.socks[5].orphan = true;
+        assert_eq!(t.open().unwrap().slot, 5);
+        // TIME-WAIT goes first
+        t.socks[6].state = State::FinWait2;
+        t.socks[6].orphan = true;
+        t.socks[7].state = State::TimeWait;
+        t.socks[7].orphan = true;
+        t.socks[7].tw_until = Some(u64::MAX);
+        assert_eq!(t.open().unwrap().slot, 7);
+    }
+
+    #[test]
+    fn statistics_wrap_instead_of_panicking() {
+        let mut t = engine();
+        established(&mut t);
+        let m = u32::MAX;
+        t.stats = Stats {
+            segs_in: m,
+            segs_out: m,
+            rto_retx: m,
+            fast_retx: m,
+            ooo_stored: m,
+            ooo_dropped: m,
+            challenge_acks: m,
+            challenge_suppressed: m,
+            rsts_sent: m,
+            rsts_suppressed: m,
+            syn_dropped: m,
+            lo_dropped: m,
+            zwp_sent: m,
+            time_wait_evicted: m,
+        };
+        // an acknowledgement of data never sent: counted in, challenged, answered
+        ack(&mut t, 9999);
+        assert_eq!(t.stats().segs_in, 0);
+        assert_eq!(t.stats().challenge_acks, 0);
+        assert_eq!(t.stats().segs_out, 0);
+    }
 }

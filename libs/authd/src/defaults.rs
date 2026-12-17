@@ -1,8 +1,10 @@
-//! The accounts the installer creates on first boot: documented development defaults.
+//! The accounts the installer creates on first boot in a development build (the `dev-accounts`
+//! feature): documented development defaults. A build without the feature contains none of them;
+//! its accounts come from [crate::firstboot].
 //!
 //! These are NOT secrets and NOT for any real deployment: the passwords are public (they are in
-//! this file, in the README and in the boot test) and the salts are fixed, because the OS has no
-//! entropy source yet. Every default is named here so that nothing about a fresh system is hidden:
+//! this file, in the README and in the boot test) and the salts are fixed. Every default is named
+//! here so that nothing about a fresh system is hidden:
 //!
 //! | account | uid:gid   | password     | notes                                        |
 //! |---------|-----------|--------------|----------------------------------------------|
@@ -17,11 +19,11 @@
 //! Rendering is pure: the caller supplies the hashing function (it needs the scratch memory), and
 //! the result is parsed again with the strict [UserDb] parser before anyone gets it, so an inconsistent
 //! table can never be installed.
-use crate::argon2::{self, Params};
+use crate::argon2::Params;
 use crate::lockout::Policy;
-use crate::phc::{NEW_SALT_LEN, PasswordHash};
-use crate::userdb::{ParseError, UserDb};
-use alloc::{format, string::String};
+#[cfg(any(test, feature = "dev-accounts"))]
+pub use accounts::*;
+use alloc::string::String;
 
 /// Argon2id cost used for the default accounts, and the stand-in cost authd computes for names that
 /// do not exist. 4 MiB, 2 passes, 1 lane: below OWASP's 19 MiB minimum because a user program's
@@ -40,130 +42,9 @@ pub const DEV_POLICY: Policy = Policy {
     ..Policy::DEFAULT
 };
 
-pub struct DevUser {
-    pub name: &'static str,
-    pub uid: u32,
-    pub gid: u32,
-    pub comment: &'static str,
-    pub home: &'static str,
-    pub shell: &'static str,
-    /// None: no password login.
-    pub password: Option<&'static str>,
-    /// Fixed development salt (no entropy source yet).
-    pub salt: [u8; NEW_SALT_LEN],
-}
-
-pub struct DevGroup {
-    pub name: &'static str,
-    pub gid: u32,
-    pub members: &'static [&'static str],
-}
-
 /// The service account owning /etc/shadow.
 pub const AUTHD_UID: u32 = authproto::AUTHD_UID;
 pub const AUTHD_GID: u32 = authproto::AUTHD_GID;
-
-pub const USERS: [DevUser; 4] = [
-    DevUser {
-        name: "root",
-        uid: 0,
-        gid: 0,
-        comment: "Super User",
-        home: "/root",
-        shell: "/bin/sh",
-        password: Some("ferrite"),
-        salt: *b"ferrite-dev-root",
-    },
-    DevUser {
-        name: "alice",
-        uid: 1000,
-        gid: 100,
-        comment: "Alice Example",
-        home: "/home/alice",
-        shell: "/bin/sh",
-        password: Some("wonderland"),
-        salt: *b"ferrite-dev-alic",
-    },
-    DevUser {
-        name: "bob",
-        uid: 1001,
-        gid: 100,
-        comment: "Bob Example",
-        home: "/home/bob",
-        shell: "/bin/sh",
-        password: Some("builder"),
-        salt: *b"ferrite-dev-bob_",
-    },
-    DevUser {
-        name: "authd",
-        uid: AUTHD_UID,
-        gid: AUTHD_GID,
-        comment: "Login service",
-        home: "/",
-        shell: "/bin/false",
-        password: None,
-        salt: *b"ferrite-dev-none",
-    },
-];
-
-pub const GROUPS: [DevGroup; 4] = [
-    DevGroup {
-        name: "root",
-        gid: 0,
-        members: &[],
-    },
-    DevGroup {
-        name: "wheel",
-        gid: 10,
-        members: &["alice"],
-    },
-    DevGroup {
-        name: "authd",
-        gid: AUTHD_GID,
-        members: &[],
-    },
-    DevGroup {
-        name: "users",
-        gid: 100,
-        members: &["alice", "bob"],
-    },
-];
-
-/// /etc/passwd of the default accounts.
-pub fn passwd_text() -> String {
-    let mut passwd = String::new();
-    for u in &USERS {
-        passwd += &format!(
-            "{}:x:{}:{}:{}:{}:{}\n",
-            u.name, u.uid, u.gid, u.comment, u.home, u.shell
-        );
-    }
-    passwd
-}
-
-/// /etc/group of the default groups.
-pub fn group_text() -> String {
-    let mut group = String::new();
-    for g in &GROUPS {
-        group += &format!("{}:x:{}:{}\n", g.name, g.gid, g.members.join(","));
-    }
-    group
-}
-
-/// /etc/shadow of the default accounts with the passwords of the table above hashed with
-/// [`DEV_PARAMS`] and the fixed development salts, computed ahead of time so the desktop does not
-/// spend three Argon2id runs at boot. The test `the_precomputed_shadow_matches_the_table` hashes
-/// again and compares, so this cannot drift from `USERS` or `DEV_PARAMS`.
-pub const SHADOW: &str = "root:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtcm9vdA$xy9mEUZjH6/EofuoofDi6MhnO0SMTk3gkUYnZgKqWQM
-alice:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYWxpYw$Dhi1FaeZfweGx+Ll6PK6Lr0NT1ha4cg+r7vAYFE8JkE
-bob:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYm9iXw$VfiFYc6PZcjzdIGbDqCfjxfU2R+mKpbh63n6Rl7ND1U
-authd:!
-";
-
-/// The default accounts as a user database, from the precomputed [`SHADOW`] (no hashing).
-pub fn dev_db() -> Result<UserDb, ParseError> {
-    UserDb::parse(&passwd_text(), &group_text(), SHADOW)
-}
 
 /// The three files, as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,48 +54,180 @@ pub struct Files {
     pub shadow: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderError {
-    Hash(argon2::Error),
-    /// The rendered files do not pass the strict parser (a bug in the table).
-    Invalid(ParseError),
-}
+#[cfg(any(test, feature = "dev-accounts"))]
+mod accounts {
+    use super::{AUTHD_GID, AUTHD_UID, Files};
+    use crate::argon2;
+    use crate::phc::{NEW_SALT_LEN, PasswordHash};
+    use crate::userdb::{ParseError, UserDb};
+    use alloc::{format, string::String};
 
-/// Renders the default files. `hash` turns (account, password) into a password hash; it is called
-/// once per account that has a password, in table order.
-pub fn render(
-    mut hash: impl FnMut(&DevUser, &str) -> Result<PasswordHash, argon2::Error>,
-) -> Result<Files, RenderError> {
-    let passwd = passwd_text();
-    let mut shadow = String::new();
-    for u in &USERS {
-        match u.password {
-            Some(pw) => {
-                shadow += &format!(
-                    "{}:{}\n",
-                    u.name,
-                    hash(u, pw).map_err(RenderError::Hash)?.encode()
-                )
-            }
-            None => shadow += &format!("{}:!\n", u.name),
-        }
+    pub struct DevUser {
+        pub name: &'static str,
+        pub uid: u32,
+        pub gid: u32,
+        pub comment: &'static str,
+        pub home: &'static str,
+        pub shell: &'static str,
+        /// None: no password login.
+        pub password: Option<&'static str>,
+        /// Fixed development salt, so that the development images are the same on every build.
+        pub salt: [u8; NEW_SALT_LEN],
     }
-    let group = group_text();
-    UserDb::parse(&passwd, &group, &shadow).map_err(RenderError::Invalid)?;
-    Ok(Files {
-        passwd,
-        group,
-        shadow,
-    })
+
+    pub struct DevGroup {
+        pub name: &'static str,
+        pub gid: u32,
+        pub members: &'static [&'static str],
+    }
+
+    pub const USERS: [DevUser; 4] = [
+        DevUser {
+            name: "root",
+            uid: 0,
+            gid: 0,
+            comment: "Super User",
+            home: "/root",
+            shell: "/bin/sh",
+            password: Some("ferrite"),
+            salt: *b"ferrite-dev-root",
+        },
+        DevUser {
+            name: "alice",
+            uid: 1000,
+            gid: 100,
+            comment: "Alice Example",
+            home: "/home/alice",
+            shell: "/bin/sh",
+            password: Some("wonderland"),
+            salt: *b"ferrite-dev-alic",
+        },
+        DevUser {
+            name: "bob",
+            uid: 1001,
+            gid: 100,
+            comment: "Bob Example",
+            home: "/home/bob",
+            shell: "/bin/sh",
+            password: Some("builder"),
+            salt: *b"ferrite-dev-bob_",
+        },
+        DevUser {
+            name: "authd",
+            uid: AUTHD_UID,
+            gid: AUTHD_GID,
+            comment: "Login service",
+            home: "/",
+            shell: "/bin/false",
+            password: None,
+            salt: *b"ferrite-dev-none",
+        },
+    ];
+
+    pub const GROUPS: [DevGroup; 4] = [
+        DevGroup {
+            name: "root",
+            gid: 0,
+            members: &[],
+        },
+        DevGroup {
+            name: "wheel",
+            gid: 10,
+            members: &["alice"],
+        },
+        DevGroup {
+            name: "authd",
+            gid: AUTHD_GID,
+            members: &[],
+        },
+        DevGroup {
+            name: "users",
+            gid: 100,
+            members: &["alice", "bob"],
+        },
+    ];
+
+    /// /etc/passwd of the default accounts.
+    pub fn passwd_text() -> String {
+        let mut passwd = String::new();
+        for u in &USERS {
+            passwd += &format!(
+                "{}:x:{}:{}:{}:{}:{}\n",
+                u.name, u.uid, u.gid, u.comment, u.home, u.shell
+            );
+        }
+        passwd
+    }
+
+    /// /etc/group of the default groups.
+    pub fn group_text() -> String {
+        let mut group = String::new();
+        for g in &GROUPS {
+            group += &format!("{}:x:{}:{}\n", g.name, g.gid, g.members.join(","));
+        }
+        group
+    }
+
+    /// /etc/shadow of the default accounts with the passwords of the table above hashed with
+    /// [`DEV_PARAMS`] and the fixed development salts, computed ahead of time so the desktop does not
+    /// spend three Argon2id runs at boot. The test `the_precomputed_shadow_matches_the_table` hashes
+    /// again and compares, so this cannot drift from `USERS` or `DEV_PARAMS`.
+    pub const SHADOW: &str = "root:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtcm9vdA$xy9mEUZjH6/EofuoofDi6MhnO0SMTk3gkUYnZgKqWQM
+alice:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYWxpYw$Dhi1FaeZfweGx+Ll6PK6Lr0NT1ha4cg+r7vAYFE8JkE
+bob:$argon2id$v=19$m=4096,t=2,p=1$ZmVycml0ZS1kZXYtYm9iXw$VfiFYc6PZcjzdIGbDqCfjxfU2R+mKpbh63n6Rl7ND1U
+authd:!
+";
+
+    /// The default accounts as a user database, from the precomputed [`SHADOW`] (no hashing).
+    pub fn dev_db() -> Result<UserDb, ParseError> {
+        UserDb::parse(&passwd_text(), &group_text(), SHADOW)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RenderError {
+        Hash(argon2::Error),
+        /// The rendered files do not pass the strict parser (a bug in the table).
+        Invalid(ParseError),
+    }
+
+    /// Renders the default files. `hash` turns (account, password) into a password hash; it is called
+    /// once per account that has a password, in table order.
+    pub fn render(
+        mut hash: impl FnMut(&DevUser, &str) -> Result<PasswordHash, argon2::Error>,
+    ) -> Result<Files, RenderError> {
+        let passwd = passwd_text();
+        let mut shadow = String::new();
+        for u in &USERS {
+            match u.password {
+                Some(pw) => {
+                    shadow += &format!(
+                        "{}:{}\n",
+                        u.name,
+                        hash(u, pw).map_err(RenderError::Hash)?.encode()
+                    )
+                }
+                None => shadow += &format!("{}:!\n", u.name),
+            }
+        }
+        let group = group_text();
+        UserDb::parse(&passwd, &group, &shadow).map_err(RenderError::Invalid)?;
+        Ok(Files {
+            passwd,
+            group,
+            shadow,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
-    use crate::argon2::ZERO_BLOCK;
+    use crate::argon2::{self, ZERO_BLOCK};
     use crate::auth::{AuthError, Authenticator};
     use crate::lockout::Policy;
+    use crate::phc::{NEW_SALT_LEN, PasswordHash};
+    use crate::userdb::UserDb;
     use std::{vec, vec::Vec};
 
     const TINY: Params = Params {

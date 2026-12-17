@@ -8,9 +8,9 @@
 //! host-tested, `forbid(unsafe_code)` `net` crate; this file only moves buffers across the rings.
 //! A user-space network server is future work (docs/ROADMAP.md, M12).
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
-use crate::virtio::{self, Transport};
-use core::sync::atomic::{Ordering, fence};
+use crate::virtio::{self, Queue, QueueError, Transport};
 use net::{Error as NetError, Mac, eth, virtio_net as framing};
+use virtq::Buf;
 
 const DEVICE_ID: u32 = 1;
 const F_MAC: u32 = 1 << 5;
@@ -20,7 +20,6 @@ const TX_QUEUE: u32 = 1;
 const QN: usize = 16;
 /// One receive buffer: virtio header + a full Ethernet frame, rounded up.
 const BUF: usize = 2048;
-const DESC_WRITE: u16 = 2;
 const TX_POLL_LIMIT: u32 = 20_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,74 +45,15 @@ pub enum NicError {
     BadLength,
 }
 
-/// One virtqueue's driver-side state. `ring` is the kernel virtual address of its two pages:
-/// descriptors, then the available ring, with the used ring at +4096.
-struct Queue {
-    ring: usize,
-    avail_idx: u16,
-    last_used: u16,
-}
-
-impl Queue {
-    fn set_desc(&self, i: usize, pa: usize, len: usize, flags: u16) {
-        let d = self.ring + i * 16;
-        // SAFETY: i < QN, so the descriptor lies inside the queue's descriptor table, which this
-        // driver owns; the device only reads it after the avail index is published.
-        unsafe {
-            (d as *mut u64).write_volatile(pa as u64);
-            ((d + 8) as *mut u32).write_volatile(len as u32);
-            ((d + 12) as *mut u16).write_volatile(flags);
-            ((d + 14) as *mut u16).write_volatile(0);
-        }
-    }
-
-    fn push_avail(&mut self, head: u16) {
-        let avail = self.ring + QN * 16;
-        // SAFETY: the slot index is masked into the QN-entry available ring owned by the driver.
-        unsafe {
-            ((avail + 4 + (self.avail_idx as usize % QN) * 2) as *mut u16).write_volatile(head);
-        }
-        self.avail_idx = self.avail_idx.wrapping_add(1);
-        fence(Ordering::SeqCst);
-        // SAFETY: the avail index field is part of the same driver-owned ring.
-        unsafe { ((avail + 2) as *mut u16).write_volatile(self.avail_idx) };
-    }
-
-    fn used_idx(&self) -> u16 {
-        fence(Ordering::SeqCst);
-        // SAFETY: reads the used ring's index, which the device updates inside our queue memory.
-        unsafe { ((self.ring + 4096 + 2) as *const u16).read_volatile() }
-    }
-
-    /// Takes the next used element: (descriptor id, bytes written). Both are device input.
-    fn pop_used(&mut self) -> Option<(u32, u32)> {
-        if self.used_idx() == self.last_used {
-            return None;
-        }
-        let e = self.ring + 4096 + 4 + (self.last_used as usize % QN) * 8;
-        // SAFETY: the slot index is masked into the QN-entry used ring; the device wrote the entry
-        // before it advanced the index we observed above.
-        let r = unsafe {
-            (
-                (e as *const u32).read_volatile(),
-                ((e + 4) as *const u32).read_volatile(),
-            )
-        };
-        self.last_used = self.last_used.wrapping_add(1);
-        Some(r)
-    }
-}
-
 pub struct Nic {
     t: Transport,
     mac: Mac,
     modern: bool,
-    rx: Queue,
-    tx: Queue,
+    /// A receive chain's token is the number of its buffer.
+    rx: Queue<QN>,
+    tx: Queue<QN>,
     rx_bufs: usize,
     tx_buf: usize,
-    /// Bit i set: receive descriptor i is owned by the device.
-    posted: u32,
     broken: bool,
 }
 
@@ -130,30 +70,23 @@ impl Nic {
         let lo = virtio::rd(base, 0x100).to_le_bytes();
         let hi = virtio::rd(base, 0x104).to_le_bytes();
         let mac = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]];
-        let rx_pa = frame::alloc_contig(2).ok_or(InitError::NoMemory)?;
-        let tx_pa = frame::alloc_contig(2).ok_or(InitError::NoMemory)?;
         let bufs_pa = frame::alloc_contig(QN * BUF / 4096 + 1).ok_or(InitError::NoMemory)?;
-        if !t.setup_queue(RX_QUEUE, QN, rx_pa) || !t.setup_queue(TX_QUEUE, QN, tx_pa) {
-            return Err(InitError::Queue);
-        }
+        let queue = |idx| {
+            t.queue::<QN>(idx).map_err(|e| match e {
+                QueueError::NoMemory => InitError::NoMemory,
+                QueueError::Unsupported => InitError::Queue,
+            })
+        };
+        let (rx, tx) = (queue(RX_QUEUE)?, queue(TX_QUEUE)?);
         let rx_bufs = phys_to_virt(bufs_pa);
         let mut nic = Nic {
             t,
             mac,
             modern: t.version == 2,
-            rx: Queue {
-                ring: phys_to_virt(rx_pa),
-                avail_idx: 0,
-                last_used: 0,
-            },
-            tx: Queue {
-                ring: phys_to_virt(tx_pa),
-                avail_idx: 0,
-                last_used: 0,
-            },
+            rx,
+            tx,
             rx_bufs,
             tx_buf: rx_bufs + QN * BUF,
-            posted: 0,
             broken: false,
         };
         for i in 0..QN {
@@ -169,10 +102,10 @@ impl Nic {
     }
 
     fn post_rx(&mut self, i: usize) {
-        let buf = self.rx_bufs + i * BUF;
-        self.rx.set_desc(i, virt_to_phys(buf), BUF, DESC_WRITE);
-        self.rx.push_avail(i as u16);
-        self.posted |= 1 << i;
+        let buf = Buf::writable(virt_to_phys(self.rx_bufs + i * BUF) as u64, BUF as u32);
+        if self.rx.add(i as u16, &[buf]).is_err() {
+            self.broken = true;
+        }
     }
 
     /// Copies the next received frame into `out` and returns its length, or `None` when nothing
@@ -181,22 +114,23 @@ impl Nic {
         if self.broken {
             return Err(NicError::Broken);
         }
-        let Some((id, len)) = self.rx.pop_used() else {
-            return Ok(None);
+        // the queue only returns a buffer we posted and have not yet got back
+        let used = match self.rx.pop() {
+            Ok(None) => return Ok(None),
+            Ok(Some(used)) => used,
+            Err(_) => {
+                self.t.ack_interrupts();
+                self.broken = true;
+                return Err(NicError::Broken);
+            }
         };
         self.t.ack_interrupts();
-        // the id is device input: it must be a buffer we posted and have not yet got back
-        if id as usize >= QN || self.posted & (1 << id) == 0 {
-            self.broken = true;
-            return Err(NicError::Broken);
-        }
-        let i = id as usize;
-        self.posted &= !(1 << i);
+        let i = usize::from(used.token);
         // SAFETY: buffer i is BUF bytes inside the driver's receive memory, and the device returned
         // it through the used ring, so it no longer writes to it until it is posted again below.
         let buf =
             unsafe { core::slice::from_raw_parts((self.rx_bufs + i * BUF) as *const u8, BUF) };
-        let res = framing::rx_frame(buf, len, self.modern).map(|f| {
+        let res = framing::rx_frame(buf, used.len, self.modern).map(|f| {
             out[..f.len()].copy_from_slice(f);
             f.len()
         });
@@ -228,20 +162,24 @@ impl Nic {
                 frame.len(),
             );
         }
-        self.tx
-            .set_desc(0, virt_to_phys(self.tx_buf), hl + frame.len(), 0);
-        self.tx.push_avail(0);
+        let buf = Buf::readable(virt_to_phys(self.tx_buf) as u64, (hl + frame.len()) as u32);
+        if self.tx.add(0, &[buf]).is_err() {
+            self.broken = true;
+            return Err(NicError::Broken);
+        }
         self.t.notify(TX_QUEUE);
         for _ in 0..TX_POLL_LIMIT {
-            if let Some((id, _)) = self.tx.pop_used() {
-                self.t.ack_interrupts();
-                if id != 0 {
-                    self.broken = true;
-                    return Err(NicError::Broken);
+            match self.tx.pop() {
+                Ok(Some(_)) => {
+                    self.t.ack_interrupts();
+                    return Ok(());
                 }
-                return Ok(());
+                Ok(None) => core::hint::spin_loop(),
+                Err(_) => {
+                    self.t.ack_interrupts();
+                    break;
+                }
             }
-            core::hint::spin_loop();
         }
         // the device may still read the buffer: never reuse it
         self.broken = true;

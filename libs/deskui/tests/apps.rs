@@ -70,6 +70,16 @@ impl Fs {
                 }
                 None => FsRep::Err(-2),
             },
+            FsReq::Load { path, offset, len } => match self.0.get(&path) {
+                Some(d) => {
+                    let s = (offset as usize).min(d.len());
+                    FsRep::Loaded {
+                        file: deskproto::Ident { ino: 1, uid: 1000 },
+                        data: d[s..(s + len as usize).min(d.len())].to_vec(),
+                    }
+                }
+                None => FsRep::Err(-2),
+            },
             FsReq::Write {
                 path,
                 truncate,
@@ -83,6 +93,17 @@ impl Fs {
                 f.extend_from_slice(&data);
                 FsRep::Wrote(data.len() as u32)
             }
+            FsReq::Stage { path, data, .. } => match self.0.get_mut(&path) {
+                Some(f) => {
+                    f.extend_from_slice(&data);
+                    FsRep::Wrote(data.len() as u32)
+                }
+                None => FsRep::Err(-2),
+            },
+            FsReq::Abort { path } => {
+                self.0.remove(&path);
+                FsRep::Done
+            }
             FsReq::Mkdir { path } => {
                 self.0.insert(path, Vec::new());
                 FsRep::Done
@@ -91,6 +112,23 @@ impl Fs {
                 Some(_) => FsRep::Done,
                 None => FsRep::Err(-2),
             },
+            FsReq::Create { path } => {
+                if self.0.contains_key(&path) {
+                    return FsRep::Err(-17);
+                }
+                self.0.insert(path, Vec::new());
+                FsRep::Done
+            }
+            FsReq::Commit { from, to, over, .. } => {
+                if over.is_none() && self.0.contains_key(&to) {
+                    return FsRep::Err(-17);
+                }
+                let Some(data) = self.0.remove(&from) else {
+                    return FsRep::Err(-2);
+                };
+                self.0.insert(to, data);
+                FsRep::Saved(deskproto::Ident { ino: 1, uid: 1000 })
+            }
         }
     }
 
@@ -223,4 +261,109 @@ fn every_app_window_repaints_incrementally() {
         fs.pump(&mut d);
         same(&mut d, &mut c, &format!("step {step} at ({x}, {y})"));
     }
+}
+
+#[test]
+fn a_new_document_does_not_replace_an_existing_untitled_file() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    fs.0.insert("/home/alice/untitled.txt".into(), b"keep me".to_vec());
+    fs.0.insert("/home/alice/untitled-2.txt".into(), b"me too".to_vec());
+    d.open(Kind::Editor);
+    fs.pump(&mut d);
+    typed(&mut d, "new");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled.txt"], b"keep me");
+    assert_eq!(fs.0["/home/alice/untitled-2.txt"], b"me too");
+    assert_eq!(fs.0["/home/alice/untitled-3.txt"], b"new");
+    assert_eq!(d.editor().path, "/home/alice/untitled-3.txt");
+    assert!(!d.editor().dirty);
+    // from now on it is that file
+    typed(&mut d, "!");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled-3.txt"], b"new!");
+    assert_eq!(fs.0.len(), 3);
+}
+
+#[test]
+fn a_new_document_takes_the_plain_name_when_it_is_free() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    d.open(Kind::Editor);
+    typed(&mut d, "first");
+    assert!(d.key(Key::Char('s'), CTRL));
+    fs.pump(&mut d);
+    assert_eq!(fs.0["/home/alice/untitled.txt"], b"first");
+}
+
+#[test]
+fn a_reply_to_the_previous_session_is_not_given_to_the_next_one() {
+    let (mut d, _c) = desk();
+    d.open(Kind::Files);
+    let old = d.take_fs_requests();
+    assert_eq!(old.len(), 1);
+    d.session_started("/home/bob");
+    d.open(Kind::Files);
+    let new = d.take_fs_requests();
+    assert_eq!(new.len(), 1);
+    assert_ne!(
+        old[0].0, new[0].0,
+        "request numbers are reused across sessions"
+    );
+    // the late answer to alice's listing
+    d.fs_reply(old[0].0, FsRep::Entry(Some("alices-diary".into())));
+    assert!(d.take_fs_requests().is_empty());
+    assert!(
+        d.files().busy(),
+        "bob's listing still waits for its own answer"
+    );
+}
+
+/// Answers the desktop's requests until it has none left, except that a save over a file is
+/// refused: the name stands for another file by now.
+fn pump_replaced(fs: &mut Fs, d: &mut Desk) {
+    for _ in 0..100 {
+        let reqs = d.take_fs_requests();
+        if reqs.is_empty() {
+            return;
+        }
+        for (id, r) in reqs {
+            let rep = match r {
+                FsReq::Commit { over: Some(_), .. } => FsRep::Err(-116),
+                r => fs.serve(r),
+            };
+            d.fs_reply(id, rep);
+        }
+    }
+    panic!("the requests do not end");
+}
+
+#[test]
+fn text_whose_file_was_replaced_is_saved_as_a_copy_in_the_home() {
+    let (mut d, _c) = desk();
+    let mut fs = Fs(BTreeMap::new());
+    fs.0.insert("/home/alice/notes.txt".into(), b"old".to_vec());
+    d.open(Kind::Files);
+    fs.pump(&mut d);
+    assert!(d.key(Key::Enter, Mods::default()));
+    fs.pump(&mut d);
+    typed(&mut d, "!");
+    fs.0.insert("/home/alice/notes.txt".into(), b"new".to_vec());
+    assert!(d.key(Key::Char('s'), CTRL));
+    pump_replaced(&mut fs, &mut d);
+    assert!(d.editor().dirty);
+    assert_eq!(d.editor().text(), "!old");
+    let status = &d.editor().status;
+    assert!(
+        status.contains("replaced") && status.contains("copy in /home/alice"),
+        "{status}"
+    );
+    assert!(d.key(Key::Char('s'), CTRL));
+    pump_replaced(&mut fs, &mut d);
+    assert_eq!(fs.0["/home/alice/notes.txt"], b"new");
+    assert_eq!(fs.0["/home/alice/notes-2.txt"], b"!old");
+    assert_eq!(d.editor().status, "Saved /home/alice/notes-2.txt");
+    assert!(!d.editor().dirty);
 }

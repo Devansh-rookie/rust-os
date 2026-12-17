@@ -11,13 +11,14 @@ pub struct FsError(pub i32);
 
 pub type Res<T> = Result<T, FsError>;
 
-const CALL_TIMEOUT_MS: u64 = 2000;
 /// Errors that come from encoding a request locally.
 const E_ENCODE: i32 = EINVAL;
 
 pub struct Fs {
     ep: u64,
     reply: u64,
+    /// The transfer buffer, kept to attach it again should the service drop the session.
+    shm: u64,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -32,9 +33,10 @@ impl Fs {
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
-        let fs = Fs {
+        let mut fs = Fs {
             ep,
             reply: reply as u64,
+            shm: NO_CAP,
         };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
@@ -53,20 +55,52 @@ impl Fs {
         if m < 0 {
             return Err(FsError(m as i32));
         }
-        let tx = cap_derive(shm as u64, R_MAP | R_WRITE | R_GRANT);
+        fs.shm = shm as u64;
+        fs.attach_buffer()?;
+        Ok(fs)
+    }
+
+    fn attach_buffer(&self) -> Res<()> {
+        let tx = cap_derive(self.shm, R_MAP | R_WRITE | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
         }
-        let r = fs.call_with(
+        let r = self.call_with(
             Request::AttachShm {
                 pages: BUF_PAGES as u32,
             },
             tx as u64,
         );
         cap_close(tx as u64);
-        cap_close(shm as u64);
+        r.map(|_| ())
+    }
+
+    /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
+    /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
+    /// The service takes requests in order, so once this has succeeded it is done with the earlier
+    /// call. The identity and the buffer stay. The session may not have: the service drops one that
+    /// sends anything else while an answer is owed (the Close of a [File] dropped on the timeout,
+    /// say), and makes a new one here, which is given the buffer again. Files that were open in the
+    /// old one are closed then.
+    pub fn reattach(&mut self) -> Res<()> {
+        let reply = ep_create();
+        if reply < 0 {
+            return Err(FsError(reply as i32));
+        }
+        cap_close(self.reply);
+        self.reply = reply as u64;
+        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
+        if tx < 0 {
+            return Err(FsError(tx as i32));
+        }
+        let r = self.call_with(Request::AttachReply, tx as u64);
+        cap_close(tx as u64);
         r?;
-        Ok(fs)
+        match self.attach_buffer() {
+            // EBUSY: the session is the old one and still has it
+            Ok(()) | Err(FsError(EBUSY)) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Ends the client side of the session: the transfer buffer is unmapped (so another session
@@ -74,6 +108,7 @@ impl Fs {
     /// at the service (unbind or revoke) and closes the capability it connected with.
     pub fn close(self) {
         shm_unmap(SHM_BASE);
+        cap_close(self.shm);
         cap_close(self.reply);
     }
 
@@ -101,6 +136,14 @@ impl Fs {
         self.call(Request::Revoke { badge }).map(|_| ())
     }
 
+    /// Takes back an open file that was given up with [File::into_handle].
+    pub fn file(&self, handle: u32) -> File<'_> {
+        File {
+            fs: self,
+            h: handle,
+        }
+    }
+
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
         let r = self.call(Request::Open { flags, path })?;
         Ok(File {
@@ -119,6 +162,26 @@ impl Fs {
     }
     pub fn rename(&self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
+    }
+    /// Like [Fs::rename], but EEXIST instead of replacing anything at `to`.
+    pub fn rename_new(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::RenameNew { from, to }).map(|_| ())
+    }
+    /// Gives the existing file `to` the contents of the file `from` and removes `from`, in one
+    /// step. `to` keeps its owner, group and mode.
+    pub fn replace_from(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::ReplaceFrom { from, to }).map(|_| ())
+    }
+    /// [Fs::replace_from], only while `to` is still the file [Fs::ident] gave as `(ino, uid)`
+    /// (ESTALE otherwise).
+    pub fn replace_from_if(&self, from: &str, to: &str, (ino, uid): (u64, u32)) -> Res<()> {
+        let r = Request::ReplaceFromIf { from, to, ino, uid };
+        self.call(r).map(|_| ())
+    }
+    /// (file id, owning uid) of the file a path names (see [Request::Ident]).
+    pub fn ident(&self, path: &str) -> Res<(u64, u32)> {
+        let r = self.call(Request::Ident { path })?;
+        Ok((r.a, r.b as u32))
     }
     pub fn chmod(&self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
@@ -152,6 +215,52 @@ impl Fs {
             return Ok(None);
         }
         Ok(Some(Name::new(r.name())))
+    }
+}
+
+/// Puts the data of the next request into the buffer shared with the file service.
+fn fill_buffer(data: &[u8]) {
+    assert!(data.len() <= BUF_SIZE);
+    // SAFETY: as in read: the buffer is mapped, and the data fits it.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
+}
+
+impl fsproto::sysfs::SystemFs for Fs {
+    fn size(&mut self, path: &str) -> Result<Option<u64>, i32> {
+        match self.stat(path) {
+            Ok(st) => Ok(Some(st.size)),
+            Err(FsError(ENOENT)) => Ok(None),
+            Err(e) => Err(e.0),
+        }
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), i32> {
+        Fs::mkdir(self, path).map_err(|e| e.0)
+    }
+    fn chmod(&mut self, path: &str, mode: u16) -> Result<(), i32> {
+        Fs::chmod(self, path, mode).map_err(|e| e.0)
+    }
+    fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), i32> {
+        Fs::chown(self, path, Some(uid), Some(gid)).map_err(|e| e.0)
+    }
+    fn write_new(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
+        let f = self
+            .open(path, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE)
+            .map_err(|e| e.0)?;
+        if f.write(0, data).map_err(|e| e.0)? != data.len() {
+            return Err(ENOSPC);
+        }
+        f.close().map_err(|e| e.0)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        Fs::rename(self, from, to).map_err(|e| e.0)
+    }
+    fn unlink(&mut self, path: &str) -> Result<(), i32> {
+        Fs::unlink(self, path).map_err(|e| e.0)
+    }
+    fn replace(&mut self, path: &str, data: &[u8]) -> Result<(), i32> {
+        let f = self.open(path, O_WRITE).map_err(|e| e.0)?;
+        f.replace(data).map_err(|e| e.0)?;
+        f.close().map_err(|e| e.0)
     }
 }
 
@@ -189,6 +298,20 @@ impl File<'_> {
         self.h
     }
 
+    /// Keeps the file open beyond this value, for a caller that holds it across other uses of the
+    /// session. [Fs::file] takes it back.
+    pub fn into_handle(self) -> u32 {
+        let h = self.h;
+        core::mem::forget(self);
+        h
+    }
+
+    /// [Fs::ident] of the file that is open, whatever its name stands for by now.
+    pub fn ident(&self) -> Res<(u64, u32)> {
+        let r = self.fs.call(Request::Fident { handle: self.h })?;
+        Ok((r.a, r.b as u32))
+    }
+
     /// Reads at offset; returns the number of bytes (0 at end of file). Large reads are chunked
     /// through the shared buffer.
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Res<usize> {
@@ -220,8 +343,7 @@ impl File<'_> {
         let mut done = 0;
         while done < data.len() {
             let n = (data.len() - done).min(BUF_SIZE);
-            // SAFETY: as in read: the buffer is mapped and n <= BUF_SIZE.
-            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), shm_slice(), n) };
+            fill_buffer(&data[done..done + n]);
             let r = self.fs.call(Request::Write {
                 handle: self.h,
                 offset: offset + done as u64,
@@ -233,6 +355,21 @@ impl File<'_> {
             done += n;
         }
         Ok(done)
+    }
+
+    /// Makes `data` the whole contents of the file, in one step: a failure or a power cut leaves
+    /// the old contents. At most [BUF_SIZE] bytes (EINVAL otherwise): it is a single request.
+    pub fn replace(&self, data: &[u8]) -> Res<()> {
+        if data.len() > BUF_SIZE {
+            return Err(FsError(EINVAL));
+        }
+        fill_buffer(data);
+        self.fs
+            .call(Request::Replace {
+                handle: self.h,
+                len: data.len() as u32,
+            })
+            .map(|_| ())
     }
 
     pub fn truncate(&self, len: u64) -> Res<()> {
@@ -365,7 +502,7 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
         return Err(FsError(s as i32));
     }
     let mut b = [0u8; 256];
-    let (n, cap) = recv_timeout(reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = recv_reply(reply, &mut b, CALL_TIMEOUT_MS);
     if n < 0 {
         return Err(FsError(n as i32));
     }

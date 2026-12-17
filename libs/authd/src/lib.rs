@@ -11,6 +11,8 @@ pub mod argon2;
 pub mod auth;
 pub mod blake2b;
 pub mod defaults;
+pub mod firstboot;
 pub mod lockout;
 pub mod phc;
+pub mod sysfs;
 pub mod userdb;

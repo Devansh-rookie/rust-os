@@ -192,6 +192,10 @@ pub const KEY_UPDATE_AFTER_RECORDS: u64 = 1 << 23;
 /// KeyUpdate messages the peer may send without any application data in between.
 const MAX_KEY_UPDATES_IN_A_ROW: u32 = 8;
 
+/// Application-data records without content the peer may send in a row. They are legal (padding
+/// against traffic analysis), but each costs a decryption and delivers nothing.
+pub const MAX_EMPTY_RECORDS_IN_A_ROW: u32 = 32;
+
 enum Step {
     Continue,
     NeedInput,
@@ -215,6 +219,7 @@ struct Core {
     leaf_key: Option<[u8; 32]>,
     auth: Authentication,
     key_updates: u32,
+    empty_records: u32,
     pending_alert: Option<u8>,
     close_sent: bool,
 }
@@ -266,6 +271,7 @@ impl<'a> Client<'a> {
                 leaf_key: None,
                 auth: Authentication::None,
                 key_updates: 0,
+                empty_records: 0,
                 pending_alert: None,
                 close_sent: false,
             },
@@ -551,10 +557,16 @@ impl Core {
                 if self.state != State::Connected {
                     return Err(Error::UnexpectedRecord);
                 }
-                self.key_updates = 0;
+                // Only real data resets the KeyUpdate limit: empty records cost the peer nothing.
                 if content_len == 0 {
+                    self.empty_records += 1;
+                    if self.empty_records > MAX_EMPTY_RECORDS_IN_A_ROW {
+                        return Err(Error::EmptyRecordFlood);
+                    }
                     Ok(Step::Continue)
                 } else {
+                    self.empty_records = 0;
+                    self.key_updates = 0;
                     Ok(Step::AppData(content_len))
                 }
             }

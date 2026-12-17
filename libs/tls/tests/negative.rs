@@ -212,6 +212,65 @@ fn path_length_violated() {
 }
 
 #[test]
+fn name_constraints_are_refused_whatever_their_criticality() {
+    // Name constraints are not enforced, so a certificate that carries them must not be accepted:
+    // the leaf here is for example.test, outside the CA's permitted subtree (allowed.test).
+    let chain = |nc: Option<bool>| {
+        let inter = build_cert(&CertSpec {
+            subject: "inter",
+            issuer: "root",
+            sans: &[],
+            ca: true,
+            name_constraints: nc,
+            subject_seed: [0x33; 32],
+            issuer_seed: ROOT_SEED,
+            ..Default::default()
+        });
+        let leaf = build_cert(&CertSpec {
+            issuer: "inter",
+            issuer_seed: [0x33; 32],
+            ..Default::default()
+        });
+        vec![leaf, inter]
+    };
+    let run = |nc| {
+        run_with(
+            Faults::default(),
+            chain(nc),
+            LEAF_SEED,
+            TimeSource::Unix(NOW),
+            HOST,
+        )
+    };
+    assert_eq!(run(None), Ok(()), "control: the same chain without them");
+    for critical in [false, true] {
+        assert!(
+            matches!(run(Some(critical)), Err(Error::BadCertificate(_))),
+            "critical={critical}"
+        );
+    }
+    // The same for a trust anchor.
+    let root = build_cert(&CertSpec {
+        subject: "root",
+        issuer: "root",
+        sans: &[],
+        ca: true,
+        key_usage: Some(0x04),
+        name_constraints: Some(false),
+        subject_seed: ROOT_SEED,
+        issuer_seed: ROOT_SEED,
+        ..Default::default()
+    });
+    let leaf = leaf_cert();
+    let r = tls::x509::verify_chain(
+        [leaf.as_slice()].into_iter(),
+        &[root.as_slice()],
+        TimeSource::Unix(NOW),
+    );
+    assert!(matches!(r, Err(Error::BadCertificate(_))));
+}
+
+#[test]
 fn unknown_critical_extension() {
     let leaf = build_cert(&CertSpec {
         unknown_critical: true,
@@ -691,6 +750,59 @@ fn key_update_abuse() {
         }
     }
     assert_eq!(err, Some(Error::KeyUpdateFlood));
+}
+
+#[test]
+fn empty_records_do_not_reset_the_key_update_limit() {
+    let root = root_cert();
+    let anchors = [root.as_slice()];
+    let mut mem = Mem::new();
+    let (mut c, mut srv) = connected(&mut mem, &anchors);
+    let mut err = None;
+    for _ in 0..20 {
+        let mut r = srv.post_handshake(&hs_msg(24, &[0]));
+        let w = srv.write.as_mut().unwrap();
+        w.rekey();
+        r.extend(w.seal(23, &[], 0));
+        if let Err(e) = pump(&mut c, &r) {
+            err = Some(e);
+            break;
+        }
+    }
+    assert_eq!(err, Some(Error::KeyUpdateFlood));
+    // One byte of real data between KeyUpdates does reset it.
+    let mut mem = Mem::new();
+    let (mut c, mut srv) = connected(&mut mem, &anchors);
+    for _ in 0..20 {
+        let mut r = srv.post_handshake(&hs_msg(24, &[0]));
+        let w = srv.write.as_mut().unwrap();
+        w.rekey();
+        r.extend(w.seal(23, b"x", 0));
+        pump(&mut c, &r).unwrap();
+    }
+}
+
+#[test]
+fn empty_records_are_limited() {
+    let root = root_cert();
+    let anchors = [root.as_slice()];
+    let mut mem = Mem::new();
+    let (mut c, mut srv) = connected(&mut mem, &anchors);
+    let w = srv.write.as_mut().unwrap();
+    // A run of the allowed length, then data, then another run: the data starts a new count.
+    for _ in 0..3 {
+        for _ in 0..tls::client::MAX_EMPTY_RECORDS_IN_A_ROW {
+            pump(&mut c, &w.seal(23, &[], 0)).unwrap();
+        }
+        pump(&mut c, &w.seal(23, b"x", 0)).unwrap();
+    }
+    for _ in 0..tls::client::MAX_EMPTY_RECORDS_IN_A_ROW {
+        pump(&mut c, &w.seal(23, &[], 0)).unwrap();
+    }
+    assert_eq!(
+        pump(&mut c, &w.seal(23, &[], 0)).err(),
+        Some(Error::EmptyRecordFlood)
+    );
 }
 
 #[test]

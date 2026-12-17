@@ -1,0 +1,73 @@
+# Checks that are too slow for every pull request, or that can start failing without any code change.
+# They also run on a pull request that edits this file or the fuzz targets, and by hand from the Actions tab.
+name: Nightly
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch: {}
+  pull_request:
+    paths: [".github/workflows/nightly.yml", "scripts/fuzz-all.sh", "fuzz/**"]
+permissions: { contents: read }
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  # Undefined-behaviour check over the host-testable crates that are practical to interpret. Miri runs a test
+  # binary on one core, so nextest runs one process per test to use them all. Leaks are ignored: the
+  # authproto and fsserver tests Box::leak their buffers on purpose.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with: { components: "miri,rust-src" }
+      - uses: taiki-e/install-action@v2
+        with: { tool: "cargo-nextest@0.9" }
+      - name: Host tests under Miri
+        env: { MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-ignore-leaks" }
+        run: cargo +nightly miri nextest run -j 4 -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver -p virtq
+  # Developer tooling only: libfuzzer-sys needs a C++ toolchain and a nightly compiler, neither of which the
+  # OS itself may use. fuzz/ is its own workspace, outside the cargo-deny policy.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with: { tool: "cargo-fuzz@0.13" }
+      - name: Fuzz every target for 30 seconds
+        run: sh scripts/fuzz-all.sh 30
+      - name: Keep the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts
+  # RUSTSEC advisories for all three lockfiles, the newest stable compiler, and a bit-for-bit rebuild of the
+  # release image from a clean export.
+  release-readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+      - uses: taiki-e/install-action@v2
+        with: { tool: "cargo-audit@0.22,cargo-nextest@0.9" }
+      - name: RUSTSEC advisories
+        run: |
+          cargo audit --deny warnings --file Cargo.lock
+          cargo audit --deny warnings --file userland/Cargo.lock
+          cargo audit --deny warnings --file fuzz/Cargo.lock
+      - name: Reproducible release image
+        if: success() || failure()
+        run: sh scripts/release.sh --verify
+      - name: Stable toolchain (kernel image and host tests)
+        if: success() || failure()
+        run: |
+          cargo +stable build -p kernel --target aarch64-unknown-none-softfloat
+          cargo +stable nextest run --workspace --exclude kernel

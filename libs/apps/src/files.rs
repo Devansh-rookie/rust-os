@@ -51,6 +51,8 @@ pub struct Files {
     pub sel: Option<usize>,
     pub status: String,
     pub top: usize,
+    /// `cwd` has been read at least once.
+    listed: bool,
     op: Op,
 }
 
@@ -83,6 +85,7 @@ impl Files {
             sel: None,
             status: String::new(),
             top: 0,
+            listed: false,
             op: Op::Idle,
         }
     }
@@ -299,12 +302,19 @@ impl Files {
         let mut entries = done;
         entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.cmp(&b.name)));
         let was = self.selected().map(|e| e.name.clone());
-        let same = target == self.cwd;
+        let again = self.listed && target == self.cwd;
         self.cwd = target;
-        self.sel = was
-            .filter(|_| same)
-            .and_then(|n| entries.iter().position(|e| e.name == n))
-            .or(if entries.is_empty() { None } else { Some(0) });
+        self.listed = true;
+        // a folder shown for the first time starts at its first entry; reading the same folder
+        // again keeps the selected entry, or none when it is gone (selecting a neighbour would
+        // make the next Delete hit a file nobody picked)
+        self.sel = if again {
+            was.and_then(|n| entries.iter().position(|e| e.name == n))
+        } else if entries.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
         self.top = 0;
         self.status = if cut {
             format!("{} items (the list is cut at {MAX_ENTRIES})", entries.len())

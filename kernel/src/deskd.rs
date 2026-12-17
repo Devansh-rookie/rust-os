@@ -7,6 +7,7 @@
 use crate::ipc::{self, Cap, Obj};
 use crate::pipe::{self, Poll};
 use alloc::{string::String, sync::Arc, vec::Vec};
+use deskproto::supervise::Restarts;
 use deskproto::{Framer, FromDeskd, Message, ToDeskd};
 
 /// Most bytes waiting for the daemon before the link is declared stuck.
@@ -23,8 +24,12 @@ pub struct Link {
     framer: Framer,
 }
 
-/// Starts the daemon. An error is a boot-time bug (no memory, program missing).
-pub fn spawn() -> Result<Link, String> {
+/// Starts the daemon; with `disk` its file service keeps the files on the block device. An error
+/// is a boot-time bug (no memory, program missing).
+pub fn spawn(disk: bool) -> Result<Link, String> {
+    let args: &[&str] = if disk { &["--disk"] } else { &[] };
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let n = spawnargs::encode(args, &mut blob).map_err(|_| "cannot encode deskd's arguments")?;
     let (cmd_r, cmd_w) = pipe::create().ok_or("no memory for the command pipe")?;
     let (ev_r, ev_w) = pipe::create().ok_or("no memory for the event pipe")?;
     let caps = alloc::vec![
@@ -44,7 +49,7 @@ pub fn spawn() -> Result<Link, String> {
         "deskd",
         image,
         caps,
-        &[],
+        &blob[..n],
         crate::sched::Origin::Kernel,
         true,
     )
@@ -89,11 +94,17 @@ impl Link {
     /// Sends queued bytes and collects the messages that arrived. An error means the daemon ended
     /// or sent something that is not a frame: the link cannot be used afterwards.
     pub fn poll(&mut self, out: &mut Vec<FromDeskd>) -> Result<(), String> {
+        self.poll_at_most(MAX_READ_PER_POLL, out)
+    }
+
+    /// [Link::poll], taking at most `max` bytes from the daemon (the self-test reads slowly).
+    pub fn poll_at_most(&mut self, max: usize, out: &mut Vec<FromDeskd>) -> Result<(), String> {
         self.flush()?;
         let mut buf = [0u8; 512];
         let mut taken = 0;
-        while taken < MAX_READ_PER_POLL {
-            match pipe::try_read(&self.events, &mut buf) {
+        while taken < max {
+            let room = buf.len().min(max - taken);
+            match pipe::try_read(&self.events, &mut buf[..room]) {
                 Poll::Data(n) => {
                     taken += n;
                     self.framer.push(&buf[..n]);
@@ -112,5 +123,161 @@ impl Link {
             }
         }
         Ok(())
+    }
+}
+
+/// Keeps a session daemon running. When the daemon ends (it also does when one of its services
+/// dies), what it started is killed, the file service with its claim on the disk included, and a
+/// new daemon is started after a pause that grows with every failure in a row.
+pub struct Supervisor {
+    disk: bool,
+    phase: Phase,
+    restarts: Restarts,
+    /// False once a daemon said it has no disk, in an image without the development accounts: the
+    /// accounts died with it, and its successor would offer the next person to set a password.
+    restartable: bool,
+    /// The last daemon that said anything about the disk said it cannot use it.
+    no_disk: bool,
+}
+
+enum Phase {
+    Up(Link),
+    /// The daemon (by process id) ended or is ending, and what it started with it.
+    Ending(u32),
+    /// The next daemon is started at this uptime in milliseconds.
+    Waiting(u64),
+    Off,
+}
+
+impl Supervisor {
+    pub fn start(disk: bool) -> Result<Supervisor, String> {
+        let link = spawn(disk)?;
+        Ok(Supervisor {
+            disk,
+            phase: Phase::Up(link),
+            restarts: Restarts::default(),
+            restartable: true,
+            no_disk: false,
+        })
+    }
+
+    /// Whether it was the disk that ended the last daemon, and no other one will be tried.
+    pub fn disk_unusable(&self) -> bool {
+        self.no_disk && !self.coming()
+    }
+
+    /// Whether a daemon is running or one will be.
+    pub fn coming(&self) -> bool {
+        match self.phase {
+            Phase::Up(_) => true,
+            Phase::Ending(_) => self.restartable,
+            Phase::Waiting(_) => true,
+            Phase::Off => false,
+        }
+    }
+
+    pub fn up(&self) -> bool {
+        matches!(self.phase, Phase::Up(_))
+    }
+
+    pub fn send(&mut self, m: &ToDeskd) -> Result<(), String> {
+        match &mut self.phase {
+            Phase::Up(link) => link.send(m),
+            _ => Err(String::from("the session daemon is not running")),
+        }
+    }
+
+    /// Ends a daemon that cannot be talked to any more; it is replaced like one that died.
+    pub fn abandon(&mut self) {
+        if let Phase::Up(link) = &self.phase {
+            let pid = link.pid;
+            crate::sched::kill(pid);
+            self.phase = Phase::Ending(pid);
+        }
+    }
+
+    /// Call regularly: collects what the daemon sent and moves a restart along. Returns why the
+    /// daemon was lost, once, from the call that noticed.
+    pub fn poll(&mut self, out: &mut Vec<FromDeskd>) -> Option<String> {
+        let now = crate::desktop::uptime_ms();
+        match &mut self.phase {
+            Phase::Up(link) => {
+                let status = link.poll(out);
+                let mut no_disk = false;
+                for m in out.iter() {
+                    match m {
+                        FromDeskd::Ready { persistent } => {
+                            self.restarts.ready(now);
+                            self.no_disk = false;
+                            if *persistent {
+                                self.restarts.served_from_disk();
+                            } else if !cfg!(feature = "dev-accounts") {
+                                self.restartable = false;
+                            }
+                        }
+                        FromDeskd::NoDisk => no_disk = true,
+                        _ => {}
+                    }
+                }
+                if no_disk {
+                    // the daemon ends on purpose after this
+                    self.no_disk = true;
+                    if self.restarts.no_disk_is_final() {
+                        self.phase = Phase::Off;
+                        return None;
+                    }
+                    // the desktop is told that this daemon is lost, not that the disk is
+                    out.retain(|m| !matches!(m, FromDeskd::NoDisk));
+                    self.abandon();
+                    return Some(String::from("the session daemon cannot use the disk"));
+                }
+                let why = status.err()?;
+                self.abandon();
+                Some(why)
+            }
+            Phase::Ending(pid) => {
+                if crate::sched::kill_owned_by(*pid) == 0 {
+                    self.wait_or_give_up(now);
+                }
+                None
+            }
+            Phase::Waiting(at) => {
+                if now >= *at {
+                    match spawn(self.disk) {
+                        Ok(link) => self.phase = Phase::Up(link),
+                        Err(e) => {
+                            crate::sys::klog(&e);
+                            self.wait_or_give_up(now);
+                        }
+                    }
+                }
+                None
+            }
+            Phase::Off => None,
+        }
+    }
+
+    fn wait_or_give_up(&mut self, now: u64) {
+        self.phase = match self.restarts.failed(now) {
+            Some(pause) if self.restartable => Phase::Waiting(now + pause),
+            _ => Phase::Off,
+        };
+    }
+
+    /// The running daemon's link, for closing it.
+    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+    pub fn into_link(self) -> Option<Link> {
+        match self.phase {
+            Phase::Up(link) => Some(link),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+    pub fn pid(&self) -> Option<u32> {
+        match &self.phase {
+            Phase::Up(link) => Some(link.pid),
+            _ => None,
+        }
     }
 }

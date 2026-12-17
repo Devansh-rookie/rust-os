@@ -8,6 +8,24 @@ license = "BSD-3-Clause"
 [workspace]
 members = ["vfsd", "sh", "wmdemo", "utils"]
 
+# Same rules as [workspace.lints] in the root Cargo.toml; a separate workspace cannot inherit them.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[lints]
+workspace = true
+
+[features]
+# Install and accept the public development accounts (set by the kernel's feature of the same name).
+dev-accounts = ["authd/dev-accounts"]
+# The scripted login scenario in login-demo (set by the kernel's feature of the same name). Without
+# it login-demo is only the console login.
+selftest = []
+
 [dependencies]
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }
 spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }
@@ -17,6 +35,7 @@ authproto = { path = "../libs/authproto", version = "0.1.0" }
 deskproto = { path = "../libs/deskproto", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }
 perm = { path = "../libs/perm", version = "0.1.0" }
+psinfo = { path = "../libs/psinfo", version = "0.1.0" }
 net = { path = "../libs/net", version = "0.1.0" }
 tls = { path = "../libs/tls", version = "0.1.0" }
 linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }

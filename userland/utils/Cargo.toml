@@ -5,6 +5,9 @@ edition = "2024"
 license = "BSD-3-Clause"
 build = "build.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 userland = { path = "..", version = "0.1.0" }
 fsproto = { path = "../../libs/fsproto", version = "0.1.0" }

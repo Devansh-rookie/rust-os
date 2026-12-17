@@ -5,8 +5,9 @@
 //! States: Init -> Selecting (DISCOVER sent) -> Requesting (REQUEST sent) -> Bound -> Renewing (T1,
 //! unicast to the server) -> Rebinding (T2, broadcast) -> Init when the lease runs out. A NAK in
 //! Requesting, Renewing or Rebinding restarts discovery. After [`MAX_SENDS`] unanswered messages
-//! in one state the client stops in `Failed` and stays there until [`Client::restart`]: it never
-//! pretends to have an address.
+//! while it has no lease the client stops in `Failed` and stays there until [`Client::restart`]
+//! (the stack calls it after [`crate::stack::DHCP_RETRY_MS`]): it never pretends to have an address. While it holds a lease it never gives up: it keeps asking
+//! at the longest retransmission interval until an answer arrives or the lease runs out.
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Mac};
 
 pub const SERVER_PORT: u16 = 67;
@@ -330,7 +331,13 @@ fn usable_host(ip: Ipv4) -> bool {
 }
 
 impl Client {
-    /// `seed` seeds transaction ids; it is not a secret (see ROADMAP: no CSPRNG yet).
+    /// Takes new randomness for the transaction ids that follow.
+    pub fn reseed(&mut self, seed: u32) {
+        self.rng = seed | 1;
+    }
+
+    /// `seed` seeds transaction ids; it is not a secret (they are broadcast), and nothing else
+    /// may be derived from it.
     pub fn new(mac: Mac, seed: u32) -> Self {
         Client {
             mac,
@@ -427,10 +434,8 @@ impl Client {
     /// this first; callers that must act on the new state before a message goes out call it
     /// themselves.
     pub fn tick(&mut self, now: u64) {
-        if matches!(
-            self.state,
-            State::Bound | State::Renewing | State::Rebinding
-        ) && let Some(l) = self.lease
+        // expiry is checked whenever there is a lease, whatever the state
+        if let Some(l) = self.lease
             && l.lease_s != INFINITE
         {
             let since = now.saturating_sub(l.acquired_ms);
@@ -438,6 +443,7 @@ impl Client {
                 self.lease = None;
                 self.enter(State::Init, now);
             } else if since >= u64::from(l.t2_s) * 1000 && self.state != State::Rebinding {
+                // (a lease only exists in Bound, Renewing and Rebinding)
                 self.enter(State::Rebinding, now);
                 self.xid = self.next_xid();
                 self.started = now;
@@ -454,8 +460,12 @@ impl Client {
             return Ok(None);
         }
         if self.sends >= MAX_SENDS {
-            self.state = State::Failed;
-            return Ok(None);
+            if self.lease.is_none() {
+                self.state = State::Failed;
+                return Ok(None);
+            }
+            // renewing or rebinding: only the end of the lease stops the client
+            self.sends = MAX_SENDS - 1;
         }
         if self.state == State::Init {
             self.xid = self.next_xid();
