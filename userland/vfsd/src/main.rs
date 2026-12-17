@@ -481,6 +481,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             outcome
         });
         if let Some((key, o, _)) = settled {
+            work = true; // a session may have ended here
             settle(&mut server, &mut links, &mut outbox, key, o, outcome);
         }
         // with answers still to deliver or work put off, only look for a request (one tick at most)
@@ -500,6 +501,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         let msg = &buf[..n as usize];
         if badge == 0 {
+            work = true; // unbinding a session closes its files
             control(
                 &mut server,
                 &mut links,
@@ -556,8 +558,20 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             }
         }
         // reads and lookups are the bulk of the traffic: they need no clock and leave no work behind
-        if req.mutates() || matches!(req, Request::Close { .. }) {
-            work = true;
+        // anything that can let go of a file may leave blocks to free
+        work |= !matches!(
+            req,
+            Request::Read { .. }
+                | Request::Stat { .. }
+                | Request::Lstat { .. }
+                | Request::Fstat { .. }
+                | Request::Readlink { .. }
+                | Request::ReadDir { .. }
+                | Request::Owner { .. }
+                | Request::Whoami
+                | Request::StatFs
+        );
+        if req.mutates() {
             // whatever this request changes is stamped with the time it was made
             server.vfs_mut().now = clock_secs();
         }

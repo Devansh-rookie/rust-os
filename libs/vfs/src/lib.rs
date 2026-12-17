@@ -1566,6 +1566,7 @@ impl Vfs {
     /// Sets the modification time of `ino` to now. The caller has decided that this is allowed.
     pub fn touch_ino(&mut self, ino: Ino) -> Res<()> {
         let now = self.now;
+        self.writable()?;
         self.node_mut(ino)?.mtime = now;
         Ok(())
     }

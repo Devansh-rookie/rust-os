@@ -753,3 +753,28 @@ fn a_superblock_claiming_gigabytes_of_metadata_is_refused_before_anything_is_all
         assert!(!format!("{e}").contains("memory"), "{e}");
     }
 }
+
+/// Setting a time changes nothing but the inode, and a link nothing but names: neither may get as
+/// far as a commit on a disk that cannot take one.
+#[test]
+fn touch_symlink_and_link_are_refused_on_a_read_only_disk() {
+    let d = blank(256);
+    let mut v = mount(&d);
+    v.write_file("/", "/f", b"kept", false).unwrap();
+    v.commit().unwrap();
+    drop(v);
+    let before = d.bytes();
+    let options = Options {
+        read_only: true,
+        ..Options::default()
+    };
+    let mut v = open(d.clone(), options).unwrap().vfs;
+    let ino = v.resolve("/", "/f", true).unwrap();
+    v.now = 12345;
+    assert_eq!(v.touch_ino(ino), Err(Errno::ReadOnly));
+    assert_eq!(v.touch("/", "/f"), Err(Errno::ReadOnly));
+    assert_eq!(v.symlink("f", "/", "/s"), Err(Errno::ReadOnly));
+    assert_eq!(v.link("/", "/f", "/h"), Err(Errno::ReadOnly));
+    v.commit().unwrap();
+    assert_eq!(d.bytes(), before);
+}

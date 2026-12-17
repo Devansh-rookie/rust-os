@@ -620,6 +620,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "Password: " && feed 'correct horse\n'
     await "login: starting a session for root (uid 0)" 90
     for c in 'df' 'cat /root/kept' 'echo x > /root/ro-new' 'echo x >> /root/kept' 'touch /root/ro-touch' \
+      'touch /root/kept' 'ln -s kept /root/ro-symlink' 'ln /root/kept /root/ro-hardlink' \
       'mkdir /root/ro-dir' 'mv /root/kept /root/ro-moved' 'rm /root/kept' 'cat /root/kept'; do
       await '# ' && feed "$c\n"
     done
@@ -668,7 +669,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p6 "^vfsd: mounted the disk read-only: filesystem check clean, generation [0-9]+ "
   p6 "^disk: 8192 KiB, [0-9]+ KiB free, read-only, generation [0-9]+$"
   [ "$(printf '%s\n' "$clean6" | grep -cxF "kept")" -eq 2 ] || { echo "sixth boot FAILED: a file of the read-only disk could not be read before and after the refused changes"; exit 1; }
-  for what in "ro-new" "kept:" "ro-touch" "ro-dir" "mv: " "rm: "; do
+  for what in "ro-new" "kept:" "ro-touch" "touch: /root/kept" "ro-symlink" "ro-hardlink" "ro-dir" "mv: " "rm: "; do
     printf '%s\n' "$clean6" | grep -i "read-only file system" | grep -qF -- "$what" || { echo "sixth boot FAILED: no read-only refusal mentioning $what"; exit 1; }
   done
   [ "$(cksum <"$fresh")" = "$sum" ] || { echo "sixth boot FAILED: the read-only disk image changed"; exit 1; }
