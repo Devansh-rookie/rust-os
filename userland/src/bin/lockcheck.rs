@@ -133,10 +133,15 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     if kill(holder) != 0 || wait().0 != holder {
         fail(31, "cannot kill the holder");
     }
-    match f.try_lock(true) {
-        Ok(true) => {}
-        Ok(false) => fail(32, "the lock outlived the process that held it"),
-        Err(_) => fail(33, "locking failed"),
+    // the kernel finishes tearing a killed process down shortly after its parent has collected it
+    let t0 = uptime_ms();
+    loop {
+        match f.try_lock(true) {
+            Ok(true) => break,
+            Ok(false) if uptime_ms() < t0 + 10_000 => sleep_ms(20),
+            Ok(false) => fail(32, "the lock outlived the process that held it"),
+            Err(_) => fail(33, "locking failed"),
+        }
     }
     uprintln!("lockcheck: the lock of a killed process was taken back");
 

@@ -1634,3 +1634,15 @@ fn cp_onto_a_symlink_is_refused_and_changes_nothing() {
     assert_eq!(t.file("/real"), b"old\n");
     assert_eq!(t.out("readlink /alias"), "/real\n");
 }
+
+#[test]
+fn cp_onto_a_hard_linked_file_is_refused_and_changes_nothing() {
+    let mut t = T::new();
+    t.out("echo old > /one");
+    t.out("echo new > /src");
+    t.out("ln /one /two");
+    t.fails("cp /src /two", 1, "has other names");
+    assert_eq!(t.file("/one"), b"old\n");
+    assert_eq!(t.file("/two"), b"old\n");
+    assert!(t.out("stat /two").contains("2 links"));
+}

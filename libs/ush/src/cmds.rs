@@ -512,6 +512,8 @@ enum CopyErr {
     Owner(E),
     /// The target is a symbolic link.
     Link,
+    /// The target is a file with more than one name.
+    Shared,
 }
 
 /// Writes all of `src` into `dst` and closes `dst`, also on failure.
@@ -610,6 +612,8 @@ fn copy_file<S: Sys>(
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
+        // the replacement would take over this name only, and leave the others the old contents
+        Ok(st) if st.nlink > 1 => Err(CopyErr::Shared),
         Ok(st) => replace_file(cx, &src, to, st.mode),
         // private until it is complete, then readable by whoever could read the source
         Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
@@ -710,6 +714,10 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                 CopyErr::Link => cx.err(
                     "cp",
                     &format!("{to}: is a symbolic link (copy onto what it names, or remove it)"),
+                ),
+                CopyErr::Shared => cx.err(
+                    "cp",
+                    &format!("{to}: has other names (hard links); remove it first"),
                 ),
                 CopyErr::Owner(e) => cx.err(
                     "cp",
