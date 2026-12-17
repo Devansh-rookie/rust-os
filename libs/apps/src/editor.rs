@@ -97,6 +97,9 @@ pub struct Editor {
     /// The user's home directory, if the Editor was told: where the text goes once it can no
     /// longer be saved over its file.
     home: Option<String>,
+    /// The text came from a file that was replaced since, which may have been nobody else's to
+    /// read: the files its saves make are not either.
+    private: bool,
     io: Io,
 }
 
@@ -139,6 +142,7 @@ impl Editor {
             untitled: false,
             file: None,
             home: None,
+            private: false,
             io: Io::Idle,
         }
     }
@@ -256,6 +260,8 @@ impl Editor {
                 }
                 let status = format!("File was replaced. Ctrl+S saves a copy in {home}");
                 (self.path, self.untitled, self.file) = (to, true, None);
+                // nor is it saved anywhere, even if nothing was typed
+                (self.dirty, self.private) = (true, true);
                 status
             }
             _ => format!("Not saved: {}", why.message()),
@@ -299,6 +305,7 @@ impl Editor {
                         from: temp.clone(),
                         to: path.clone(),
                         over: self.file,
+                        private: self.private,
                     },
                 ),
                 Step::Failed(e) => (Phase::Cleaning(e), FsReq::Abort { path: temp.clone() }),
@@ -332,6 +339,7 @@ impl Editor {
                         from: temp.clone(),
                         to: path.clone(),
                         over: None,
+                        private: self.private,
                     };
                     (Phase::Committing, r)
                 } else {
@@ -367,6 +375,7 @@ impl Editor {
                             self.path = path;
                             self.untitled = false;
                             self.file = Some(file);
+                            self.private = false;
                         }
                         Err(e) => self.status = format!("{path}: {}", e.message()),
                     }

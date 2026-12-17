@@ -15,6 +15,8 @@ struct Fake {
     /// Which file each name stands for, once somebody has asked.
     inos: BTreeMap<String, u64>,
     last_ino: u64,
+    /// The names that commits were to keep nobody else's to read.
+    private: Vec<String>,
 }
 
 impl Fake {
@@ -154,7 +156,15 @@ impl Fake {
                 self.files.insert(path, Vec::new());
                 FsRep::Done
             }
-            FsReq::Commit { from, to, over } => {
+            FsReq::Commit {
+                from,
+                to,
+                over,
+                private,
+            } => {
+                if private {
+                    self.private.push(to.clone());
+                }
                 if to.ends_with("/secret") {
                     return FsRep::Err(EACCES);
                 }
@@ -737,4 +747,39 @@ fn text_whose_file_was_replaced_goes_to_a_free_name_in_the_home() {
     assert_eq!(e.status, "Saved /home/alice/a-2.txt");
     assert!(!e.dirty);
     assert!(!fs.files.keys().any(|p| p.contains(".save~")));
+}
+
+#[test]
+fn text_without_changes_whose_file_was_replaced_is_unsaved_and_copied_privately() {
+    let mut fs = Fake::new();
+    fs.dirs.push("/shared".into());
+    fs.files.insert("/shared/b.txt".into(), b"private".to_vec());
+    let mut e = Editor::new("/x");
+    e.set_home("/home/alice");
+    let r = e.open("/shared/b.txt");
+    run_editor(&mut fs, &mut e, r);
+    assert!(!e.dirty);
+    fs.inos.remove("/shared/b.txt");
+    fs.files.insert("/shared/b.txt".into(), b"bait".to_vec());
+    fs.ident("/shared/b.txt");
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    // the text is nowhere but here now: ending the session has to ask
+    assert!(e.dirty && e.unsaved(), "{}", e.status);
+    assert!(fs.private.is_empty());
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.files["/home/alice/b.txt"], b"private");
+    assert_eq!(fs.private, ["/home/alice/b.txt"]);
+    assert!(!e.dirty);
+    // it stays that way for later saves of the copy, and not for the next document
+    e.type_char('!');
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.private, ["/home/alice/b.txt", "/home/alice/b.txt"]);
+    let r = e.open("/home/alice/a.txt");
+    run_editor(&mut fs, &mut e, r);
+    let r = e.save().unwrap();
+    run_editor(&mut fs, &mut e, r);
+    assert_eq!(fs.private.len(), 2);
 }

@@ -51,6 +51,9 @@ pub trait UserFs {
 /// How many names are tried for a temporary file in the home directory.
 const MAX_ASIDE: u32 = 100;
 
+/// How many names are tried for the text of saves that were cut off: `recovered-1.txt`, ...
+const MAX_RECOVERED: u32 = 1000;
+
 fn aside_name(home: &str, n: u32) -> String {
     format!("{}/.save~{n:02}", home.trim_end_matches('/'))
 }
@@ -174,9 +177,18 @@ impl Files {
                 self.create(fs, path)?;
                 FsRep::Done
             }
-            FsReq::Commit { from, to, over } => {
-                let real = self.staged(fs, &from)?;
-                let file = self.commit(fs, &real, &to, over)?;
+            FsReq::Commit {
+                from,
+                to,
+                over,
+                private,
+            } => {
+                let mut real = self.staged(fs, &from)?;
+                // the temporary file got the name the save is for: it moves out of the way
+                if fs.ident(&to) == fs.ident(&real) {
+                    real = self.move_aside(fs, &real)?;
+                }
+                let file = self.commit(fs, &real, &to, over, private)?;
                 self.finished(&from);
                 FsRep::Saved(file)
             }
@@ -259,15 +271,50 @@ impl Files {
         Err(EEXIST)
     }
 
-    /// Removes the temporary files of saves that were cut off, which would otherwise use up the
-    /// names for good. Called before the session's first save, when none of them can be its own.
-    fn sweep<F: UserFs>(&self, fs: &mut F) {
+    /// Gives the temporary file of the save, now called `real`, another of its names.
+    fn move_aside<F: UserFs>(&mut self, fs: &mut F, real: &str) -> Result<String, i32> {
         for n in 0..MAX_ASIDE {
             let name = aside_name(&self.home, n);
-            if fs.ident(&name).is_ok_and(|f| f.uid == self.uid)
-                && matches!(fs.stat(&name), Ok((_, false, _)))
-            {
-                let _ = fs.unlink(&name);
+            match fs.rename_new(real, &name) {
+                Ok(()) => {
+                    if let Some(a) = &mut self.aside {
+                        a.real = name.clone();
+                    }
+                    return Ok(name);
+                }
+                Err(EEXIST) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(EEXIST)
+    }
+
+    /// Clears away the temporary files of saves that were cut off, which would otherwise use up
+    /// the names for good. One with text in it may be the only copy of that text: it gets a name
+    /// that is free and can be seen. Called before the session's first save, when none of them
+    /// can be its own.
+    fn sweep<F: UserFs>(&self, fs: &mut F) {
+        let home = self.home.trim_end_matches('/');
+        let mut next = 1;
+        for n in 0..MAX_ASIDE {
+            let name = aside_name(&self.home, n);
+            if !fs.ident(&name).is_ok_and(|f| f.uid == self.uid) {
+                continue;
+            }
+            match fs.stat(&name) {
+                Ok((0, false, _)) => {
+                    let _ = fs.unlink(&name);
+                }
+                Ok((_, false, _)) => {
+                    while next <= MAX_RECOVERED {
+                        let to = format!("{home}/recovered-{next}.txt");
+                        next += 1;
+                        if fs.rename_new(&name, &to) != Err(EEXIST) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -282,6 +329,7 @@ impl Files {
         from: &str,
         to: &str,
         over: Option<Ident>,
+        private: bool,
     ) -> Result<Ident, i32> {
         if let Some(file) = over {
             match fs.stat(to) {
@@ -306,7 +354,9 @@ impl Files {
             }
         }
         let file = fs.ident(from)?;
-        fs.chmod(from, 0o644)?;
+        // under the name of a temporary file it is as private as one
+        let private = private || (0..MAX_ASIDE).any(|n| aside_name(&self.home, n) == to);
+        fs.chmod(from, if private { 0o600 } else { 0o644 })?;
         fs.rename_new(from, to)?;
         Ok(file)
     }
