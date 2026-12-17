@@ -11,6 +11,8 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_GETPID: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
+/// Wall-clock seconds since the Unix epoch.
+pub const SYS_CLOCK: u64 = 51;
 pub const SYS_EP_CREATE: u64 = 6;
 pub const SYS_SEND: u64 = 7;
 pub const SYS_RECV: u64 = 8;
@@ -128,6 +130,11 @@ pub fn getpid() -> u64 {
 
 pub fn yield_now() {
     syscall(SYS_YIELD, 0, 0, 0);
+}
+
+/// Wall-clock time: whole seconds since the Unix epoch (UTC), from the real-time clock.
+pub fn clock_secs() -> u64 {
+    syscall(SYS_CLOCK, 0, 0, 0) as u64
 }
 
 pub fn uptime_ms() -> u64 {
