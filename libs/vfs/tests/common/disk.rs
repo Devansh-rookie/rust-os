@@ -43,6 +43,26 @@ fn on_a_disk(capacity: usize) -> vfs::Vfs {
     persist::open(Sparse(BTreeMap::new()), options).unwrap().vfs
 }
 
+/// An empty tree with room for `capacity` bytes of contents and as much of names and inodes.
+pub fn limited(capacity: usize) -> vfs::Vfs {
+    if on_disk() {
+        return on_a_disk(capacity);
+    }
+    let root = vfs::Node {
+        kind: vfs::Kind::Dir {
+            entries: Default::default(),
+            parent: 0,
+        },
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        mtime: 0,
+        ctime: 0,
+        nlink: 2,
+    };
+    vfs::Vfs::restore(vec![Some(root)], Vec::new(), capacity, 0).unwrap()
+}
+
 /// An empty tree, as [vfs::Vfs::new] makes it.
 pub fn vfs() -> vfs::Vfs {
     if on_disk() {

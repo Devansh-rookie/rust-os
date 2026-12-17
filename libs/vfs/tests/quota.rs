@@ -1,5 +1,8 @@
 //! What the tree costs in memory is what the quota charges for.
-use vfs::{Errno, Kind, Node, Vfs};
+#[path = "common/disk.rs"]
+mod disk;
+use disk::limited;
+use vfs::{Errno, Kind, Vfs};
 
 fn file_capacity(v: &Vfs, ino: usize) -> usize {
     match &v.node(ino).unwrap().kind {
@@ -10,6 +13,9 @@ fn file_capacity(v: &Vfs, ino: usize) -> usize {
 
 #[test]
 fn a_truncated_file_gives_its_memory_back() {
+    if disk::on_disk() {
+        return; // about the buffer of a file held in memory
+    }
     let mut v = Vfs::new();
     let mut inos = Vec::new();
     for i in 0..5 {
@@ -26,6 +32,9 @@ fn a_truncated_file_gives_its_memory_back() {
 
 #[test]
 fn every_way_of_shrinking_a_file_gives_memory_back() {
+    if disk::on_disk() {
+        return; // about the buffer of a file held in memory
+    }
     let big = vec![7u8; 512 * 1024];
     let mut v = Vfs::new();
     v.write_file("/", "/a", &big, false).unwrap();
@@ -39,23 +48,6 @@ fn every_way_of_shrinking_a_file_gives_memory_back() {
     v.write_at(a, 0, &big).unwrap();
     v.set_len(a, 100).unwrap();
     assert!(file_capacity(&v, a) < 1024, "set_len");
-}
-
-/// An empty tree with the limits a saved tree of `capacity` bytes is loaded with.
-fn limited(capacity: usize) -> Vfs {
-    let root = Node {
-        kind: Kind::Dir {
-            entries: Default::default(),
-            parent: 0,
-        },
-        mode: 0o755,
-        uid: 0,
-        gid: 0,
-        mtime: 0,
-        ctime: 0,
-        nlink: 2,
-    };
-    Vfs::restore(vec![Some(root)], Vec::new(), capacity, 0).unwrap()
 }
 
 /// How many times `make` succeeds before the first NoSpace (there must be one).

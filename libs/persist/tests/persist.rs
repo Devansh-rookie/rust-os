@@ -715,6 +715,9 @@ fn a_tree_on_a_disk_behaves_like_one_in_memory() {
         if which != 0 {
             assert_eq!(a, b, "step {step}");
         }
+        // the running books of both trees, before anything is recounted
+        assert_eq!(disk.used_bytes(), mem.used_bytes(), "at step {step}");
+        assert_eq!(disk.owner_usage(0), mem.owner_usage(0), "at step {step}");
         disk.commit().unwrap();
         disk.idle();
         if step % 97 == 96 {
@@ -722,6 +725,7 @@ fn a_tree_on_a_disk_behaves_like_one_in_memory() {
             disk = open(d.clone(), opts).unwrap().vfs;
             assert_eq!(describe(&disk), describe(&mem), "after step {step}");
             assert_eq!(disk.used_bytes(), mem.used_bytes(), "after step {step}");
+            assert_eq!(disk.owner_usage(0), mem.owner_usage(0), "after step {step}");
         }
     }
 }
