@@ -9,7 +9,7 @@ pub const CALL_TIMEOUT_MS: u64 = 2000;
 pub const MAX_PATH: usize = 120;
 const _: () = assert!(2 * (1 + MAX_PATH) < MAX_MSG);
 /// Pages of the per-client shared-memory transfer buffer.
-pub const BUF_PAGES: usize = 4;
+pub const BUF_PAGES: usize = 16;
 pub const BUF_SIZE: usize = BUF_PAGES * 4096;
 
 pub const O_READ: u32 = 1;
