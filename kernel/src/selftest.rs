@@ -597,16 +597,24 @@ fn sandbox_selftest() {
 /// Waits (bounded) until a thread named name is in the given state.
 fn wait_state(name: &str, state: sched::State) -> u32 {
     let t0 = desktop::uptime_ms();
+    let mut last = None;
     while desktop::uptime_ms() < t0 + 3000 {
-        if let Some((id, ..)) = sched::snapshot()
-            .into_iter()
-            .find(|(_, n, s, _)| n == name && *s == state)
-        {
-            return id;
+        for (id, n, s, _) in sched::snapshot() {
+            if n == name {
+                if s == state {
+                    return id;
+                }
+                last = Some(s);
+            }
         }
-        irq::wait();
+        // No wfi here. A console reader sleeps one tick at a time, so it wakes on the same timer
+        // interrupt a wfi returns on: sampling only then can see it awake every single time.
+        sched::yield_now();
+        for _ in 0..2000 {
+            core::hint::spin_loop();
+        }
     }
-    panic!("{name} never reached {state:?}");
+    panic!("{name} never reached {state:?} (last seen: {last:?})");
 }
 
 pub fn wait_gone(id: u32) {
