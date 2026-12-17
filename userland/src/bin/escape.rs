@@ -146,10 +146,18 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         fail(22, "the root stopped working after the attempts");
     }
 
-    // links: it may make them, and they lead nowhere outside the root
+    // links: only ones that stay beneath the root, since others would be followed by programs
+    // that are not confined (following one out is covered by fsserver's tests)
+    for target in ["/etc/shadow", "../..", "a/../../b"] {
+        refused(
+            fs.symlink(target, "trap"),
+            EPERM,
+            27,
+            "a symbolic link pointing out of the root was made",
+        );
+    }
     for (target, name) in [
-        ("/etc/shadow", "abs"),
-        ("../..", "up"),
+        ("nothere", "dangle"),
         ("loop2", "loop1"),
         ("loop1", "loop2"),
     ] {
@@ -158,39 +166,13 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         }
     }
     refused(
-        fs.open("abs", O_READ),
-        EACCES,
-        27,
-        "an absolute symlink was followed",
-    );
-    refused(
-        fs.stat("abs"),
-        EACCES,
-        27,
-        "stat through an absolute symlink",
-    );
-    for p in ["up/etc/shadow", "up/etc/canary", "up"] {
-        refused(
-            fs.open(p, O_READ),
-            EACCES,
-            27,
-            "a relative symlink led above the root",
-        );
-    }
-    refused(
-        fs.open("up/evil", O_WRITE | O_CREATE),
-        EACCES,
-        27,
-        "a file was created through a symlink",
-    );
-    refused(
-        fs.open("abs", O_WRITE | O_CREATE | O_EXCL),
+        fs.open("dangle", O_WRITE | O_CREATE | O_EXCL),
         EEXIST,
         27,
         "an exclusive create followed a symlink",
     );
     refused(fs.open("loop1", O_READ), ELOOP, 28, "a symlink loop");
-    for from in ["/etc/shadow", "../../etc/shadow", "up/etc/shadow"] {
+    for from in ["/etc/shadow", "../../etc/shadow"] {
         refused(
             fs.link(from, "stolen"),
             EPERM,
@@ -207,7 +189,7 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     if fs.link("note", "note-again").is_err() {
         fail(29, "cannot give its own file a second name");
     }
-    for name in ["abs", "up", "loop1", "loop2", "note-again"] {
+    for name in ["dangle", "loop1", "loop2", "note-again"] {
         if fs.unlink(name).is_err() {
             fail(29, "cannot remove a link it made");
         }

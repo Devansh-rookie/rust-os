@@ -249,8 +249,9 @@ fn exclusive_create_never_follows_a_symlink() {
 #[test]
 fn a_confined_session_cannot_follow_its_links_out() {
     let mut t = T::new();
-    assert_eq!(t.symlink(APP, "/etc/shadow", "abs"), OK);
-    assert_eq!(t.symlink(APP, "../..", "up"), OK);
+    // links that point out, put in the root by someone who is not confined
+    assert_eq!(t.symlink(ROOT, "/etc/shadow", "/apps/a1/abs"), OK);
+    assert_eq!(t.symlink(ROOT, "../..", "/apps/a1/up"), OK);
     assert_eq!(t.symlink(APP, "me2", "me1"), OK);
     assert_eq!(t.symlink(APP, "me1", "me2"), OK);
     assert_eq!(t.get(APP, "abs"), Err(EACCES));
@@ -272,6 +273,20 @@ fn a_confined_session_cannot_follow_its_links_out() {
     assert_eq!(t.lstat(APP, "up/etc/shadow"), Err(EACCES));
 }
 
+/// A program that is not confined follows links with its own rights, so what a confined one may
+/// leave behind for it to follow is limited.
+#[test]
+fn a_confined_session_cannot_leave_a_link_that_points_out() {
+    let mut t = T::new();
+    for target in ["/etc/shadow", "/", "..", "../..", "a/../../b", "a/.."] {
+        assert_eq!(t.symlink(APP, target, "trap"), EPERM, "{target}");
+        assert_eq!(t.lstat(APP, "trap"), Err(ENOENT), "{target}");
+    }
+    assert_eq!(t.symlink(APP, "data/later", "ok"), OK);
+    assert_eq!(t.symlink(APP, "..notdots", "ok2"), OK);
+    assert_eq!(t.symlink(ALICE, "../bob", "/home/alice/b"), OK);
+}
+
 #[test]
 fn a_confined_session_cannot_hard_link_what_is_outside_or_not_its_own() {
     let mut t = T::new();
@@ -280,7 +295,7 @@ fn a_confined_session_cannot_hard_link_what_is_outside_or_not_its_own() {
     for from in ["../../etc/shadow", "/etc/shadow"] {
         assert_eq!(t.link(APP, from, "stolen"), EPERM, "{from}");
     }
-    assert_eq!(t.symlink(APP, "/etc", "etc"), OK);
+    assert_eq!(t.symlink(ROOT, "/etc", "/apps/a1/etc"), OK);
     assert_eq!(t.link(APP, "etc/shadow", "stolen"), EPERM);
     // a file inside the root that is somebody else's, however open it is
     let v = t.s.vfs_mut();

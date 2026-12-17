@@ -823,6 +823,14 @@ impl Server {
                 if target.is_empty() {
                     return Err(Reply::err(ENOENT));
                 }
+                // A link outlives the session that made it and is followed with the rights of
+                // whoever opens it, so a confined session may only make links that stay beneath
+                // the directory they are in: relative, and without "..".
+                if self.vfs.confinement_root().is_some()
+                    && (target.starts_with('/') || target.split('/').any(|c| c == ".."))
+                {
+                    return Err(Reply::err(EPERM));
+                }
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
                 let path = self.path_arg(slot, path)?;
