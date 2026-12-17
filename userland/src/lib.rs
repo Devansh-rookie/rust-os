@@ -13,6 +13,8 @@ pub const SYS_GETPID: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
 /// Wall-clock seconds since the Unix epoch.
 pub const SYS_CLOCK: u64 = 51;
+/// Whether everybody who received on an endpoint has exited.
+pub const SYS_PEER_DEAD: u64 = 52;
 pub const SYS_EP_CREATE: u64 = 6;
 pub const SYS_SEND: u64 = 7;
 pub const SYS_RECV: u64 = 8;
@@ -130,6 +132,12 @@ pub fn getpid() -> u64 {
 
 pub fn yield_now() {
     syscall(SYS_YIELD, 0, 0, 0);
+}
+
+/// 1 if every process that received on the endpoint behind `h` (held with the send right) has
+/// exited, 0 if not, or a negative error.
+pub fn peer_dead(h: u64) -> i64 {
+    syscall(SYS_PEER_DEAD, h, 0, 0)
 }
 
 /// Wall-clock time: whole seconds since the Unix epoch (UTC), from the real-time clock.

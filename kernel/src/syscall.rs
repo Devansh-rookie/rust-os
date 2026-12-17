@@ -97,6 +97,11 @@ pub const SYS_GETRANDOM: u64 = 50;
 /// real-time clock. Open to every process (it grants no authority).
 pub const SYS_CLOCK: u64 = 51;
 
+/// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
+/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// a client's reply endpoint to learn that the client died while holding something.
+pub const SYS_PEER_DEAD: u64 = 52;
+
 // the numbers the filter rules are written in, and the range a filter mask can cover
 const _: () = {
     use sandbox::filter as f;
@@ -169,6 +174,7 @@ const _: () = {
         SYS_NET_DROP,
         SYS_GETRANDOM,
         SYS_CLOCK,
+        SYS_PEER_DEAD,
         SYS_BLK_OPEN,
         SYS_BLK_READ,
         SYS_BLK_WRITE,
@@ -652,6 +658,20 @@ fn dispatch(f: &mut Frame) {
         SYS_GETPID => 500 + current_id() as u64,
         SYS_UPTIME => crate::desktop::uptime_ms(),
         SYS_CLOCK => crate::sys::unix_time(),
+        SYS_PEER_DEAD => {
+            let Some(Cap {
+                obj: Obj::Endpoint(ep),
+                rights,
+                ..
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if rights & ipc::R_SEND == 0 {
+                return f.x[0] = EPERM;
+            }
+            u64::from(ipc::peer_is_dead(&ep))
+        }
         SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
         SYS_SEND => {
             // a0 = endpoint, a1/a2 = message, a3 = capability to transfer (or -1)

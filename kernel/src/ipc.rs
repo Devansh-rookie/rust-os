@@ -330,6 +330,15 @@ impl CapTable {
     }
 }
 
+/// Whether every process that served the endpoint has exited, which is when a send to it fails
+/// with [IpcError::PeerDead]. False while nobody has served it yet.
+pub fn peer_is_dead(ep: &EpRef) -> bool {
+    let d = sched::irq_save();
+    let dead = ep.ep.lock().peer_dead();
+    sched::irq_restore(d);
+    dead
+}
+
 /// Why a blocking IPC call did not complete.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IpcError {
