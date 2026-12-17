@@ -132,6 +132,8 @@ await() {
 }
 feed() { printf "$1" >&3; }
 
+day_before=$(date -u +%Y-%m-%d)
+
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
   # counted from power-on: every boot self-test runs before the prompt
@@ -179,6 +181,7 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  await '$ ' && feed 'stat persist-token\n'
   await '$ ' && feed 'ln -s persist-token soft-link\n'
   await '$ ' && feed 'ln persist-token hard-link\n'
   # programs from the filesystem (login-demo stored them): one that runs, one without the execute
@@ -359,6 +362,8 @@ login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
 sh_line "console-probe=42"
+# a file that was just written has today's date, from the real-time clock (either day, over midnight)
+sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
@@ -530,7 +535,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^written by alice$"
   [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
   p2 "^persist-token$"
-  p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links"
+  p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links, modified ($day_before|$(date -u +%Y-%m-%d)) "
   p2 "^one file, two names$"
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"

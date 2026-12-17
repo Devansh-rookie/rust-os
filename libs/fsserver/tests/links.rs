@@ -290,3 +290,36 @@ fn a_confined_session_cannot_hard_link_what_is_outside_or_not_its_own() {
     assert_eq!(t.link(APP, "mine", "../out"), EACCES);
     assert_eq!(t.lstat(APP, "stolen"), Err(ENOENT));
 }
+
+#[test]
+fn stat_replies_carry_the_modification_time_and_touch_moves_it() {
+    let mut t = T::new();
+    t.s.vfs_mut().now = 1_800_000_000;
+    t.put(ALICE, "/home/alice/f", b"x");
+    assert_eq!(t.symlink(ALICE, "f", "/home/alice/l"), OK);
+    let path = "/home/alice/f";
+    let mtime = |t: &mut T| {
+        let by_path = StatInfo::from_reply(&t.call(ALICE, Request::Stat { path })).mtime;
+        assert_eq!(t.lstat(ALICE, path).unwrap().mtime, by_path);
+        let flags = O_READ;
+        let handle = t.call(ALICE, Request::Open { flags, path }).a as u32;
+        let by_handle = StatInfo::from_reply(&t.call(ALICE, Request::Fstat { handle })).mtime;
+        assert_eq!(t.call(ALICE, Request::Close { handle }).status, OK);
+        assert_eq!(by_handle, by_path);
+        by_path
+    };
+    assert_eq!(mtime(&mut t), 1_800_000_000);
+    t.s.vfs_mut().now = 1_800_000_060;
+    assert_eq!(t.call(BOB, Request::Touch { path }).status, EACCES);
+    assert_eq!(mtime(&mut t), 1_800_000_000);
+    let through = "/home/alice/l";
+    assert_eq!(t.call(ALICE, Request::Touch { path: through }).status, OK);
+    assert_eq!(mtime(&mut t), 1_800_000_060);
+    // the owner may, whatever the mode says
+    t.s.vfs_mut().chmod("/", path, 0o400).unwrap();
+    t.s.vfs_mut().now = 1_800_000_120;
+    assert_eq!(t.call(ALICE, Request::Touch { path }).status, OK);
+    assert_eq!(mtime(&mut t), 1_800_000_120);
+    let gone = "/home/alice/none";
+    assert_eq!(t.call(ALICE, Request::Touch { path: gone }).status, ENOENT);
+}

@@ -96,6 +96,8 @@ pub trait Sys {
     fn write(&mut self, f: &Self::File, off: u64, data: &[u8]) -> Res<usize>;
     fn close(&mut self, f: Self::File) -> Res<()>;
     fn stat(&mut self, path: &str) -> Res<StatInfo>;
+    /// Sets the modification time of an existing file to now.
+    fn touch(&mut self, path: &str) -> Res<()>;
     /// Like stat, but of the name itself when it is a symbolic link.
     fn lstat(&mut self, path: &str) -> Res<StatInfo>;
     /// Makes a symbolic link at `path` naming `target`.

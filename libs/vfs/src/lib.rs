@@ -686,6 +686,7 @@ impl Vfs {
             .ok_or(Errno::NoEnt)
     }
     fn node_mut(&mut self, ino: Ino) -> Res<&mut Node> {
+        let now = self.now;
         let n = self
             .nodes
             .get_mut(ino)
@@ -693,6 +694,7 @@ impl Vfs {
             .ok_or(Errno::NoEnt)?;
         // every change to a node goes through here
         self.changes += 1;
+        n.ctime = now;
         Ok(n)
     }
 
@@ -1320,6 +1322,13 @@ impl Vfs {
         }
     }
 
+    /// Sets the modification time of `ino` to now. The caller has decided that this is allowed.
+    pub fn touch_ino(&mut self, ino: Ino) -> Res<()> {
+        let now = self.now;
+        self.node_mut(ino)?.mtime = now;
+        Ok(())
+    }
+
     pub fn symlink(&mut self, target: &str, cwd: &str, path: &str) -> Res<()> {
         let (p, name) = self.split_parent(cwd, path)?;
         self.insert(p, &name, Kind::Symlink(target.to_string()), 0o777, None)
@@ -1375,6 +1384,8 @@ impl Vfs {
         self.need_dir_write(p)?;
         self.charge(src_uid, 0, entry_cost(&name))?;
         self.entries_mut(p)?.insert(name, src);
+        let now = self.now;
+        self.node_mut(p)?.mtime = now;
         self.node_mut(src)?.nlink += 1;
         Ok(())
     }

@@ -276,6 +276,11 @@ impl Fs {
         self.call(Request::Link { from, to }).map(|_| ())
     }
 
+    /// Sets the modification time of what `path` names to now.
+    pub fn touch(&self, path: &str) -> Res<()> {
+        self.call(Request::Touch { path }).map(|_| ())
+    }
+
     /// Like stat, but of the name itself when it is a symbolic link.
     pub fn lstat(&self, path: &str) -> Res<StatInfo> {
         Ok(StatInfo::from_reply(&self.call(Request::Lstat { path })?))

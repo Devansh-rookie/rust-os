@@ -124,6 +124,9 @@ impl<'a> Sys for UserSys<'a> {
     fn stat(&mut self, path: &str) -> Res<fsproto::wire::StatInfo> {
         self.fs.stat(path).map_err(code)
     }
+    fn touch(&mut self, path: &str) -> Res<()> {
+        self.fs.touch(path).map_err(code)
+    }
     fn lstat(&mut self, path: &str) -> Res<fsproto::wire::StatInfo> {
         self.fs.lstat(path).map_err(code)
     }

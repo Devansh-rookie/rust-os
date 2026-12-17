@@ -970,7 +970,7 @@ fn rmdir<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
-/// Creates missing files. The file service keeps no timestamps, so an existing file is left alone.
+/// Creates missing files, and sets the modification time of existing ones to now.
 fn touch<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (_, rest) = parse_opts!(cx, "touch", args, "");
     if rest.is_empty() {
@@ -983,17 +983,18 @@ fn touch<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        match cx.sys.open(&p, O_WRITE | O_CREATE) {
-            Ok(f) => {
-                if let Err(e) = cx.sys.close(f) {
-                    cx.err_path("touch", a, e);
-                    status = 1;
-                }
-            }
-            Err(e) => {
-                cx.err_path("touch", a, e);
-                status = 1;
-            }
+        let done = match cx.sys.stat(&p) {
+            Ok(st) if st.kind == b'd' => Err(EISDIR),
+            Ok(_) => cx.sys.touch(&p),
+            Err(ENOENT) => cx
+                .sys
+                .open(&p, O_WRITE | O_CREATE)
+                .and_then(|f| cx.sys.close(f)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            cx.err_path("touch", a, e);
+            status = 1;
         }
     }
     status
@@ -1092,6 +1093,26 @@ fn readlink<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
+/// Seconds since the Unix epoch as a date and time: `2026-12-17 09:05:00 UTC`.
+fn utc(secs: u64) -> String {
+    let (days, time) = (secs / 86_400, secs % 86_400);
+    // civil date from a day count, on years that start in March so the leap day comes last
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
 fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (_, rest) = parse_opts!(cx, "stat", args, "");
     if rest.is_empty() {
@@ -1112,8 +1133,11 @@ fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                     _ => "file",
                 };
                 if !cx.put_str(&format!(
-                    "{p}: {kind}, {} bytes, mode {:o}, {} links\n",
-                    s.size, s.mode, s.nlink
+                    "{p}: {kind}, {} bytes, mode {:o}, {} links, modified {}\n",
+                    s.size,
+                    s.mode,
+                    s.nlink,
+                    utc(s.mtime)
                 )) {
                     return 1;
                 }
@@ -1492,6 +1516,22 @@ fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dates() {
+        for (secs, want) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (86_399, "1970-01-01 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00:00 UTC"),
+            (1_700_000_000, "2023-11-14 22:13:20 UTC"),
+            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
+            (1_798_761_600, "2027-01-01 00:00:00 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(super::utc(secs), want);
+        }
+    }
+
     use super::*;
 
     fn text(w: &TailWindow) -> Vec<u8> {

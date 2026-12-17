@@ -191,6 +191,10 @@ pub enum Request<'a> {
     Lstat {
         path: &'a str,
     },
+    /// Sets the modification time of what `path` names to now. Needs write access or ownership.
+    Touch {
+        path: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -275,6 +279,7 @@ impl Request<'_> {
             | Request::Chmod { .. }
             | Request::Symlink { .. }
             | Request::Link { .. }
+            | Request::Touch { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
             | Request::AttachShm { .. }
@@ -331,6 +336,7 @@ const OP_SYMLINK: u8 = 30;
 const OP_LINK: u8 = 31;
 const OP_READLINK: u8 = 32;
 const OP_LSTAT: u8 = 33;
+const OP_TOUCH: u8 = 34;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -638,6 +644,10 @@ impl<'a> Request<'a> {
                 o.put(&[OP_LSTAT])?;
                 o.str(path)?;
             }
+            Request::Touch { path } => {
+                o.put(&[OP_TOUCH])?;
+                o.str(path)?;
+            }
             Request::Ident { path } => {
                 o.put(&[OP_IDENT])?;
                 o.str(path)?;
@@ -811,6 +821,7 @@ impl<'a> Request<'a> {
             },
             OP_READLINK => Request::Readlink { path: i.str()? },
             OP_LSTAT => Request::Lstat { path: i.str()? },
+            OP_TOUCH => Request::Touch { path: i.str()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -963,15 +974,19 @@ pub struct StatInfo {
     pub kind: u8,
     pub mode: u16,
     pub nlink: u32,
+    /// When the contents last changed, in seconds since the Unix epoch (UTC).
+    pub mtime: u64,
 }
 
 impl StatInfo {
     pub fn to_reply(self) -> Reply {
-        Reply::new(
+        let mut r = Reply::new(
             OK,
             self.size,
             self.kind as u64 | (self.mode as u64) << 8 | (self.nlink as u64) << 32,
-        )
+        );
+        r.c = self.mtime;
+        r
     }
     pub fn from_reply(r: &Reply) -> StatInfo {
         StatInfo {
@@ -979,6 +994,7 @@ impl StatInfo {
             kind: (r.b & 0xff) as u8,
             mode: ((r.b >> 8) & 0xffff) as u16,
             nlink: (r.b >> 32) as u32,
+            mtime: r.c,
         }
     }
 }
@@ -1014,7 +1030,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 40] {
+    fn all() -> [Request<'static>; 41] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1034,6 +1050,7 @@ mod tests {
             },
             Request::Readlink { path: "/l" },
             Request::Lstat { path: "/l" },
+            Request::Touch { path: "/a" },
             Request::RenameNew {
                 from: "/a",
                 to: "/b",
@@ -1473,6 +1490,7 @@ mod tests {
             kind: b'd',
             mode: 0o755,
             nlink: 3,
+            mtime: 1_800_000_000,
         };
         assert_eq!(StatInfo::from_reply(&st.to_reply()), st);
     }

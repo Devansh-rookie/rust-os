@@ -153,6 +153,9 @@ impl Sys for TestSys {
     fn stat(&mut self, path: &str) -> Res<StatInfo> {
         Ok(StatInfo::from_reply(&self.call(Request::Stat { path })?))
     }
+    fn touch(&mut self, path: &str) -> Res<()> {
+        self.call(Request::Touch { path }).map(|_| ())
+    }
     fn lstat(&mut self, path: &str) -> Res<StatInfo> {
         Ok(StatInfo::from_reply(&self.call(Request::Lstat { path })?))
     }

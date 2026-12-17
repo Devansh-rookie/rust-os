@@ -805,6 +805,16 @@ impl Server {
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Link { from, to } => self.link(slot, from, to),
+            Request::Touch { path } => {
+                let cred = self.cred_of(slot)?;
+                let path = self.path_arg(slot, path)?;
+                let ino = self.vfs.resolve_as(&cred, "/", path, true).map_err(fail)?;
+                if cred.uid() != self.vfs.node(ino).map_err(fail)?.uid {
+                    self.vfs.check_access(&cred, ino, Access::W).map_err(fail)?;
+                }
+                self.vfs.touch_ino(ino).map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
@@ -1038,6 +1048,7 @@ impl Server {
             kind: st.kind as u8,
             mode: st.mode,
             nlink: st.nlink,
+            mtime: st.mtime,
         }
         .to_reply())
     }
