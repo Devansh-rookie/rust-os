@@ -3,7 +3,7 @@
 //! streams: nothing here holds a whole input in memory except where the text says so.
 use crate::path::{basename, is_ancestor_or_same, join, resolve};
 use crate::stdio::Stdio;
-use crate::{CHUNK, E, ESRCH, Res, Sys, errmsg};
+use crate::{BULK, CHUNK, E, ESRCH, Res, Sys, errmsg};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
@@ -93,9 +93,9 @@ impl<'a, S: Sys> Cx<'a, S> {
 }
 
 /// The utilities, in the order of their ids (the const parameter of `dispatch`).
-pub(crate) const NAMES: [&str; 21] = [
+pub(crate) const NAMES: [&str; 23] = [
     "echo", "cat", "ls", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "pwd", "stat", "wc", "head",
-    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false",
+    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false", "cksum", "df",
 ];
 
 /// The id of a utility, usable in constants.
@@ -146,6 +146,8 @@ pub(crate) fn dispatch<S: Sys, const ID: usize>(cx: &mut Cx<'_, S>, args: &[Stri
         18 => uptime(cx, args),
         19 => no_args(cx, "true", args, 0),
         20 => no_args(cx, "false", args, 1),
+        21 => cksum(cx, args),
+        22 => df(cx, args),
         _ => {
             cx.err("sh", "not a utility");
             127
@@ -482,9 +484,10 @@ enum CopyErr {
     Owner(E),
 }
 
-/// Writes all of `src` into `dst` and closes `dst`, also on failure.
+/// Writes all of `src` into `dst` and closes `dst`, also on failure. The file passes through
+/// one buffer of a transfer's size, however large it is.
 fn copy_into<S: Sys>(cx: &mut Cx<'_, S>, src: &S::File, dst: S::File) -> Result<(), CopyErr> {
-    let mut buf = alloc::vec![0u8; CHUNK];
+    let mut buf = alloc::vec![0u8; BULK];
     let mut off = 0u64;
     let res = loop {
         match cx.sys.read(src, off, &mut buf) {
@@ -1067,6 +1070,85 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 1;
     }
     status
+}
+
+/// `cksum FILE...`: the CRC32C and the size of each file, read in one bounded buffer.
+fn cksum<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (_, rest) = parse_opts!(cx, "cksum", args, "");
+    if rest.is_empty() {
+        cx.err("cksum", "usage: cksum FILE...");
+        return 2;
+    }
+    let mut buf = alloc::vec![0u8; BULK];
+    let mut status = 0;
+    for f in rest {
+        let Some(p) = abs(cx, "cksum", f) else {
+            status = 1;
+            continue;
+        };
+        match sum_file(cx, &p, &mut buf) {
+            Ok((crc, size)) => {
+                if !cx.put_str(&format!("{crc:08x} {size} {f}\n")) {
+                    return 1;
+                }
+            }
+            Err(e) => {
+                cx.err_path("cksum", f, e);
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn sum_file<S: Sys>(cx: &mut Cx<'_, S>, path: &str, buf: &mut [u8]) -> Res<(u32, u64)> {
+    let fh = cx.sys.open(path, O_READ)?;
+    let mut crc = ffs::Crc32c::new();
+    let mut off = 0u64;
+    let res = loop {
+        match cx.sys.read(&fh, off, buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                crc.update(&buf[..n]);
+                off += n as u64;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let closed = cx.sys.close(fh);
+    res?;
+    closed?;
+    Ok((crc.finish(), off))
+}
+
+/// `df`: how full the disk is, and what the page cache in front of it has done.
+fn df<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    if !args.is_empty() {
+        cx.err("df", "usage: df");
+        return 2;
+    }
+    let text = match cx.sys.statfs() {
+        Ok(None) => String::from("files are in memory only: there is no disk\n"),
+        Ok(Some((s, read_only))) => {
+            let kib = |blocks: u64| blocks.saturating_mul(s.block_size) / 1024;
+            format!(
+                "disk: {} KiB, {} KiB free, {}, generation {}\n\
+                 cache: {} blocks from memory, {} read from disk, {} written\n",
+                kib(s.total_blocks),
+                kib(s.free_blocks),
+                if read_only { "read-only" } else { "read-write" },
+                s.generation,
+                s.cache_hits,
+                s.device_reads,
+                s.device_writes
+            )
+        }
+        Err(e) => {
+            cx.err("df", errmsg(e));
+            return 1;
+        }
+    };
+    if cx.put_str(&text) { 0 } else { 1 }
 }
 
 /// The last `n` lines seen so far, back to back in one buffer of [TAIL_MAX] bytes that never grows:

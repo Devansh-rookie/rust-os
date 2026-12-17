@@ -615,6 +615,27 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 Ok(Reply::new(OK, cred.uid() as u64, cred.gid() as u64))
             }
+            Request::StatFs => {
+                self.unconfined(slot)?;
+                let Some(s) = self.vfs.fs_stats() else {
+                    return Ok(Reply::new(OK, 0, 0));
+                };
+                let stat = FsStat {
+                    block_size: s.block_size,
+                    total_blocks: s.total_blocks,
+                    free_blocks: s.free_blocks,
+                    cache_hits: s.cache_hits,
+                    device_reads: s.device_reads,
+                    device_writes: s.device_writes,
+                    generation: s.generation,
+                };
+                buf.copy_in(0, &stat.to_bytes());
+                Ok(Reply::new(
+                    OK,
+                    FsStat::BYTES as u64,
+                    u64::from(self.vfs.read_only()),
+                ))
+            }
             Request::Owner { path } => {
                 let cred = self.cred_of(slot)?;
                 let ino = self

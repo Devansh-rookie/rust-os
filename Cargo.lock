@@ -243,6 +243,7 @@ dependencies = [
 name = "ush"
 version = "0.1.0"
 dependencies = [
+ "ffs",
  "fsh",
  "fsproto",
  "fsserver",

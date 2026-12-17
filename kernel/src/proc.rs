@@ -355,9 +355,9 @@ pub fn assert_utilities() {
     }
 }
 
-static UTIL_PROGRAMS: [(&str, &[u8]); 21] = util_programs!(
+static UTIL_PROGRAMS: [(&str, &[u8]); 23] = util_programs!(
     "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail", "grep",
-    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false"
+    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false", "cksum", "df"
 );
 
 /// Looks a program up by name: the embedded set, then the utilities.

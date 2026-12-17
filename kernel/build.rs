@@ -64,6 +64,8 @@ fn main() {
         "uptime",
         "true",
         "false",
+        "cksum",
+        "df",
     ];
     if selftest {
         names.extend([

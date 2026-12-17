@@ -656,3 +656,26 @@ fn rename_new_never_replaces_anything() {
     let h = t.open(A, "/free", O_READ);
     assert_eq!(t.get(A, h, 0, 100), b"new");
 }
+
+#[test]
+fn statfs_describes_the_disk_and_is_not_for_confined_sessions() {
+    let mut s = disk::server(1 << 20);
+    s.bind(1, perm::Cred::ROOT).unwrap();
+    let slot = s.session_for(1).unwrap();
+    let mut buf = vec![0u8; BUF_SIZE];
+    let r = s.handle(slot, Request::StatFs, &mut buf);
+    assert_eq!(r.status, OK);
+    if disk::on_disk() {
+        assert_eq!(r.a, FsStat::BYTES as u64);
+        let stat = FsStat::from_bytes(buf[..FsStat::BYTES].try_into().unwrap());
+        assert_eq!((stat.block_size, stat.generation), (4096, 1));
+        assert!(stat.free_blocks > 0 && stat.free_blocks < stat.total_blocks);
+    } else {
+        assert_eq!(r.a, 0);
+    }
+    s.vfs_mut().mkdir("/", "/box", 0o755).unwrap();
+    s.bind_confined(2, perm::Cred::new(1000, 100, &[]).unwrap(), "/box")
+        .unwrap();
+    let confined = s.session_for(2).unwrap();
+    assert_eq!(s.handle(confined, Request::StatFs, &mut buf).status, EPERM);
+}

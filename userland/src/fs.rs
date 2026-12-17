@@ -200,6 +200,22 @@ impl Fs {
         let r = self.call(Request::Whoami)?;
         Ok((r.a as u32, r.b as u32))
     }
+    /// Size and activity of the disk behind the file service (None without one), and whether it is
+    /// read-only.
+    pub fn statfs(&self) -> Res<Option<(FsStat, bool)>> {
+        let r = self.call(Request::StatFs)?;
+        match r.a as usize {
+            0 => Ok(None),
+            FsStat::BYTES => {
+                let mut b = [0u8; FsStat::BYTES];
+                // SAFETY: as in File::read: the transfer buffer is mapped at SHM_BASE and holds at
+                // least FsStat::BYTES bytes; the server is idle until the next request.
+                unsafe { core::ptr::copy_nonoverlapping(shm_slice(), b.as_mut_ptr(), b.len()) };
+                Ok(Some((FsStat::from_bytes(&b), r.b == 1)))
+            }
+            _ => Err(FsError(EPROTO)),
+        }
+    }
     /// (uid, gid) owning a file.
     pub fn owner(&self, path: &str) -> Res<(u32, u32)> {
         let r = self.call(Request::Owner { path })?;
