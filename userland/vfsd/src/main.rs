@@ -56,8 +56,67 @@ const MAX_REFUSALS: usize = 4;
 /// out more than one control badge; until then this constant is the single place that decides.
 const CONTROL_POLICY: BindPolicy = BindPolicy::UNRESTRICTED;
 
+/// Freed blocks of common sizes are kept on a list per size and handed out again. The allocator
+/// behind it searches its free memory first-fit, which gets slower with every hole the page cache
+/// leaves, and a request makes many small allocations.
+struct Classes {
+    heap: LockedHeap,
+    free: [core::sync::atomic::AtomicUsize; CLASSES],
+}
+
+/// 16 bytes to 128 KiB, in powers of two.
+const CLASSES: usize = 14;
+
+fn class_of(layout: core::alloc::Layout) -> Option<(usize, core::alloc::Layout)> {
+    let size = layout.size().max(16).checked_next_power_of_two()?;
+    let class = size.trailing_zeros() as usize - 4;
+    if class >= CLASSES || layout.align() > size.min(4096) {
+        return None;
+    }
+    let block = core::alloc::Layout::from_size_align(size, size.min(4096)).ok()?;
+    Some((class, block))
+}
+
+// SAFETY: every block handed out comes from `heap` with a layout that covers the one asked for
+// (class_of rounds size up and checks alignment, and gives the same answer when the block comes
+// back), and is on at most one list. vfsd has one thread, so the lists are not raced.
+unsafe impl core::alloc::GlobalAlloc for Classes {
+    // SAFETY: the contract of GlobalAlloc::alloc; see the comment on this impl.
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some((class, block)) = class_of(layout) else {
+            // SAFETY: the caller's contract, passed on unchanged.
+            return unsafe { self.heap.alloc(layout) };
+        };
+        let head = self.free[class].load(Relaxed);
+        if head != 0 {
+            // SAFETY: a block on a list is unused, at least 16 bytes long and aligned for a usize,
+            // and dealloc stored the next block's address in its first word.
+            self.free[class].store(unsafe { *(head as *const usize) }, Relaxed);
+            return head as *mut u8;
+        }
+        // SAFETY: `block` has a non-zero size.
+        unsafe { self.heap.alloc(block) }
+    }
+
+    // SAFETY: the contract of GlobalAlloc::dealloc; see the comment on this impl.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some((class, _)) = class_of(layout) else {
+            // SAFETY: a layout without a class was allocated from `heap` as it is.
+            return unsafe { self.heap.dealloc(ptr, layout) };
+        };
+        // SAFETY: the caller has given the block up, and it is large and aligned enough for a usize.
+        unsafe { *ptr.cast::<usize>() = self.free[class].load(Relaxed) };
+        self.free[class].store(ptr as usize, Relaxed);
+    }
+}
+
 #[global_allocator]
-static ALLOC: LockedHeap = LockedHeap::empty();
+static ALLOC: Classes = Classes {
+    heap: LockedHeap::empty(),
+    free: [const { core::sync::atomic::AtomicUsize::new(0) }; CLASSES],
+};
 
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
@@ -241,7 +300,7 @@ fn init_disk_heap(size: usize) {
     }
     // SAFETY: DISK_HEAP_BASE..+size was mapped writable just now, holds nothing else, is never
     // unmapped, and is handed to the allocator exactly once, before any allocation.
-    unsafe { ALLOC.lock().init(DISK_HEAP_BASE as *mut u8, size) };
+    unsafe { ALLOC.heap.lock().init(DISK_HEAP_BASE as *mut u8, size) };
 }
 
 /// Brings the disk up as the policy in `persist` says. A disk that cannot be used is fatal, and
@@ -385,7 +444,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         None => {
             // SAFETY: HEAP is a private static handed to the allocator exactly once, before any
             // allocation (the other initialisation is in the other arm of this match).
-            unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+            unsafe {
+                ALLOC
+                    .heap
+                    .lock()
+                    .init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE)
+            };
             0
         }
     };
@@ -491,9 +555,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 continue;
             }
         }
-        work = true;
-        // whatever this request changes is stamped with the time it was made
-        server.vfs_mut().now = clock_secs();
+        // reads and lookups are the bulk of the traffic: they need no clock and leave no work behind
+        if req.mutates() || matches!(req, Request::Close { .. }) {
+            work = true;
+            // whatever this request changes is stamped with the time it was made
+            server.vfs_mut().now = clock_secs();
+        }
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
         let mut xfer = NO_CAP;
