@@ -651,3 +651,77 @@ fn a_half_formatted_read_only_disk_is_unusable() {
         Some(OpenError::NothingToRead)
     );
 }
+
+/// The same requests against a tree in memory and one on a disk, each change committed and the
+/// disk mounted again now and then: both trees always hold the same.
+#[test]
+fn a_tree_on_a_disk_behaves_like_one_in_memory() {
+    let opts = Options {
+        capacity: Some((1 << 20, 1 << 20)),
+        charge_unit: 1,
+        ..Options::default()
+    };
+    let d = blank(4096);
+    let mut disk = open(d.clone(), opts).unwrap().vfs;
+    let mut mem = Vfs::new();
+    mem.capacity = 1 << 20;
+    mem.metadata_capacity = 1 << 20;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let paths = [
+        "/a",
+        "/b",
+        "/c",
+        "/d",
+        "/a/x",
+        "/a/y",
+        "/b/x",
+        "/b/z",
+        "/a/x/deep",
+        "/c/q",
+    ];
+    for step in 0..3000u64 {
+        let p = paths[below(paths.len() as u64) as usize];
+        let q = paths[below(paths.len() as u64) as usize];
+        let data = vec![step as u8; below(20_000) as usize];
+        let at = below(30_000) as usize;
+        let which = below(11);
+        let run = |v: &mut Vfs| -> String {
+            v.now = step;
+            match which {
+                0 => format!("{:?}", v.mkdir("/", p, 0o755)),
+                1 | 2 => format!("{:?}", v.write_file("/", p, &data, false)),
+                3 => format!("{:?}", v.write_file("/", p, &data[..data.len() / 3], true)),
+                4 => format!(
+                    "{:?}",
+                    v.resolve("/", p, true)
+                        .and_then(|i| v.write_at(i, at, &data))
+                ),
+                5 => format!("{:?}", v.truncate("/", p, at)),
+                6 => format!("{:?}", v.unlink("/", p)),
+                7 => format!("{:?}", v.rmdir("/", p)),
+                8 => format!("{:?}", v.rename("/", p, q)),
+                9 => format!("{:?}", v.link("/", p, q)),
+                _ => format!("{:?}", v.symlink(p, "/", q)),
+            }
+        };
+        let (a, b) = (run(&mut mem), run(&mut disk));
+        // which inode number a new node gets is the tree's own business
+        if which != 0 {
+            assert_eq!(a, b, "step {step}");
+        }
+        disk.commit().unwrap();
+        disk.idle();
+        if step % 97 == 96 {
+            drop(disk);
+            disk = open(d.clone(), opts).unwrap().vfs;
+            assert_eq!(describe(&disk), describe(&mem), "after step {step}");
+            assert_eq!(disk.used_bytes(), mem.used_bytes(), "after step {step}");
+        }
+    }
+}

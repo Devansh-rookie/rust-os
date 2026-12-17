@@ -1,3 +1,5 @@
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 
@@ -12,7 +14,7 @@ struct T {
 impl T {
     fn new() -> T {
         T {
-            s: Server::new(1 << 20),
+            s: disk::server(1 << 20),
             buf: vec![0; BUF_SIZE],
         }
     }
@@ -267,7 +269,7 @@ fn sessions_are_isolated() {
 
 #[test]
 fn badge_zero_and_session_limit() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     assert_eq!(s.open_session(0, perm::Cred::ROOT).err(), Some(EPERM));
     for b in 1..=MAX_SESSIONS as u64 {
         assert!(s.open_session(b, perm::Cred::ROOT).is_ok());
@@ -284,7 +286,7 @@ fn badge_zero_and_session_limit() {
         "slot reusable after close"
     );
     // a request for a slot without a session is a protocol error
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     let mut buf = vec![0u8; 16];
     assert_eq!(
         s.handle(0, Request::Stat { path: "/" }, &mut buf).status,
@@ -418,7 +420,7 @@ fn directory_operations_and_errors() {
 #[test]
 fn disk_full_is_an_error_and_leaves_the_file_intact() {
     let mut t = T {
-        s: Server::new(10_000),
+        s: disk::server(10_000),
         buf: vec![0; BUF_SIZE],
     };
     let h = t.open(A, "/f", O_READ | O_WRITE | O_CREATE);
@@ -598,7 +600,7 @@ fn system_paths_are_protected_for_every_user_and_every_request() {
 
 #[test]
 fn a_non_root_user_gets_a_refusal_too() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     let mut buf = vec![0u8; BUF_SIZE];
     let root = s.open_session(1, perm::Cred::ROOT).unwrap();
     for d in ["/etc", "/tmp"] {

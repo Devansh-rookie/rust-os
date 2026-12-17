@@ -1,12 +1,14 @@
 //! Space is limited per owner as well as in total: one user who fills their share does not leave
 //! the other users, or the system, without room.
+#[path = "common/disk.rs"]
+mod disk;
 use perm::Cred;
 use vfs::{Errno, Vfs};
 
 const CAP: usize = 64 * 1024;
 
 fn fs() -> Vfs {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.capacity = CAP;
     v.metadata_capacity = CAP;
     v.mkdir("/", "/tmp", 0o777).unwrap();
@@ -151,6 +153,9 @@ fn giving_a_file_away_moves_what_it_costs() {
 
 #[test]
 fn a_restored_tree_is_charged_to_the_same_owners() {
+    if disk::on_disk() {
+        return; // saves and reloads with Vfs::restore, which is for a tree in memory; see persist
+    }
     let mut v = fs();
     let first = fill_contents(&mut v, 1000);
     let mut r = restored(&v);
@@ -175,6 +180,9 @@ fn restored(v: &Vfs) -> Vfs {
 
 #[test]
 fn the_books_match_a_recount_after_mixed_operations() {
+    if disk::on_disk() {
+        return; // saves and reloads with Vfs::restore, which is for a tree in memory; see persist
+    }
     let mut v = fs();
     as_uid(&mut v, 1000);
     v.mkdir("/", "/tmp/a", 0o777).unwrap();

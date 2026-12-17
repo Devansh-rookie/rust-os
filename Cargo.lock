@@ -96,8 +96,10 @@ version = "0.1.0"
 name = "fsserver"
 version = "0.1.0"
 dependencies = [
+ "ffs",
  "fsproto",
  "perm",
+ "persist",
  "vfs",
 ]
 
@@ -259,7 +261,9 @@ version = "0.1.0"
 name = "vfs"
 version = "0.1.0"
 dependencies = [
+ "ffs",
  "perm",
+ "persist",
 ]
 
 [[package]]

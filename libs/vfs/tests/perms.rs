@@ -1,4 +1,6 @@
 //! Permission-checked path resolution and chmod/chown (OSTEP ch. 39 semantics).
+#[path = "common/disk.rs"]
+mod disk;
 use perm::{Access, Cred};
 use vfs::{Errno, Vfs};
 
@@ -8,7 +10,7 @@ fn user(uid: u32, gid: u32) -> Cred {
 
 /// /pub (755) /pub/f ; /priv (700, owner 1000) /priv/f ; /grp (750, owner 1000, group 100)
 fn tree() -> Vfs {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     for (p, mode, uid, gid) in [
         ("/pub", 0o755, 0, 0),
         ("/priv", 0o700, 1000, 1000),

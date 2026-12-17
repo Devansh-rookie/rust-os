@@ -1,6 +1,8 @@
 //! Confined sessions through the wire encoding like the real server: BindConfined, the path rows of
 //! docs/SANDBOXING.md 9.1, owner/mode rules, delegation, rebinding, and the control-channel
 //! policies (S8).
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 use perm::Cred;
@@ -74,7 +76,7 @@ impl T {
 /// by their app uids; badge ROOT is root, APP is confined to /apps/a1, APP2 to /apps/a2.
 fn world() -> T {
     let mut t = T {
-        s: Server::new(1 << 20),
+        s: disk::server(1 << 20),
         buf: vec![0; BUF_SIZE],
     };
     {

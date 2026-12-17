@@ -1,5 +1,7 @@
 //! Control channel (Bind/Unbind), session retirement, and the identity requests: Whoami, Owner,
 //! Chmod and Chown, all through the wire encoding like the real server.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 use perm::Cred;
@@ -32,7 +34,7 @@ struct T {
 impl T {
     fn new() -> T {
         T {
-            s: Server::new(1 << 20),
+            s: disk::server(1 << 20),
             buf: vec![0; BUF_SIZE],
         }
     }

@@ -1,5 +1,7 @@
 //! A rename must not push anything below the renamed directory past the longest path a request
 //! can name.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 
@@ -15,7 +17,7 @@ fn rename(s: &mut Server, badge: u64, from: &str, to: &str) -> i32 {
 
 #[test]
 fn a_parent_cannot_be_renamed_so_that_a_child_becomes_unreachable() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     s.bind(1, perm::Cred::ROOT).unwrap();
     let child = "c".repeat(60);
     let v = s.vfs_mut();
@@ -35,7 +37,7 @@ fn a_parent_cannot_be_renamed_so_that_a_child_becomes_unreachable() {
 
 #[test]
 fn moving_under_a_deeper_parent_counts_the_parent_too() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     s.bind(1, perm::Cred::ROOT).unwrap();
     let long = "p".repeat(70);
     let child = "c".repeat(50);
@@ -51,7 +53,7 @@ fn moving_under_a_deeper_parent_counts_the_parent_too() {
 
 #[test]
 fn a_tree_that_is_already_too_deep_can_still_be_moved_up() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     s.bind(1, perm::Cred::ROOT).unwrap();
     let v = s.vfs_mut();
     let deep = format!("/{}/{}", "a".repeat(70), "b".repeat(70));
@@ -62,7 +64,7 @@ fn a_tree_that_is_already_too_deep_can_still_be_moved_up() {
 
 #[test]
 fn a_confined_session_is_measured_from_its_root() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     let root = format!("/{}", "r".repeat(80));
     let child = "c".repeat(60);
     let v = s.vfs_mut();

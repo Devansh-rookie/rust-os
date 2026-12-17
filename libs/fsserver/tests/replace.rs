@@ -1,5 +1,7 @@
 //! Replace and ReplaceFrom: new contents for an existing file in one request, the file staying the
 //! same file.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 use perm::Cred;
@@ -15,7 +17,7 @@ struct T {
 impl T {
     fn new(capacity: usize) -> T {
         let mut t = T {
-            s: Server::new(capacity),
+            s: disk::server(capacity),
             buf: vec![0; BUF_SIZE],
         };
         t.s.bind(ROOT, Cred::ROOT).unwrap();
@@ -406,6 +408,9 @@ fn replace_from_if_does_not_take_a_new_file_that_got_the_old_ones_inode() {
 
 #[test]
 fn a_file_named_before_a_restart_of_the_service_is_not_recognised_after_it() {
+    if disk::on_disk() {
+        return; // saves and reloads with Vfs::restore, which is for a tree in memory; see persist
+    }
     let mut t = T::new(1 << 20);
     t.make(ALICE, "/home/f", b"old");
     let was = t.ok(ALICE, Request::Ident { path: "/home/f" });
