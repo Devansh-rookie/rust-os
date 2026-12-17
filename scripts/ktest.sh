@@ -6,9 +6,11 @@ set -eu
 cd "$(dirname "$0")/.."
 # KTEST_PROFILE=release boots the selftest kernel built in the release profile (overflow checks on, optimised); the default is debug.
 profile=${KTEST_PROFILE:-debug}
+# KTEST_NO_BUILD=1 boots the kernels that are already built. scripts/ktest-all.sh sets it: it builds once
+# and then runs several of these at a time, which must not replace an image another one is booting.
 case "$profile" in
-  debug) cargo kbuild-selftest ;;
-  release) cargo kbuild-selftest --release ;;
+  debug) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest ;;
+  release) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest --release ;;
   *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
 esac
 # A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
@@ -538,7 +540,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It
   # contains no password; the console asks for root's first one, stores it on a fresh disk, and the
   # next boot of that disk signs in with it.
-  cargo build -p kernel --target aarch64-unknown-none-softfloat --features selftest --target-dir target/ktest-release-accounts
+  [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo build -p kernel --target aarch64-unknown-none-softfloat --features selftest --target-dir target/ktest-release-accounts
   image=target/ktest-release-accounts/aarch64-unknown-none-softfloat/debug/kernel
   ! grep -a -q -F wonderland "$image" || { echo "fourth boot FAILED: a development password is in an image built without them"; exit 1; }
   fresh=$dir/fresh.img

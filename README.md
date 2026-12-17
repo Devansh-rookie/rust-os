@@ -12,15 +12,17 @@ HTTPS part of the boot test needs `openssl` with Ed25519 (it is skipped with a m
 
 | What | Command | What it proves |
 |---|---|---|
-| Host unit tests of all `no_std` libraries | `cargo hosttest` | parsers, filesystem, crypto-free logic, network stack, compositor, permissions |
+| Host unit tests of all `no_std` libraries | `cargo hosttest`, or about 3x faster `cargo nextest run --workspace --exclude kernel` with [cargo-nextest](https://nexte.st) | parsers, filesystem, crypto-free logic, network stack, compositor, permissions |
 | Full headless boot test | `sh scripts/ktest.sh` | boots the test kernel (features `selftest,dev-accounts`) in QEMU and checks 100+ output lines: MMU audit, scheduler, IPC, file service, shell session, **scripted login**, virtio-blk, virtio-net (DHCP + ping), compositor checksum; then boots the same disk again (files and accounts survive) and a kernel without the development accounts (first password, kept across a reboot) |
 | Product boot test | `sh scripts/desktop-test.sh` | boots kernels built without the self-tests, headless: sign in, lock, unlock and log out at the desktop (driven over QMP), disks that cannot be used, the console login, and that no test code is in the images; needs `python3` |
 | Same as the boot test, without devices | `KTEST_NO_DISK=1 sh scripts/ktest.sh`, `KTEST_NO_NET=1 sh scripts/ktest.sh`, `KTEST_NO_RNG=1 sh scripts/ktest.sh` | the explicit "device missing" paths (without virtio-rng TCP fails closed) |
+| All boot-test configurations at once | `sh scripts/ktest-all.sh`, `sh scripts/ktest-all.sh release` | the boot test on 1, 2 and 4 CPUs and without disk, NIC and entropy device, several at a time; this is what CI runs. Logs in `target/ktest-logs/` |
+| Fuzzing | `sh scripts/fuzz-all.sh` | every cargo-fuzz target for 30 s, in parallel; needs nightly and `cargo-fuzz` |
 | Kernel fault tests | `sh scripts/fault-tests.sh` | W^X violation, kernel stack overflow (thread and boot stack), heap exhaustion each end in the expected diagnostic |
 | Desktop in a window | `cargo krun` | virtio-gpu desktop with anti-aliased fonts, mouse and keyboard, dock, damage-region repaint, Terminal running the EL0 `sh`, Files, Text Editor, Calculator, Settings; with the development accounts and a disk kept in `target/disk.img`. The runner asks QEMU for a Cocoa window (macOS) |
 | Build only | `cargo kbuild`, `cargo kbuild-selftest` | the product kernel with the development accounts; the test kernel |
 
-Heavy commands are best run one at a time.
+Heavy commands are best run one at a time (`ktest-all.sh` and `fuzz-all.sh` do their own scheduling).
 
 The kernel has two cargo features that matter here; the aliases in `.cargo/config.toml` set them. `dev-accounts` builds in the public accounts
 listed below (`kbuild`, `krun` and `kbuild-selftest` enable it). `selftest` adds the boot self-tests, the scripted scenarios and the programs they
