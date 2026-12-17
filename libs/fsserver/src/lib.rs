@@ -116,6 +116,8 @@ fn status(e: Errno) -> i32 {
         Errno::Loop => ELOOP,
         Errno::NameTooLong => ENAMETOOLONG,
         Errno::NoSpace => ENOSPC,
+        Errno::Io => EIO,
+        Errno::ReadOnly => EROFS,
     }
 }
 

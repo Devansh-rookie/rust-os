@@ -28,6 +28,10 @@ pub const OK: i32 = 0;
 pub const END: i32 = 1;
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
+/// The disk behind the file service failed or returned damaged data.
+pub const EIO: i32 = -5;
+/// The filesystem is mounted read-only.
+pub const EROFS: i32 = -30;
 /// Permission denied: the session's credentials lack the needed read/write/search bits.
 pub const EACCES: i32 = -13;
 pub const EBADF: i32 = -9;
@@ -772,6 +776,8 @@ pub fn status_msg(s: i32) -> &'static str {
         END => "end of directory",
         EPERM => "operation not permitted",
         ENOENT => "no such file or directory",
+        EIO => "input/output error",
+        EROFS => "read-only file system",
         EBADF => "bad file handle",
         EBUSY => "resource busy",
         ESTALE => "the file was replaced",

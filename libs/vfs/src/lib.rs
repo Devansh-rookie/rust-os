@@ -1,5 +1,6 @@
-//! In-memory POSIX-like filesystem used by the Ferrite shell until the on-disk FS (M6) lands.
-//! Pure safe Rust, no_std. Supports files, directories, symlinks, hard links, modes and owners.
+//! POSIX-like filesystem tree of the Ferrite file service. Pure safe Rust, no_std. Supports files,
+//! directories, symlinks, hard links, modes and owners. The tree is in memory; the contents of its
+//! files are either in memory too or in a [Backend] (the on-disk filesystem).
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -7,8 +8,14 @@ extern crate alloc;
 
 use perm::{Access, Cred, Meta};
 
+mod backend;
+pub use backend::{Backend, Changes, FsStats};
+
+use core::cell::RefCell;
+
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    boxed::Box,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -29,6 +36,10 @@ pub enum Errno {
     Loop,
     NameTooLong,
     NoSpace,
+    /// The storage behind the tree failed or returned damaged data.
+    Io,
+    /// The filesystem is mounted read-only.
+    ReadOnly,
 }
 
 impl Errno {
@@ -45,6 +56,8 @@ impl Errno {
             Errno::Loop => "Too many levels of symbolic links",
             Errno::NameTooLong => "File name too long",
             Errno::NoSpace => "No space left on device",
+            Errno::Io => "Input/output error",
+            Errno::ReadOnly => "Read-only file system",
         }
     }
 }
@@ -105,7 +118,10 @@ struct Usage {
 
 #[derive(Clone, Debug)]
 pub enum Kind {
+    /// A file whose contents are in memory.
     File(Vec<u8>),
+    /// A file of this many bytes whose contents are in the tree's [Backend].
+    Stored(u64),
     Dir {
         entries: BTreeMap<String, Ino>,
         parent: Ino,
@@ -179,6 +195,12 @@ pub struct Vfs {
     /// While set, every path this Vfs resolves is resolved *beneath* this directory (see
     /// [Vfs::enter_confinement]). Private: only the confinement calls change it.
     scope: Option<Ino>,
+    /// Where file contents live and changes are committed to; None for a tree in memory only.
+    store: Option<RefCell<Box<dyn Backend>>>,
+    /// With a store: what the next commit has to write down.
+    dirty: BTreeSet<Ino>,
+    dirty_names: BTreeMap<Ino, BTreeSet<String>>,
+    protected_dirty: bool,
 }
 
 /// What [Vfs::enter_confinement] changed, to be given back to [Vfs::leave_confinement].
@@ -290,7 +312,105 @@ impl Vfs {
             pins: BTreeMap::new(),
             extra_protected: Vec::new(),
             scope: None,
+            store: None,
+            dirty: BTreeSet::new(),
+            dirty_names: BTreeMap::new(),
+            protected_dirty: false,
         }
+    }
+
+    /// Puts the contents of the files of this tree into `store` from now on, and makes the tree
+    /// durable there with [Vfs::commit]. Only for a tree that is still empty (Inval otherwise):
+    /// a tree that was saved comes back with [Vfs::restore_stored].
+    pub fn attach(&mut self, store: Box<dyn Backend>) -> Res<()> {
+        if self.store.is_some() || self.nodes.len() != 1 || !self.entries(0)?.is_empty() {
+            return Err(Errno::Inval);
+        }
+        self.store = Some(RefCell::new(store));
+        self.dirty.insert(0);
+        Ok(())
+    }
+
+    /// Makes everything changed since the last commit durable. Nothing to do (and nothing is
+    /// touched) for a tree in memory or a tree that has not changed. After an error the tree
+    /// must not be used any more: what is on the disk is the last commit that succeeded.
+    pub fn commit(&mut self) -> Result<(), String> {
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        if self.dirty.is_empty() && self.dirty_names.is_empty() && !self.protected_dirty {
+            return Ok(());
+        }
+        store.get_mut().commit(&Changes {
+            nodes: &self.nodes,
+            dirty: &self.dirty,
+            names: &self.dirty_names,
+            now: self.now,
+            protected: self
+                .protected_dirty
+                .then_some(self.extra_protected.as_slice()),
+        })?;
+        self.dirty.clear();
+        self.dirty_names.clear();
+        self.protected_dirty = false;
+        Ok(())
+    }
+
+    /// Whether the tree refuses every change (Errno::ReadOnly).
+    pub fn read_only(&self) -> bool {
+        self.store.as_ref().is_some_and(|s| s.borrow().read_only())
+    }
+
+    /// Does a bounded amount of the work the storage has put off; true if more is waiting.
+    pub fn idle(&mut self) -> bool {
+        self.store.as_mut().is_some_and(|s| s.get_mut().idle())
+    }
+
+    /// Size and activity of the storage behind the tree; None for a tree in memory.
+    pub fn fs_stats(&self) -> Option<FsStats> {
+        self.store.as_ref().map(|s| s.borrow().stats())
+    }
+
+    fn writable(&self) -> Res<()> {
+        if self.read_only() {
+            Err(Errno::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// What `len` bytes of contents are charged.
+    fn cost(&self, len: usize) -> usize {
+        self.store
+            .as_ref()
+            .map_or(len, |s| s.borrow().charge_for(len))
+    }
+
+    fn with_store<R>(&self, f: impl FnOnce(&mut dyn Backend) -> Res<R>) -> Res<R> {
+        // a Stored node only exists in a tree with a store
+        let store = self.store.as_ref().ok_or(Errno::Io)?;
+        f(store.borrow_mut().as_mut())
+    }
+
+    fn note_name(&mut self, dir: Ino, name: &str) {
+        if self.store.is_some() {
+            self.dirty_names
+                .entry(dir)
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+
+    fn entry_insert(&mut self, dir: Ino, name: &str, ino: Ino) -> Res<()> {
+        self.entries_mut(dir)?.insert(name.to_string(), ino);
+        self.note_name(dir, name);
+        Ok(())
+    }
+
+    fn entry_remove(&mut self, dir: Ino, name: &str) -> Res<()> {
+        self.entries_mut(dir)?.remove(name);
+        self.note_name(dir, name);
+        Ok(())
     }
 
     /// Confines every path operation of this Vfs to the subtree of directory `root` and makes
@@ -347,6 +467,7 @@ impl Vfs {
         if !path.starts_with('/') {
             return Err(Errno::Inval);
         }
+        self.writable()?;
         let mut cur = String::new();
         for comp in normalize(path).split('/').filter(|c| !c.is_empty()) {
             cur.push('/');
@@ -354,6 +475,7 @@ impl Vfs {
             if !SYSTEM_PATHS.contains(&cur.as_str()) && !self.extra_protected.contains(&cur) {
                 self.extra_protected.push(cur.clone());
                 self.changes += 1;
+                self.protected_dirty = true;
             }
         }
         Ok(())
@@ -493,7 +615,30 @@ impl Vfs {
         capacity: usize,
         now: u64,
     ) -> Result<Vfs, RestoreError> {
+        Self::restore_inner(nodes, extra_protected, capacity, now, None)
+    }
+
+    /// [Vfs::restore] of a tree whose files are [Kind::Stored] in `store`. The capacity is not a
+    /// reason to refuse the tree: what is stored is stored, and a tree that is over it cannot grow.
+    pub fn restore_stored(
+        nodes: Vec<Option<Node>>,
+        extra_protected: Vec<String>,
+        capacity: usize,
+        now: u64,
+        store: Box<dyn Backend>,
+    ) -> Result<Vfs, RestoreError> {
+        Self::restore_inner(nodes, extra_protected, capacity, now, Some(store))
+    }
+
+    fn restore_inner(
+        nodes: Vec<Option<Node>>,
+        extra_protected: Vec<String>,
+        capacity: usize,
+        now: u64,
+        store: Option<Box<dyn Backend>>,
+    ) -> Result<Vfs, RestoreError> {
         let bad = |ino: usize, why: &'static str| Err(RestoreError { ino, why });
+        let cost = |len: usize| store.as_ref().map_or(len, |s| s.charge_for(len));
         match nodes.first() {
             Some(Some(Node {
                 kind: Kind::Dir { parent: 0, .. },
@@ -538,19 +683,25 @@ impl Vfs {
                 metadata = metadata.saturating_add(inode_cost(&node.kind));
                 owed(node.uid, 0, inode_cost(&node.kind));
             }
-            if let Kind::File(d) = &node.kind {
-                owed(node.uid, d.len(), 0);
-            } else if let Kind::Symlink(t) = &node.kind {
-                owed(node.uid, t.len(), 0);
-            }
+            let held = match &node.kind {
+                Kind::File(d) if store.is_none() => d.len(),
+                Kind::Stored(len) if store.is_some() => match usize::try_from(*len) {
+                    Ok(len) => cost(len),
+                    Err(_) => return bad(i, "file is larger than memory can address"),
+                },
+                Kind::File(_) | Kind::Stored(_) => {
+                    return bad(i, "file contents are not where the tree keeps them");
+                }
+                Kind::Symlink(t) => cost(t.len()),
+                Kind::Dir { .. } => 0,
+            };
+            owed(node.uid, held, 0);
+            used = used.saturating_add(held);
             if node.mode > 0o7777 {
                 return bad(i, "mode has bits above 0o7777");
             }
             match &node.kind {
-                Kind::File(d) => used = used.saturating_add(d.len()),
-                Kind::Symlink(t) => {
-                    used = used.saturating_add(t.len());
-                }
+                Kind::File(_) | Kind::Stored(_) | Kind::Symlink(_) => {}
                 Kind::Dir { entries, parent } => {
                     if !matches!(
                         nodes.get(*parent),
@@ -587,7 +738,7 @@ impl Vfs {
                 }
             }
         }
-        if used > capacity {
+        if used > capacity && store.is_none() {
             return bad(0, "contents exceed the capacity");
         }
         for (i, slot) in nodes.iter().enumerate() {
@@ -634,6 +785,10 @@ impl Vfs {
         let mut v = Vfs {
             cred: None,
             scope: None,
+            store: None,
+            dirty: BTreeSet::new(),
+            dirty_names: BTreeMap::new(),
+            protected_dirty: false,
             nodes,
             ids,
             next_id: n as u64,
@@ -661,6 +816,8 @@ impl Vfs {
             })?;
         }
         v.changes = 0; // nothing differs from what was saved
+        v.protected_dirty = false;
+        v.store = store.map(RefCell::new);
         Ok(v)
     }
 
@@ -693,6 +850,9 @@ impl Vfs {
             .ok_or(Errno::NoEnt)?;
         // every change to a node goes through here
         self.changes += 1;
+        if self.store.is_some() {
+            self.dirty.insert(ino);
+        }
         Ok(n)
     }
 
@@ -714,7 +874,7 @@ impl Vfs {
         };
         let id = self.next_id;
         self.next_id += 1;
-        if let Some(i) = self.free.pop() {
+        let ino = if let Some(i) = self.free.pop() {
             self.nodes[i] = Some(node);
             self.ids[i] = id;
             i
@@ -722,7 +882,11 @@ impl Vfs {
             self.nodes.push(Some(node));
             self.ids.push(id);
             self.nodes.len() - 1
+        };
+        if self.store.is_some() {
+            self.dirty.insert(ino);
         }
+        ino
     }
 
     fn entries(&self, ino: Ino) -> Res<&BTreeMap<String, Ino>> {
@@ -887,6 +1051,7 @@ impl Vfs {
         let n = self.node(ino)?;
         let (kind, size) = match &n.kind {
             Kind::File(d) => ('-', d.len()),
+            Kind::Stored(len) => ('-', *len as usize),
             Kind::Dir { .. } => ('d', 4096),
             Kind::Symlink(t) => ('l', t.len()),
         };
@@ -1035,10 +1200,19 @@ impl Vfs {
             return Err(Errno::Exist);
         }
         self.need_dir_write(parent)?;
+        self.writable()?;
+        if let Some(store) = &mut self.store {
+            store.get_mut().reserve()?;
+        }
         let is_dir = matches!(kind, Kind::Dir { .. });
+        let kind = match kind {
+            // new files are born where the tree keeps its contents, and empty
+            Kind::File(d) if d.is_empty() && self.store.is_some() => Kind::Stored(0),
+            other => other,
+        };
         let size = match &kind {
             Kind::File(d) => d.len(),
-            Kind::Symlink(t) => t.len(),
+            Kind::Symlink(t) => self.cost(t.len()),
             _ => 0,
         };
         let owner = owner.or(self.cred.map(|c| (c.uid(), c.gid())));
@@ -1058,7 +1232,7 @@ impl Vfs {
             n.uid = uid;
             n.gid = gid;
         }
-        self.entries_mut(parent)?.insert(name.to_string(), ino);
+        self.entry_insert(parent, name, ino)?;
         let now = self.now;
         let p = self.node_mut(parent)?;
         p.mtime = now;
@@ -1133,7 +1307,7 @@ impl Vfs {
             return Ok(());
         }
         let uid = self.node(ino)?.uid;
-        self.charge(uid, new_len - old, 0)?;
+        self.charge(uid, self.cost(new_len) - self.cost(old), 0)?;
         if let Kind::File(d) = &mut self.node_mut(ino)?.kind
             && d.try_reserve(new_len - d.len()).is_err()
         {
@@ -1224,9 +1398,7 @@ impl Vfs {
                 let ino = self.insert(p, &name, Kind::File(Vec::new()), 0o644, None)?;
                 self.write_ino(ino, data, append).inspect_err(|_| {
                     // taking back our own entry: no permission is asked for that
-                    if let Ok(entries) = self.entries_mut(p) {
-                        entries.remove(&name);
-                    }
+                    let _ = self.entry_remove(p, &name);
                     let uid = self.node(ino).map_or(0, |n| n.uid);
                     self.release(uid, 0, entry_cost(&name));
                     self.drop_node(ino);
@@ -1239,18 +1411,19 @@ impl Vfs {
     fn write_ino(&mut self, ino: Ino, data: &[u8], append: bool) -> Res<()> {
         let now = self.now;
         self.need(ino, Access::W)?;
-        let (old, new_len) = match &self.node(ino)?.kind {
-            Kind::File(d) => (
-                d.len(),
-                if append {
-                    d.len() + data.len()
-                } else {
-                    data.len()
-                },
-            ),
-            Kind::Dir { .. } => return Err(Errno::IsDir),
-            Kind::Symlink(_) => return Err(Errno::Inval),
+        let old = self.file_len(ino)?.1;
+        let new_len = if append {
+            old.checked_add(data.len()).ok_or(Errno::NoSpace)?
+        } else {
+            data.len()
         };
+        self.writable()?;
+        if let Kind::Stored(_) = self.node(ino)?.kind {
+            if append {
+                return self.stored_write(ino, old, old, data);
+            }
+            return self.stored_replace(ino, old, data);
+        }
         if new_len > old {
             self.prepare_len(ino, old, new_len)?;
         } else {
@@ -1275,23 +1448,84 @@ impl Vfs {
         self.need(ino, Access::R)?;
         match &self.node(ino)?.kind {
             Kind::File(d) => Ok(d.clone()),
+            Kind::Stored(len) => {
+                let len = usize::try_from(*len).map_err(|_| Errno::NoSpace)?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(len).map_err(|_| Errno::NoSpace)?;
+                data.resize(len, 0);
+                self.with_store(|s| s.read(ino, 0, &mut data))?;
+                Ok(data)
+            }
             Kind::Dir { .. } => Err(Errno::IsDir),
             Kind::Symlink(_) => Err(Errno::Inval),
         }
     }
 
-    pub fn truncate(&mut self, cwd: &str, path: &str, len: usize) -> Res<()> {
-        let ino = self.resolve(cwd, path, true)?;
-        self.need(ino, Access::W)?;
-        let old = match &self.node(ino)?.kind {
-            Kind::File(d) => d.len(),
-            Kind::Dir { .. } => return Err(Errno::IsDir),
-            _ => return Err(Errno::Inval),
-        };
+    /// Writes `data` at `off` into a stored file that is `old` bytes long.
+    fn stored_write(&mut self, ino: Ino, old: usize, off: usize, data: &[u8]) -> Res<()> {
+        let end = off.checked_add(data.len()).ok_or(Errno::NoSpace)?;
+        let new_len = end.max(old);
+        let uid = self.node(ino)?.uid;
+        self.prepare_len(ino, old, new_len)?;
+        let done = self.with_store(|s| {
+            if data.is_empty() {
+                s.set_len(ino, new_len as u64)
+            } else {
+                s.write(ino, off as u64, data)
+            }
+        });
+        if let Err(e) = done {
+            self.release(uid, self.cost(new_len) - self.cost(old), 0);
+            return Err(e);
+        }
+        self.set_stored_len(ino, new_len)
+    }
+
+    fn stored_replace(&mut self, ino: Ino, old: usize, data: &[u8]) -> Res<()> {
+        let uid = self.node(ino)?.uid;
+        self.prepare_len(ino, old, data.len())?;
+        if let Err(e) = self.with_store(|s| s.replace(ino, data)) {
+            if data.len() > old {
+                self.release(uid, self.cost(data.len()) - self.cost(old), 0);
+            }
+            return Err(e);
+        }
+        if data.len() < old {
+            self.release(uid, self.cost(old) - self.cost(data.len()), 0);
+        }
+        self.set_stored_len(ino, data.len())
+    }
+
+    fn set_stored_len(&mut self, ino: Ino, len: usize) -> Res<()> {
+        let now = self.now;
+        let n = self.node_mut(ino)?;
+        n.kind = Kind::Stored(len as u64);
+        n.mtime = now;
+        Ok(())
+    }
+
+    /// Sets the length of a file whose node is known to be writable by the caller.
+    fn resize(&mut self, ino: Ino, len: usize) -> Res<()> {
+        let old = self.file_len(ino)?.1;
+        self.writable()?;
+        let uid = self.node(ino)?.uid;
         if len > old {
             self.prepare_len(ino, old, len)?;
-        } else {
-            self.release(self.node(ino)?.uid, old - len, 0);
+        }
+        if let Kind::Stored(_) = self.node(ino)?.kind {
+            if let Err(e) = self.with_store(|s| s.set_len(ino, len as u64)) {
+                if len > old {
+                    self.release(uid, self.cost(len) - self.cost(old), 0);
+                }
+                return Err(e);
+            }
+            if len < old {
+                self.release(uid, self.cost(old) - self.cost(len), 0);
+            }
+            return self.set_stored_len(ino, len);
+        }
+        if len < old {
+            self.release(uid, old - len, 0);
         }
         let now = self.now;
         let n = self.node_mut(ino)?;
@@ -1306,12 +1540,19 @@ impl Vfs {
         Ok(())
     }
 
+    pub fn truncate(&mut self, cwd: &str, path: &str, len: usize) -> Res<()> {
+        let ino = self.resolve(cwd, path, true)?;
+        self.need(ino, Access::W)?;
+        self.resize(ino, len)
+    }
+
     /// Creates the file or updates its modification time.
     pub fn touch(&mut self, cwd: &str, path: &str) -> Res<()> {
         let now = self.now;
         match self.resolve(cwd, path, true) {
             Ok(i) => {
                 self.need(i, Access::W)?;
+                self.writable()?;
                 self.node_mut(i)?.mtime = now;
                 Ok(())
             }
@@ -1357,8 +1598,12 @@ impl Vfs {
             return Err(Errno::Exist);
         }
         self.need_dir_write(p)?;
+        self.writable()?;
+        if let Some(store) = &mut self.store {
+            store.get_mut().reserve()?;
+        }
         self.charge(src_uid, 0, entry_cost(&name))?;
-        self.entries_mut(p)?.insert(name, src);
+        self.entry_insert(p, &name, src)?;
         self.node_mut(src)?.nlink += 1;
         Ok(())
     }
@@ -1380,9 +1625,16 @@ impl Vfs {
         };
         let size = match &n.kind {
             Kind::File(d) => d.len(),
-            Kind::Symlink(t) => t.len(),
+            Kind::Stored(len) => self.cost(*len as usize),
+            Kind::Symlink(t) => self.cost(t.len()),
             _ => 0,
         };
+        if let Some(store) = &mut self.store {
+            store.get_mut().remove(ino);
+            self.dirty.insert(ino);
+            // a directory is only freed when it is empty: none of its names is left to note
+            self.dirty_names.remove(&ino);
+        }
         self.changes += 1;
         self.free.push(ino);
         self.release(n.uid, size, inode_cost(&n.kind));
@@ -1417,26 +1669,7 @@ impl Vfs {
     /// Sets the length of an open file (zero-filling when it grows); capacity is checked first.
     pub fn set_len(&mut self, ino: Ino, len: usize) -> Res<()> {
         self.need(ino, Access::W)?;
-        let old = match &self.node(ino)?.kind {
-            Kind::File(d) => d.len(),
-            Kind::Dir { .. } => return Err(Errno::IsDir),
-            Kind::Symlink(_) => return Err(Errno::Inval),
-        };
-        if len > old {
-            self.prepare_len(ino, old, len)?;
-        } else {
-            self.release(self.node(ino)?.uid, old - len, 0);
-        }
-        let now = self.now;
-        let n = self.node_mut(ino)?;
-        if let Kind::File(d) = &mut n.kind {
-            d.resize(len, 0);
-            if len < old {
-                d.shrink_to_fit();
-            }
-        }
-        n.mtime = now;
-        Ok(())
+        self.resize(ino, len)
     }
 
     /// Reads up to buf.len() bytes of a file starting at off; returns the count (0 at or past EOF).
@@ -1451,6 +1684,14 @@ impl Vfs {
                 buf[..n].copy_from_slice(&rest[..n]);
                 Ok(n)
             }
+            Kind::Stored(len) => {
+                let left = len.saturating_sub(off as u64);
+                let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+                if n > 0 {
+                    self.with_store(|s| s.read(ino, off as u64, &mut buf[..n]))?;
+                }
+                Ok(n)
+            }
             Kind::Dir { .. } => Err(Errno::IsDir),
             Kind::Symlink(_) => Err(Errno::Inval),
         }
@@ -1461,11 +1702,12 @@ impl Vfs {
     pub fn write_at(&mut self, ino: Ino, off: usize, data: &[u8]) -> Res<usize> {
         let end = off.checked_add(data.len()).ok_or(Errno::NoSpace)?;
         self.need(ino, Access::W)?;
-        let old = match &self.node(ino)?.kind {
-            Kind::File(d) => d.len(),
-            Kind::Dir { .. } => return Err(Errno::IsDir),
-            Kind::Symlink(_) => return Err(Errno::Inval),
-        };
+        let old = self.file_len(ino)?.1;
+        self.writable()?;
+        if let Kind::Stored(_) = self.node(ino)?.kind {
+            self.stored_write(ino, old, off, data)?;
+            return Ok(data.len());
+        }
         if end > old {
             self.prepare_len(ino, old, end)?;
         }
@@ -1486,6 +1728,10 @@ impl Vfs {
     pub fn replace_contents(&mut self, ino: Ino, data: &[u8]) -> Res<()> {
         self.need(ino, Access::W)?;
         let (uid, old) = self.file_len(ino)?;
+        self.writable()?;
+        if let Kind::Stored(_) = self.node(ino)?.kind {
+            return self.stored_replace(ino, old, data);
+        }
         let mut new = Vec::new();
         new.try_reserve_exact(data.len())
             .map_err(|_| Errno::NoSpace)?;
@@ -1514,22 +1760,38 @@ impl Vfs {
         self.need_may_remove(p, src)?;
         self.need(src, Access::R)?;
         self.need(to, Access::W)?;
+        self.writable()?;
         // the source's bytes stop counting with its name, which may be what makes room
-        self.release(src_uid, len, 0);
-        if len > old {
-            if let Err(e) = self.charge(uid, len - old, 0) {
-                self.book(src_uid, len, 0);
+        let (held, had) = (self.cost(len), self.cost(old));
+        self.release(src_uid, held, 0);
+        if held > had {
+            if let Err(e) = self.charge(uid, held - had, 0) {
+                self.book(src_uid, held, 0);
                 return Err(e);
             }
         } else {
-            self.release(uid, old - len, 0);
+            self.release(uid, had - held, 0);
         }
-        let data = match &mut self.node_mut(src)?.kind {
-            Kind::File(d) => core::mem::take(d),
-            _ => return Err(Errno::Inval), // file_len has said it is a file
-        };
-        self.put_contents(to, data)?;
-        self.entries_mut(p)?.remove(&name);
+        if let Kind::Stored(_) = self.node(src)?.kind {
+            if let Err(e) = self.with_store(|s| s.transfer(src, to)) {
+                if held > had {
+                    self.release(uid, held - had, 0);
+                } else {
+                    self.book(uid, had - held, 0);
+                }
+                self.book(src_uid, held, 0);
+                return Err(e);
+            }
+            self.node_mut(src)?.kind = Kind::Stored(0);
+            self.set_stored_len(to, len)?;
+        } else {
+            let data = match &mut self.node_mut(src)?.kind {
+                Kind::File(d) => core::mem::take(d),
+                _ => return Err(Errno::Inval), // file_len has said it is a file
+            };
+            self.put_contents(to, data)?;
+        }
+        self.entry_remove(p, &name)?;
         self.release(src_uid, 0, entry_cost(&name));
         let now = self.now;
         self.node_mut(p)?.mtime = now;
@@ -1542,6 +1804,7 @@ impl Vfs {
         let n = self.node(ino)?;
         match &n.kind {
             Kind::File(d) => Ok((n.uid, d.len())),
+            Kind::Stored(len) => Ok((n.uid, *len as usize)),
             Kind::Dir { .. } => Err(Errno::IsDir),
             Kind::Symlink(_) => Err(Errno::Inval),
         }
@@ -1566,7 +1829,8 @@ impl Vfs {
             return Err(Errno::IsDir);
         }
         self.need_may_remove(p, ino)?;
-        self.entries_mut(p)?.remove(&name);
+        self.writable()?;
+        self.entry_remove(p, &name)?;
         self.release(self.node(ino)?.uid, 0, entry_cost(&name));
         let now = self.now;
         self.node_mut(p)?.mtime = now;
@@ -1585,7 +1849,8 @@ impl Vfs {
             return Err(Errno::Perm); // the root of a confinement
         }
         self.need_may_remove(p, ino)?;
-        self.entries_mut(p)?.remove(&name);
+        self.writable()?;
+        self.entry_remove(p, &name)?;
         self.release(self.node(ino)?.uid, 0, entry_cost(&name));
         let now = self.now;
         let pn = self.node_mut(p)?;
@@ -1623,6 +1888,7 @@ impl Vfs {
                 }
             }
         }
+        self.writable()?;
         let owner = self.node(ino)?.uid;
         // what a longer name costs the owner on top
         let growth = entry_cost(&tname).saturating_sub(entry_cost(&fname));
@@ -1646,7 +1912,7 @@ impl Vfs {
             if ex_owner != owner {
                 self.check_room(owner, 0, growth)?;
             }
-            self.entries_mut(tp)?.remove(&tname);
+            self.entry_remove(tp, &tname)?;
             self.release(ex_owner, 0, entry_cost(&tname));
             if ex_dir {
                 let t = self.node_mut(tp)?;
@@ -1656,11 +1922,14 @@ impl Vfs {
         } else {
             // a longer name is growth; checked before anything has changed
             self.check_room(owner, 0, growth)?;
+            if let Some(store) = &mut self.store {
+                store.get_mut().reserve()?;
+            }
         }
         self.release(owner, 0, entry_cost(&fname));
         self.book(owner, 0, entry_cost(&tname));
-        self.entries_mut(fp)?.remove(&fname);
-        self.entries_mut(tp)?.insert(tname, ino);
+        self.entry_remove(fp, &fname)?;
+        self.entry_insert(tp, &tname, ino)?;
         if is_dir {
             if let Kind::Dir { parent, .. } = &mut self.node_mut(ino)?.kind {
                 *parent = tp;
@@ -1683,6 +1952,7 @@ impl Vfs {
         if self.scope.is_some() && mode & !perm::MODE_MASK != 0 {
             return Err(Errno::Inval);
         }
+        self.writable()?;
         let now = self.now;
         let n = self.node_mut(ino)?;
         n.mode = mode & 0o7777;
@@ -1721,6 +1991,7 @@ impl Vfs {
     /// Sets owner and group without any check (the creator of a new node, trusted setup code).
     pub fn set_owner(&mut self, ino: Ino, uid: u32, gid: u32) -> Res<()> {
         let old = self.node(ino)?.uid;
+        self.writable()?;
         if old != uid {
             self.move_charges(ino, old, uid)?;
         }
@@ -1738,7 +2009,8 @@ impl Vfs {
         let n = self.node(ino)?;
         let bytes = match &n.kind {
             Kind::File(d) => d.len(),
-            Kind::Symlink(t) => t.len(),
+            Kind::Stored(len) => self.cost(*len as usize),
+            Kind::Symlink(t) => self.cost(t.len()),
             Kind::Dir { .. } => 0,
         };
         let mut cost = if ino == 0 { 0 } else { inode_cost(&n.kind) };
@@ -1760,6 +2032,7 @@ impl Vfs {
             return Err(Errno::Inval);
         }
         perm::may_chmod(cred, &self.meta(ino)?, mode).map_err(|_| Errno::Perm)?;
+        self.writable()?;
         let now = self.now;
         let n = self.node_mut(ino)?;
         n.mode = mode;
@@ -1791,6 +2064,7 @@ impl Vfs {
     pub fn du(&self, ino: Ino) -> Res<usize> {
         match &self.node(ino)?.kind {
             Kind::File(d) => Ok(d.len()),
+            Kind::Stored(len) => Ok(*len as usize),
             Kind::Symlink(t) => Ok(t.len()),
             Kind::Dir { entries, .. } => {
                 let mut sum = 0;
