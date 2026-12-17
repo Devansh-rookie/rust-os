@@ -327,7 +327,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             refuse(&mut outbox, msg, cap, badge);
             continue;
         };
-        let req = match Request::decode(msg) {
+        // long paths are in the session's buffer, if it has one yet
+        let window = links[slot].base.map(|base| ShmBuf { base });
+        let mut scratch = alloc::vec::Vec::new();
+        let window = window.as_ref().map(|w| w as &dyn Buf);
+        let req = match fsserver::decode_request(msg, window, &mut scratch) {
             Ok(r) => r,
             Err(_) => {
                 if cap >= 0 {

@@ -7,9 +7,11 @@ use perm::Cred;
 
 fn via_wire(r: Request) -> Request<'static> {
     let mut m = [0u8; MAX_MSG];
-    let n = r.encode(&mut m).unwrap();
+    let mut spill = [0u8; 2 * MAX_PATH];
+    let (n, s) = r.encode_with(&mut m, &mut spill).unwrap();
     let boxed: &'static [u8] = Box::leak(m[..n].to_vec().into_boxed_slice());
-    Request::decode(boxed).unwrap()
+    let spill: &'static [u8] = Box::leak(spill[..s].to_vec().into_boxed_slice());
+    Request::decode_with(boxed, spill).unwrap()
 }
 
 fn ids(groups: &[u32]) -> ([u32; MAX_GROUPS], u8) {
@@ -111,7 +113,7 @@ fn world() -> T {
 #[test]
 fn the_path_rows_of_the_traversal_table() {
     let mut t = world();
-    let long = "a/".repeat(60); // 120 bytes: the longest the wire carries
+    let long = "a/".repeat(2048); // 4096 bytes: the longest the wire carries
     assert_eq!(long.len(), MAX_PATH);
     for (path, want) in [
         ("../../etc/shadow", EACCES),
@@ -151,7 +153,7 @@ fn the_path_rows_of_the_traversal_table() {
         let r = t.open(APP, p, O_READ);
         assert!(r == EACCES || r == EINVAL, "{p}: {r}");
     }
-    // the 121-byte path and an embedded NUL never reach the server: the codec refuses them
+    // a 4097-byte path and an embedded NUL never reach the server: the codec refuses them
     let mut m = [0u8; MAX_MSG];
     let over = format!("{long}x");
     assert_eq!(

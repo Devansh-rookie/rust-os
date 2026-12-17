@@ -2,6 +2,7 @@
 //! through file requests (one outstanding at a time).
 use alloc::{format, string::String, vec::Vec};
 use deskproto::{FsRep, FsReq, MAX_PATH};
+use fsproto::wire::{EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR};
 
 /// Most entries one directory listing shows.
 pub const MAX_ENTRIES: usize = 200;
@@ -207,6 +208,10 @@ impl Files {
             return None;
         }
         let path = self.selected_path()?;
+        if path.len() > MAX_PATH {
+            self.status = "The path is too long".into();
+            return None;
+        }
         self.op = Op::Change { what: "delete" };
         self.status = format!("Deleting {path}...");
         Some(FsReq::Remove { path })
@@ -254,6 +259,12 @@ impl Files {
                     });
                     self.next_stat(target, names, done, cut)
                 }
+                // a link that leads nowhere, or a name that cannot be asked about, is still a
+                // name in the folder
+                FsRep::Err(ENOENT | ELOOP | EACCES | ENOTDIR | ENAMETOOLONG) => {
+                    done.push(unknown(&names[done.len()]));
+                    self.next_stat(target, names, done, cut)
+                }
                 FsRep::Err(e) => {
                     let name = names[done.len()].clone();
                     self.fail(&name, e)
@@ -279,17 +290,18 @@ impl Files {
         &mut self,
         target: String,
         names: Vec<String>,
-        done: Vec<Entry>,
+        mut done: Vec<Entry>,
         cut: bool,
     ) -> Option<FsReq> {
+        // a name too long for a request is listed without its type and size
+        while let Some(name) = names.get(done.len()) {
+            if join(&target, name).len() <= MAX_PATH {
+                break;
+            }
+            done.push(unknown(name));
+        }
         if done.len() < names.len() {
             let path = join(&target, &names[done.len()]);
-            if path.len() > MAX_PATH {
-                let name = names[done.len()].clone();
-                self.op = Op::Idle;
-                self.status = format!("{name}: the path is too long");
-                return None;
-            }
             self.op = Op::Stats {
                 target,
                 names,
@@ -326,7 +338,80 @@ impl Files {
     }
 }
 
+/// An entry nothing is known about but its name.
+fn unknown(name: &str) -> Entry {
+    Entry {
+        name: name.into(),
+        dir: false,
+        size: 0,
+    }
+}
+
 /// The error number shown when a reply does not answer the request.
 fn deskproto_protocol() -> i32 {
     fsproto::wire::EPROTO
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString;
+
+    fn name(f: &mut Files, n: &str) -> Option<FsReq> {
+        f.reply(FsRep::Entry(Some(n.to_string())))
+    }
+    fn stat(f: &mut Files) -> Option<FsReq> {
+        f.reply(FsRep::Stat {
+            size: 3,
+            dir: false,
+            mode: 0o644,
+        })
+    }
+
+    #[test]
+    fn a_name_too_long_to_ask_about_does_not_break_the_listing() {
+        let long = "n".repeat(255);
+        let mut f = Files::new("/home/alice");
+        f.refresh().unwrap();
+        name(&mut f, "a.txt").unwrap();
+        name(&mut f, &long).unwrap();
+        name(&mut f, "z.txt").unwrap();
+        // only the two names that fit a request are asked about
+        assert_eq!(
+            f.reply(FsRep::Entry(None)),
+            Some(FsReq::Stat {
+                path: "/home/alice/a.txt".into()
+            })
+        );
+        assert_eq!(
+            stat(&mut f),
+            Some(FsReq::Stat {
+                path: "/home/alice/z.txt".into()
+            })
+        );
+        assert_eq!(stat(&mut f), None);
+        let names: Vec<&str> = f.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a.txt", long.as_str(), "z.txt"]);
+        // neither opening nor deleting it sends a request the daemon could not decode
+        f.select(1);
+        assert_eq!(f.activate(), Act::Nothing);
+        assert!(f.status.contains("too long"));
+        assert_eq!(f.delete_selected(), None);
+        assert!(!f.busy());
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_does_not_break_the_listing() {
+        for e in [ENOENT, ELOOP] {
+            let mut f = Files::new("/home/alice");
+            f.refresh().unwrap();
+            name(&mut f, "dangling").unwrap();
+            name(&mut f, "z.txt").unwrap();
+            f.reply(FsRep::Entry(None)).unwrap();
+            assert!(f.reply(FsRep::Err(e)).is_some());
+            assert_eq!(stat(&mut f), None);
+            assert_eq!(f.entries.len(), 2);
+            assert!(!f.busy());
+        }
+    }
 }

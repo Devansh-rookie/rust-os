@@ -22,8 +22,11 @@ pub struct Fs {
 }
 
 fn wire(e: WireError) -> FsError {
-    let _ = e; // every local encoding failure is an invalid argument for the caller
-    FsError(E_ENCODE)
+    match e {
+        WireError::TooLong => FsError(ENAMETOOLONG),
+        // every other local encoding failure is an invalid argument for the caller
+        _ => FsError(E_ENCODE),
+    }
 }
 
 impl Fs {
@@ -117,14 +120,33 @@ impl Fs {
     }
 
     fn call_with(&self, req: Request, xfer: u64) -> Res<Reply> {
-        rpc(self.ep, self.reply, req, xfer)
+        let (r, cap) = self.call_cap(req, xfer)?;
+        if cap >= 0 {
+            cap_close(cap as u64); // only Delegate is answered with a capability
+        }
+        Ok(r)
+    }
+
+    /// One request of the session and its reply, with the capability that came with the reply
+    /// (-1 = none). Strings too long for the message are put into the shared buffer first.
+    fn call_cap(&self, req: Request, xfer: u64) -> Res<(Reply, i64)> {
+        let mut m = [0u8; MAX_MSG];
+        let mut spill = [0u8; 2 * MAX_PATH];
+        let (n, spilled) = req.encode_with(&mut m, &mut spill).map_err(wire)?;
+        if spilled > 0 {
+            if self.shm == NO_CAP {
+                return Err(FsError(EPROTO));
+            }
+            fill_buffer(&spill[..spilled]);
+        }
+        exchange(self.ep, self.reply, &m[..n], xfer)
     }
 
     /// Asks the service for a session of its own for a child process, with this session's identity.
     /// Returns (a send capability to give the child, its badge); the child attaches with
     /// [Fs::connect]. The badge is needed to [Fs::revoke] the session when the child is gone.
     pub fn delegate(&self) -> Res<(u64, u64)> {
-        let (r, cap) = rpc_cap(self.ep, self.reply, Request::Delegate, NO_CAP)?;
+        let (r, cap) = self.call_cap(Request::Delegate, NO_CAP)?;
         if cap < 0 {
             return Err(FsError(EPROTO)); // the service answered OK without the capability
         }
@@ -214,7 +236,35 @@ impl Fs {
         if r.status == END {
             return Ok(None);
         }
-        Ok(Some(Name::new(r.name())))
+        let Some(len) = r.buffered() else {
+            return Ok(Some(Name::new(r.name())));
+        };
+        if len <= INLINE_MAX || len > MAX_NAME {
+            return Err(FsError(EPROTO));
+        }
+        let mut name = Name {
+            buf: [0u8; MAX_NAME],
+            len,
+        };
+        take_buffer(&mut name.buf[..len]);
+        check_string(&name.buf[..len])?;
+        Ok(Some(name))
+    }
+}
+
+/// Copies the answer to the last request out of the buffer shared with the file service.
+fn take_buffer(out: &mut [u8]) {
+    assert!(out.len() <= BUF_SIZE);
+    // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect, out fits
+    // it, and the server is idle until the next request.
+    unsafe { core::ptr::copy_nonoverlapping(shm_slice(), out.as_mut_ptr(), out.len()) };
+}
+
+/// A string the service answered with: anything but UTF-8 without NUL is a protocol error.
+fn check_string(b: &[u8]) -> Res<&str> {
+    match core::str::from_utf8(b) {
+        Ok(s) if !b.contains(&0) => Ok(s),
+        _ => Err(FsError(EPROTO)),
     }
 }
 
@@ -267,13 +317,13 @@ impl fsproto::sysfs::SystemFs for Fs {
 /// A directory entry name (fixed capacity, no allocation).
 #[derive(Clone, Copy)]
 pub struct Name {
-    buf: [u8; MAX_PATH],
+    buf: [u8; MAX_NAME],
     len: usize,
 }
 
 impl Name {
     fn new(s: &str) -> Name {
-        let mut buf = [0u8; MAX_PATH];
+        let mut buf = [0u8; MAX_NAME];
         buf[..s.len()].copy_from_slice(s.as_bytes());
         Name { buf, len: s.len() }
     }
@@ -327,9 +377,7 @@ impl File<'_> {
             if n > want {
                 return Err(FsError(EPROTO));
             }
-            // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect and
-            // n <= want <= BUF_SIZE; the server is idle until the next request.
-            unsafe { core::ptr::copy_nonoverlapping(shm_slice(), buf[done..].as_mut_ptr(), n) };
+            take_buffer(&mut buf[done..done + n]);
             done += n;
             if n < want {
                 break; // end of file
@@ -494,10 +542,15 @@ fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
 }
 
 /// Like [rpc], also returning the handle of the capability that came with the reply (-1 = none).
+/// For requests without a buffer: a string too long for a message is ENAMETOOLONG.
 fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
     let mut m = [0u8; MAX_MSG];
     let n = req.encode(&mut m).map_err(wire)?;
-    let s = send_timeout(ep, &m[..n], xfer, CALL_TIMEOUT_MS);
+    exchange(ep, reply, &m[..n], xfer)
+}
+
+fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
+    let s = send_timeout(ep, m, xfer, CALL_TIMEOUT_MS);
     if s < 0 {
         return Err(FsError(s as i32));
     }

@@ -1,16 +1,31 @@
 //! Message encoding. Every decoder is strict: unknown opcodes, truncated or trailing bytes, over-long
 //! or non-UTF-8 strings and strings containing NUL are errors, never panics or silent repairs.
+//!
+//! A message is at most [MAX_MSG] bytes, so a string of more than [INLINE_MAX] bytes does not
+//! travel in it: the message says how long it is and the bytes are at the start of the session's
+//! shared transfer buffer. In a request the long strings follow each other there in the order of
+//! their fields ([Request::encode_with], [Request::spilled], [Request::decode_with]); a reply that
+//! answers with a long string says so with [Reply::buffered].
 
 pub const MAX_MSG: usize = 256;
 /// How long a client waits for the service to take its request, and then for the answer. The
 /// service must not take a client for dead before this has passed.
 pub const CALL_TIMEOUT_MS: u64 = 2000;
-/// Longest path or name. Two of them (rename) plus framing must fit in one message.
-pub const MAX_PATH: usize = 120;
-const _: () = assert!(2 * (1 + MAX_PATH) < MAX_MSG);
+/// Longest path, and longest target of a symbolic link, in bytes.
+pub const MAX_PATH: usize = 4096;
+/// Longest name of one directory entry, in bytes.
+pub const MAX_NAME: usize = 255;
+/// Longest string that travels inside a message. Two of them (rename) plus framing must fit.
+pub const INLINE_MAX: usize = 120;
+const _: () = assert!(2 * (1 + INLINE_MAX) < MAX_MSG);
+/// In place of a string's length byte: the length follows as a u16, the bytes are in the buffer.
+const LONG: u8 = 0xff;
+const _: () = assert!(INLINE_MAX < LONG as usize);
 /// Pages of the per-client shared-memory transfer buffer.
 pub const BUF_PAGES: usize = 4;
 pub const BUF_SIZE: usize = BUF_PAGES * 4096;
+// the two longest strings of one request fit the buffer
+const _: () = assert!(2 * MAX_PATH <= BUF_SIZE);
 
 pub const O_READ: u32 = 1;
 pub const O_WRITE: u32 = 2;
@@ -287,12 +302,15 @@ const OP_REPLACE_FROM: u8 = 26;
 const OP_REPLACE_FROM_IF: u8 = 27;
 const OP_IDENT: u8 = 28;
 const OP_FIDENT: u8 = 29;
-// the largest request: two paths and the identity
-const _: () = assert!(1 + 8 + 4 + 2 * (1 + MAX_PATH) <= MAX_MSG);
+// the largest request: two inline paths and the identity
+const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
 struct Out<'b> {
     buf: &'b mut [u8],
     n: usize,
+    /// Where strings too long for the message go, and how much of it is used.
+    spill: Option<&'b mut [u8]>,
+    spilled: usize,
 }
 
 impl Out<'_> {
@@ -307,8 +325,21 @@ impl Out<'_> {
     }
     fn str(&mut self, s: &str) -> Result<(), WireError> {
         check_str(s)?;
-        self.put(&[s.len() as u8])?;
-        self.put(s.as_bytes())
+        if s.len() <= INLINE_MAX {
+            self.put(&[s.len() as u8])?;
+            return self.put(s.as_bytes());
+        }
+        let Some(spill) = self.spill.as_deref_mut() else {
+            return Err(WireError::TooLong);
+        };
+        let end = self.spilled + s.len();
+        spill
+            .get_mut(self.spilled..end)
+            .ok_or(WireError::NoSpace)?
+            .copy_from_slice(s.as_bytes());
+        self.spilled = end;
+        self.put(&[LONG])?;
+        self.put(&(s.len() as u16).to_le_bytes())
     }
 }
 
@@ -322,9 +353,20 @@ fn check_str(s: &str) -> Result<(), WireError> {
     Ok(())
 }
 
+/// What a decoder has for the strings that are not in the message.
+enum Spill<'a> {
+    /// Nothing: such a string is an error.
+    None,
+    /// Nothing yet: their lengths are added up, and each reads as empty.
+    Count(usize),
+    /// Their bytes, and how many have been used.
+    Data(&'a [u8], usize),
+}
+
 struct In<'a> {
     buf: &'a [u8],
     n: usize,
+    spill: Spill<'a>,
 }
 
 impl<'a> In<'a> {
@@ -348,11 +390,35 @@ impl<'a> In<'a> {
         Ok(u64::from_le_bytes(a))
     }
     fn str(&mut self) -> Result<&'a str, WireError> {
-        let len = self.u8()? as usize;
-        if len > MAX_PATH {
-            return Err(WireError::TooLong);
-        }
-        let s = core::str::from_utf8(self.take(len)?).map_err(|_| WireError::BadString)?;
+        let first = self.u8()?;
+        let bytes = if first == LONG {
+            let b = self.take(2)?;
+            let len = u16::from_le_bytes([b[0], b[1]]) as usize;
+            // one spelling per string: a short one is never sent the long way
+            if len <= INLINE_MAX || len > MAX_PATH {
+                return Err(WireError::TooLong);
+            }
+            match &mut self.spill {
+                Spill::None => return Err(WireError::TooLong),
+                Spill::Count(total) => {
+                    *total += len;
+                    return Ok("");
+                }
+                Spill::Data(data, used) => {
+                    let end = *used + len;
+                    let s = data.get(*used..end).ok_or(WireError::Truncated)?;
+                    *used = end;
+                    s
+                }
+            }
+        } else {
+            let len = first as usize;
+            if len > INLINE_MAX {
+                return Err(WireError::TooLong);
+            }
+            self.take(len)?
+        };
+        let s = core::str::from_utf8(bytes).map_err(|_| WireError::BadString)?;
         check_str(s)?;
         Ok(s)
     }
@@ -403,9 +469,38 @@ fn take_identity(i: &mut In<'_>) -> Result<Identity, WireError> {
 }
 
 impl<'a> Request<'a> {
-    /// Encodes into out; returns the message length.
+    /// Encodes into out; returns the message length. A string of more than [INLINE_MAX] bytes is
+    /// TooLong here: it needs [Request::encode_with].
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
-        let mut o = Out { buf: out, n: 0 };
+        let mut o = Out {
+            buf: out,
+            n: 0,
+            spill: None,
+            spilled: 0,
+        };
+        self.put(&mut o)?;
+        Ok(o.n)
+    }
+
+    /// Encodes into out, with the strings that do not fit a message written to `spill`, which is
+    /// what the sender puts at the start of the shared buffer. Returns the message length and how
+    /// many bytes of `spill` were written.
+    pub fn encode_with(
+        &self,
+        out: &mut [u8],
+        spill: &mut [u8],
+    ) -> Result<(usize, usize), WireError> {
+        let mut o = Out {
+            buf: out,
+            n: 0,
+            spill: Some(spill),
+            spilled: 0,
+        };
+        self.put(&mut o)?;
+        Ok((o.n, o.spilled))
+    }
+
+    fn put(&self, o: &mut Out<'_>) -> Result<(), WireError> {
         match *self {
             Request::AttachReply => o.put(&[OP_ATTACH_REPLY])?,
             Request::AttachShm { pages } => {
@@ -533,7 +628,7 @@ impl<'a> Request<'a> {
                 ngroups,
             } => {
                 o.put(&[OP_BIND])?;
-                put_identity(&mut o, badge, uid, gid, &groups, ngroups)?;
+                put_identity(o, badge, uid, gid, &groups, ngroups)?;
             }
             Request::BindConfined {
                 badge,
@@ -544,7 +639,7 @@ impl<'a> Request<'a> {
                 root,
             } => {
                 o.put(&[OP_BIND_CONFINED])?;
-                put_identity(&mut o, badge, uid, gid, &groups, ngroups)?;
+                put_identity(o, badge, uid, gid, &groups, ngroups)?;
                 o.str(root)?;
             }
             Request::Unbind { badge } => {
@@ -557,11 +652,48 @@ impl<'a> Request<'a> {
                 o.put(&badge.to_le_bytes())?;
             }
         }
-        Ok(o.n)
+        Ok(())
     }
 
     pub fn decode(buf: &'a [u8]) -> Result<Request<'a>, WireError> {
-        let mut i = In { buf, n: 0 };
+        Self::decode_from(&mut In {
+            buf,
+            n: 0,
+            spill: Spill::None,
+        })
+    }
+
+    /// How many bytes of the shared buffer belong to the request in `buf`: the lengths of its
+    /// strings that are not in the message. Everything else about the message is checked too.
+    pub fn spilled(buf: &[u8]) -> Result<usize, WireError> {
+        let mut i = In {
+            buf,
+            n: 0,
+            spill: Spill::Count(0),
+        };
+        Request::decode_from(&mut i)?;
+        match i.spill {
+            Spill::Count(n) => Ok(n),
+            _ => Ok(0),
+        }
+    }
+
+    /// Decodes a message together with the bytes [Request::spilled] asked for, which must be the
+    /// receiver's own copy: they are validated here and must not change afterwards.
+    pub fn decode_with(buf: &'a [u8], spill: &'a [u8]) -> Result<Request<'a>, WireError> {
+        let mut i = In {
+            buf,
+            n: 0,
+            spill: Spill::Data(spill, 0),
+        };
+        let req = Request::decode_from(&mut i)?;
+        match i.spill {
+            Spill::Data(data, used) if used != data.len() => Err(WireError::Trailing),
+            _ => Ok(req),
+        }
+    }
+
+    fn decode_from(i: &mut In<'a>) -> Result<Request<'a>, WireError> {
         let r = match i.u8()? {
             OP_ATTACH_REPLY => Request::AttachReply,
             OP_ATTACH_SHM => Request::AttachShm { pages: i.u32()? },
@@ -647,7 +779,7 @@ impl<'a> Request<'a> {
             OP_WHOAMI => Request::Whoami,
             OP_OWNER => Request::Owner { path: i.str()? },
             OP_BIND => {
-                let (badge, uid, gid, groups, ngroups) = take_identity(&mut i)?;
+                let (badge, uid, gid, groups, ngroups) = take_identity(i)?;
                 Request::Bind {
                     badge,
                     uid,
@@ -657,7 +789,7 @@ impl<'a> Request<'a> {
                 }
             }
             OP_BIND_CONFINED => {
-                let (badge, uid, gid, groups, ngroups) = take_identity(&mut i)?;
+                let (badge, uid, gid, groups, ngroups) = take_identity(i)?;
                 Request::BindConfined {
                     badge,
                     uid,
@@ -684,11 +816,15 @@ pub struct Reply {
     pub status: i32,
     pub a: u64,
     pub b: u64,
-    tail: [u8; MAX_PATH],
+    pub c: u64,
+    tail: [u8; INLINE_MAX],
     tail_len: u8,
 }
 
-pub const REPLY_HEADER: usize = 4 + 8 + 8 + 1;
+pub const REPLY_HEADER: usize = 4 + 8 + 8 + 8 + 1;
+/// In `b` of a reply that answers with a string (ReadDir, Readlink): the string is at the start of
+/// the shared buffer, `a` bytes of it.
+const IN_BUFFER: u64 = 1;
 
 impl Reply {
     pub const fn new(status: i32, a: u64, b: u64) -> Reply {
@@ -696,15 +832,29 @@ impl Reply {
             status,
             a,
             b,
-            tail: [0; MAX_PATH],
+            c: 0,
+            tail: [0; INLINE_MAX],
             tail_len: 0,
         }
     }
     pub const fn err(status: i32) -> Reply {
         Reply::new(status, 0, 0)
     }
+    /// The answer to a request for a string of more than [INLINE_MAX] bytes, which the service has
+    /// put at the start of the shared buffer.
+    pub const fn in_buffer(len: usize) -> Reply {
+        Reply::new(OK, len as u64, IN_BUFFER)
+    }
+    /// For a reply to a request for a string: how many bytes of it are in the shared buffer, or
+    /// None when the string is [Reply::name].
+    pub fn buffered(&self) -> Option<usize> {
+        (self.status == OK && self.b == IN_BUFFER).then_some(self.a as usize)
+    }
     pub fn with_name(mut self, name: &str) -> Result<Reply, WireError> {
         check_str(name)?;
+        if name.len() > INLINE_MAX {
+            return Err(WireError::TooLong);
+        }
         self.tail[..name.len()].copy_from_slice(name.as_bytes());
         self.tail_len = name.len() as u8;
         Ok(self)
@@ -714,21 +864,32 @@ impl Reply {
         core::str::from_utf8(&self.tail[..self.tail_len as usize]).unwrap_or("")
     }
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
-        let mut o = Out { buf: out, n: 0 };
+        let mut o = Out {
+            buf: out,
+            n: 0,
+            spill: None,
+            spilled: 0,
+        };
         o.put(&self.status.to_le_bytes())?;
         o.put(&self.a.to_le_bytes())?;
         o.put(&self.b.to_le_bytes())?;
+        o.put(&self.c.to_le_bytes())?;
         o.put(&[self.tail_len])?;
         o.put(&self.tail[..self.tail_len as usize])?;
         Ok(o.n)
     }
     pub fn decode(buf: &[u8]) -> Result<Reply, WireError> {
-        let mut i = In { buf, n: 0 };
+        let mut i = In {
+            buf,
+            n: 0,
+            spill: Spill::None,
+        };
         let status = i.u32()? as i32;
         let (a, b) = (i.u64()?, i.u64()?);
-        let r = Reply::new(status, a, b);
+        let mut r = Reply::new(status, a, b);
+        r.c = i.u64()?;
         let len = i.u8()? as usize;
-        if len > MAX_PATH {
+        if len > INLINE_MAX {
             return Err(WireError::TooLong);
         }
         let name = core::str::from_utf8(i.take(len)?).map_err(|_| WireError::BadString)?;
@@ -950,7 +1111,7 @@ mod tests {
             Request::Stat { path: "a\0b" }.encode(&mut b).err(),
             Some(WireError::BadString)
         );
-        let max = "y".repeat(MAX_PATH);
+        let max = "y".repeat(INLINE_MAX);
         let n = Request::Rename {
             from: &max,
             to: &max,
@@ -969,6 +1130,100 @@ mod tests {
         );
         assert_eq!(
             Request::decode(&[OP_STAT, 121]).err(),
+            Some(WireError::TooLong)
+        );
+    }
+
+    #[test]
+    fn long_strings_travel_beside_the_message() {
+        let from = "/".to_owned() + &"a".repeat(MAX_PATH - 1);
+        let to = "/".to_owned() + &"b".repeat(INLINE_MAX);
+        for req in [
+            Request::Rename {
+                from: &from,
+                to: &to,
+            },
+            Request::Rename {
+                from: "/short",
+                to: &to,
+            },
+            Request::Stat { path: &from },
+            Request::ReadDir {
+                path: &to,
+                index: 7,
+            },
+        ] {
+            let mut m = [0u8; MAX_MSG];
+            let mut spill = [0u8; 2 * MAX_PATH];
+            assert_eq!(req.encode(&mut m).err(), Some(WireError::TooLong));
+            let (n, s) = req.encode_with(&mut m, &mut spill).unwrap();
+            assert!(n < 32 && s > INLINE_MAX);
+            assert_eq!(Request::spilled(&m[..n]), Ok(s));
+            assert_eq!(Request::decode_with(&m[..n], &spill[..s]).unwrap(), req);
+            // without the buffer, with too little of it and with too much
+            assert!(Request::decode(&m[..n]).is_err());
+            assert!(Request::decode_with(&m[..n], &spill[..s - 1]).is_err());
+            assert_eq!(
+                Request::decode_with(&m[..n], &spill[..s + 1]).err(),
+                Some(WireError::Trailing)
+            );
+        }
+    }
+
+    #[test]
+    fn long_strings_are_validated() {
+        let ok = "/".to_owned() + &"a".repeat(INLINE_MAX);
+        let mut m = [0u8; MAX_MSG];
+        let mut spill = [0u8; 2 * MAX_PATH];
+        let (n, s) = Request::Stat { path: &ok }
+            .encode_with(&mut m, &mut spill)
+            .unwrap();
+        let mut bad = spill;
+        bad[5] = 0;
+        assert_eq!(
+            Request::decode_with(&m[..n], &bad[..s]).err(),
+            Some(WireError::BadString)
+        );
+        bad[5] = 0xff;
+        assert_eq!(
+            Request::decode_with(&m[..n], &bad[..s]).err(),
+            Some(WireError::BadString)
+        );
+        // a length that belongs inline, and one over the limit
+        for len in [0u16, INLINE_MAX as u16, MAX_PATH as u16 + 1, u16::MAX] {
+            let l = len.to_le_bytes();
+            assert_eq!(
+                Request::spilled(&[OP_STAT, LONG, l[0], l[1]]).err(),
+                Some(WireError::TooLong)
+            );
+        }
+        let l = (MAX_PATH as u16).to_le_bytes();
+        assert_eq!(Request::spilled(&[OP_STAT, LONG, l[0], l[1]]), Ok(MAX_PATH));
+        // room for the string is the caller's business, and not having it is an error
+        assert_eq!(
+            Request::Stat { path: &ok }
+                .encode_with(&mut m, &mut spill[..10])
+                .err(),
+            Some(WireError::NoSpace)
+        );
+        // nothing spilled when everything fits
+        let n = Request::Stat { path: "/a" }.encode(&mut m).unwrap();
+        assert_eq!(Request::spilled(&m[..n]), Ok(0));
+    }
+
+    #[test]
+    fn replies_say_when_their_string_is_in_the_buffer() {
+        let mut b = [0u8; MAX_MSG];
+        let n = Reply::in_buffer(MAX_NAME).encode(&mut b).unwrap();
+        assert_eq!(Reply::decode(&b[..n]).unwrap().buffered(), Some(MAX_NAME));
+        assert_eq!(
+            Reply::new(OK, 0, 0).with_name("a").unwrap().buffered(),
+            None
+        );
+        assert_eq!(Reply::err(ENOENT).buffered(), None);
+        let long = "n".repeat(INLINE_MAX + 1);
+        assert_eq!(
+            Reply::new(OK, 0, 0).with_name(&long).err(),
             Some(WireError::TooLong)
         );
     }

@@ -269,7 +269,7 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
         return None;
     }
     let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES];
     if let Err(e) = spawnargs::encode(&refs, &mut blob) {
         let why = match e {
             spawnargs::ArgsError::TooMany => {
@@ -329,7 +329,7 @@ fn spawn_file<P: Procs>(
     argv.push(path.clone());
     argv.extend_from_slice(prog_args);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(&refs, &mut blob)
         .map_err(|_| String::from("arguments too long (the path counts as one)"))?;
     if spawnargs::parse(&blob[..n])

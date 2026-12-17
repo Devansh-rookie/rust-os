@@ -10,8 +10,9 @@
 
 /// Most arguments one process can be started with.
 pub const MAX_ARGS: usize = 32;
-/// Most bytes of the blob, counting every terminating NUL.
-pub const MAX_BYTES: usize = 1024;
+/// Most bytes of the blob, counting every terminating NUL. Room for a utility's working directory,
+/// two operands and a redirect, each a path of the longest kind the file service takes.
+pub const MAX_BYTES: usize = 24 * 1024;
 
 /// Largest program file the kernel starts from a caller's memory (and so the largest the shell
 /// `run`s from the filesystem).

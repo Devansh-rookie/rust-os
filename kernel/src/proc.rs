@@ -458,7 +458,7 @@ fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
 /// Starts an embedded ELF program with arguments.
 pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
     let data = find_program(which).ok_or(SpawnError::UnknownProgram)?;
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
     spawn_elf(
         which,

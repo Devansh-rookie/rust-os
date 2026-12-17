@@ -53,6 +53,25 @@ impl Buf for vec::Vec<u8> {
     }
 }
 
+/// Decodes a session's message. Strings too long for a message are at the start of the session's
+/// buffer (see [fsproto::wire]): they are copied into `scratch` once and validated there, because
+/// the client can change the buffer at any time. An error is the status to answer with: EPROTO
+/// for a message that does not decode, also one that refers to a buffer the session does not have.
+pub fn decode_request<'a>(
+    msg: &'a [u8],
+    buf: Option<&dyn Buf>,
+    scratch: &'a mut vec::Vec<u8>,
+) -> Result<Request<'a>, i32> {
+    let n = Request::spilled(msg).map_err(|_| EPROTO)?;
+    scratch.clear();
+    if n > 0 {
+        let buf = buf.filter(|b| n <= b.len()).ok_or(EPROTO)?;
+        scratch.resize(n, 0);
+        buf.copy_out(0, scratch);
+    }
+    Request::decode_with(msg, scratch).map_err(|_| EPROTO)
+}
+
 #[derive(Clone, Copy)]
 struct Handle {
     ino: Ino,
@@ -121,6 +140,20 @@ fn status(e: Errno) -> i32 {
 
 fn fail(e: Errno) -> Reply {
     Reply::err(status(e))
+}
+
+/// A reply that answers with a string: in the reply itself, or in the buffer when it does not fit.
+fn string_reply(s: &str, buf: &mut dyn Buf) -> Result<Reply, Reply> {
+    if s.len() <= INLINE_MAX {
+        return Reply::new(OK, 0, 0)
+            .with_name(s)
+            .map_err(|_| Reply::err(EINVAL));
+    }
+    if s.len() > buf.len() {
+        return Err(Reply::err(ENAMETOOLONG));
+    }
+    buf.copy_in(0, s.as_bytes());
+    Ok(Reply::in_buffer(s.len()))
 }
 
 /// Paths must be absolute: the server has no working directory (clients keep their own).
@@ -804,14 +837,20 @@ impl Server {
                     .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
-                self.read_dir(slot, ino, index)
+                self.read_dir(slot, ino, index, buf)
             }
         }
     }
 
     /// The index-th name in directory `dir`: found from the session's previous answer when this
     /// is the next index and no entry has changed since, by counting otherwise.
-    fn read_dir(&mut self, slot: usize, dir: Ino, index: u32) -> Result<Reply, Reply> {
+    fn read_dir(
+        &mut self,
+        slot: usize,
+        dir: Ino,
+        index: u32,
+        buf: &mut dyn Buf,
+    ) -> Result<Reply, Reply> {
         let name_changes = self.vfs.name_changes();
         let Some(s) = self.sessions[slot].as_mut() else {
             return Err(Reply::err(EPROTO));
@@ -839,9 +878,7 @@ impl Server {
             name: String::from(name),
             name_changes,
         });
-        Reply::new(OK, 0, 0)
-            .with_name(name)
-            .map_err(|_| Reply::err(ENAMETOOLONG))
+        string_reply(name, buf)
     }
 
     /// Refuses (ENAMETOOLONG) moving a directory to where something below it would have a path

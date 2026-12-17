@@ -299,6 +299,10 @@ for l in \
   "home" "test.sh" "sh: every utility ran" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
+# 255-byte names and a path of 15 of them, through sh, the utilities and vfsd
+for l in "found at the end of a 3842-byte path" "h" "$(printf '%0255d' 0 | tr 0 n)" "3841" "long-paths-status=0"; do
+  sh_line "$l"
+done
 sh_line 'sh: $HOME: variable is not set'
 sh_line "err-status=1"
 sh_line "cat: /nonexistent2: no such file or directory"

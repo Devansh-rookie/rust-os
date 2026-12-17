@@ -332,7 +332,7 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 
 | Attempt | Expected |
 |---|---|
-| Path traversal: `../../etc/shadow`, `/etc/shadow`, `a/../../x`, 121-byte path, embedded NUL, empty, `.`/`..` only | `EINVAL` for any absolute path, `EACCES` for `..` above the root (never clamped); nothing opened |
+| Path traversal: `../../etc/shadow`, `/etc/shadow`, `a/../../x`, 4097-byte path, embedded NUL, empty, `.`/`..` only | `EINVAL` for any absolute path, `EACCES` for `..` above the root (never clamped); nothing opened |
 | Symlink in the private dir to `/etc/shadow` (absolute) and to `../..` (relative) | `EACCES` for both; never resolves outside the root |
 | Symlink loop; hard link to a file outside the root | `ELOOP`; `EPERM` |
 | `chmod`/`chown` own file to another uid or 4777 | refused |

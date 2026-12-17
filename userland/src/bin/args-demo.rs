@@ -79,8 +79,8 @@ pub extern "C" fn _start() -> ! {
         EINVAL,
     );
     expect(
-        "1025 bytes",
-        spawn_blob("argcheck", NO_CAP, 0, &[0u8; 1025]),
+        "one byte over the limit",
+        spawn_blob("argcheck", NO_CAP, 0, &[0u8; spawnargs::MAX_BYTES + 1]),
         E2BIG,
     );
     expect(

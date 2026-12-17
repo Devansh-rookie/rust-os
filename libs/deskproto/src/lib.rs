@@ -904,6 +904,17 @@ mod tests {
     use super::*;
     use alloc::{string::ToString, vec};
 
+    #[test]
+    fn the_longest_file_name_fits_a_listing_reply() {
+        let m = FromDeskd::Fs {
+            id: 1,
+            rep: FsRep::Entry(Some("n".repeat(fsproto::wire::MAX_NAME))),
+        };
+        let mut f = Framer::new();
+        f.push(&m.encode().unwrap());
+        assert_eq!(f.pop::<FromDeskd>(), Ok(Some(m)));
+    }
+
     fn to_all() -> Vec<ToDeskd> {
         let p = || "/home/alice/a.txt".to_string();
         vec![

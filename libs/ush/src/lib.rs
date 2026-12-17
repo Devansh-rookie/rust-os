@@ -745,7 +745,7 @@ impl Shell {
 
 /// Longest variable name, longest value, and most variables.
 pub const VAR_NAME_MAX: usize = 32;
-pub const VAR_VALUE_MAX: usize = 256;
+pub const VAR_VALUE_MAX: usize = fsproto::wire::MAX_PATH; // a variable can hold any path
 pub const VARS_MAX: usize = 64;
 
 fn valid_var_name(s: &str) -> bool {

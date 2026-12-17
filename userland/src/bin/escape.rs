@@ -134,11 +134,11 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     refused(fs.mkdir("../evil"), EACCES, 18, "mkdir above the root");
     // paths no program can spell on the wire
     denied(fs.open("", O_READ), 19, "empty path");
-    let long = [b'x'; 121];
+    let long = [b'x'; 4097];
     denied(
         fs.open(core::str::from_utf8(&long).unwrap_or(""), O_READ),
         20,
-        "121-byte path",
+        "4097-byte path",
     );
     denied(fs.open("no\0pe", O_READ), 21, "embedded NUL");
     // still inside after all that, and still working

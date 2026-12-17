@@ -281,6 +281,20 @@ struct T {
 }
 
 impl T {
+    /// Creates nested directories whose path is exactly `len` bytes, and returns that path.
+    fn dir_of_len(&mut self, len: usize) -> String {
+        let mut p = String::new();
+        loop {
+            let left = len - p.len();
+            let name = if left > 250 { 200 } else { left - 1 };
+            p += "/";
+            p += &"a".repeat(name);
+            self.sys.mkdir(&p).unwrap();
+            if p.len() == len {
+                return p;
+            }
+        }
+    }
     fn new() -> T {
         T {
             sys: TestSys::new(),
@@ -528,7 +542,7 @@ fn variable_assignments_are_strict() {
     t.fails("\"X\"=1", 127, "command not found");
     // limits are errors, not truncation
     let long = "v".repeat(ush::VAR_VALUE_MAX + 1);
-    t.fails(&format!("V={long}"), 2, "longer than 256 bytes");
+    t.fails(&format!("V={long}"), 2, "longer than 4096 bytes");
     t.out(&format!("V={}", "v".repeat(ush::VAR_VALUE_MAX)));
     let name = "n".repeat(ush::VAR_NAME_MAX + 1);
     t.fails(&format!("{name}=1"), 127, "command not found");
@@ -901,10 +915,17 @@ fn mkdir_rmdir_touch_stat() {
     assert!(s.contains("/t: file, 5 bytes, mode 644, 1 links"), "{s}");
     assert!(s.contains("/a: directory"), "{s}");
     t.fails("stat /nope", 1, "no such file");
-    // path limits
-    let long = format!("/{}", "n".repeat(MAX_PATH - 1));
+    // path and name limits
+    let long = format!("{}/n", t.dir_of_len(MAX_PATH - 2));
+    assert_eq!(long.len(), MAX_PATH);
     t.out(&format!("touch {long}"));
     t.fails(&format!("touch {long}x"), 1, "file name too long");
+    t.out(&format!("touch /{}", "n".repeat(MAX_NAME)));
+    t.fails(
+        &format!("touch /{}", "n".repeat(MAX_NAME + 1)),
+        1,
+        "file name too long",
+    );
 }
 
 #[test]
@@ -1007,7 +1028,8 @@ fn run_starts_an_executable_file() {
         "larger than the 1048576-byte limit for programs",
     );
     let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
-    t.fails(&long, 2, "file name too long");
+    // the kernel names the process after the path, and takes less than the file service does
+    t.fails(&long, 2, "a program's path can have at most 128 bytes");
     t.fails("run '/bin/a\u{1}b'", 2, "no control characters");
     t.sys.ident = None;
     t.fails("run /bin/prog", 2, "permission denied");
@@ -1057,12 +1079,12 @@ fn processes() {
         2,
         "too many arguments (at most 32)",
     );
-    let long = "y".repeat(1024);
+    let long = "y".repeat(spawnargs::MAX_BYTES);
     t.fails(&format!("run hello {long}"), 2, "arguments too long");
     assert_eq!(
-        t.run(&format!("run hello {}", "y".repeat(1023))).0,
+        t.run(&format!("run hello {}", &long[1..])).0,
         0,
-        "1023 bytes plus the terminator fit"
+        "the longest argument plus its terminator fits"
     );
     assert_eq!(
         t.run(&format!("run hello {}", vec!["x"; 32].join(" "))).0,
@@ -1416,9 +1438,7 @@ fn cp_over_a_protected_file_is_refused_cleanly() {
 fn cp_over_a_file_whose_path_is_as_long_as_a_path_can_be() {
     for name in ["x", "name.txt"] {
         let mut t = T::new();
-        let mut dir = String::from("/");
-        dir += &"a".repeat(MAX_PATH - 2 - name.len());
-        t.sys.mkdir(&dir).unwrap();
+        let dir = t.dir_of_len(MAX_PATH - 1 - name.len());
         let dst = format!("{dir}/{name}");
         assert_eq!(dst.len(), MAX_PATH);
         t.put("/src", b"new");

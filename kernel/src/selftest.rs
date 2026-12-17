@@ -336,7 +336,7 @@ fn kill_race_selftest() {
     let cases: [(&str, &[&str]); 2] = [("blocker-recv", &[]), ("sandbox-probe", &["nap"])];
     for (program, args) in cases {
         let image = proc::find_program(program).expect("embedded test program");
-        let mut blob = [0u8; spawnargs::MAX_BYTES];
+        let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
         let n = spawnargs::encode(args, &mut blob).expect("test arguments");
         sched::KILL_BEFORE_WAIT.store(true, Relaxed);
         let id = proc::spawn_elf(
@@ -415,7 +415,7 @@ fn confinement_selftest() {
     settle();
     let (read, write) = pipe::create().expect("pipe");
     let image = proc::find_program("sandbox-probe").expect("embedded test program");
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
     let cap = ipc::Cap {
         obj: ipc::Obj::Pipe(write),
@@ -483,7 +483,7 @@ fn exec_selftest() {
     );
     let (read, write) = pipe::create().expect("pipe");
     let image = proc::find_program("exec-probe").expect("embedded test program");
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
     let cap = ipc::Cap {
         obj: ipc::Obj::Pipe(write),
