@@ -90,11 +90,13 @@ pub enum FsReq {
     /// Makes the finished temporary file created as `from` what `to` names, in one step, and answers with
     /// [FsRep::Saved]. With `over`, the document was loaded from or saved as that file: the file
     /// takes the contents and keeps its owner, group and mode, and nothing happens (ESTALE) if
-    /// `to` names another file by now. Without `over` anything at `to` is EEXIST.
+    /// `to` names another file by now. Without `over` anything at `to` is EEXIST. A file that the
+    /// commit makes is readable by others unless `private`.
     Commit {
         from: String,
         to: String,
         over: Option<Ident>,
+        private: bool,
     },
     /// Reads a document to edit, answered with [FsRep::Loaded]. A load starts at offset 0, which
     /// opens the file; the chunks after it come from that same open file, whatever the path names
@@ -401,7 +403,12 @@ impl FsReq {
                 w.u8(7);
                 w.str(path);
             }
-            FsReq::Commit { from, to, over } => {
+            FsReq::Commit {
+                from,
+                to,
+                over,
+                private,
+            } => {
                 w.u8(8);
                 w.str(from);
                 w.str(to);
@@ -409,6 +416,7 @@ impl FsReq {
                 if let Some(id) = over {
                     w.ident(*id);
                 }
+                w.u8(*private as u8);
             }
             FsReq::Load { path, offset, len } => {
                 w.u8(9);
@@ -470,6 +478,11 @@ impl FsReq {
                 over: match r.u8()? {
                     0 => None,
                     1 => Some(r.ident()?),
+                    _ => return Err(ProtoError::Malformed),
+                },
+                private: match r.u8()? {
+                    0 => false,
+                    1 => true,
                     _ => return Err(ProtoError::Malformed),
                 },
             },
@@ -962,6 +975,7 @@ mod tests {
                         ino: u64::MAX,
                         uid: 1000,
                     }),
+                    private: true,
                 },
             },
             ToDeskd::Fs {
@@ -970,6 +984,7 @@ mod tests {
                     from: "/".repeat(MAX_PATH),
                     to: "/".repeat(MAX_PATH),
                     over: None,
+                    private: false,
                 },
             },
             ToDeskd::Fs {

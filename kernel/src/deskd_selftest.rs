@@ -330,6 +330,7 @@ fn editor_saves(link: &mut deskd::Link) {
         from: p(temp),
         to: p(to),
         over,
+        private: false,
     };
     let stat = |path: &str| FsReq::Stat { path: p(path) };
     assert_eq!(ask(link, create()), FsRep::Done);

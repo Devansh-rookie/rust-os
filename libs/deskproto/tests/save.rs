@@ -216,6 +216,10 @@ impl Desk {
     /// What the Editor does for a save: the reply to the commit, or to the step that failed. A save
     /// that fails after its temporary file was created removes it.
     fn save(&mut self, to: &str, text: &str, replace: bool) -> FsRep {
+        self.save_as(to, text, replace, false)
+    }
+
+    fn save_as(&mut self, to: &str, text: &str, replace: bool, private: bool) -> FsRep {
         let dir = &to[..to.rfind('/').unwrap()];
         let temp = format!("{dir}/.save~00");
         let path = || temp.clone();
@@ -238,6 +242,7 @@ impl Desk {
             from: path(),
             to: to.into(),
             over,
+            private,
         });
         if let FsRep::Saved(file) = done {
             self.doc = Some((to.into(), file));
@@ -752,6 +757,7 @@ fn deleting_a_file_named_like_the_temporary_file_does_not_touch_a_save() {
         from: temp(),
         to: "/home/alice/mine".into(),
         over: None,
+        private: false,
     });
     assert!(matches!(done, FsRep::Saved(_)), "{done:?}");
     assert_eq!(d.look("/home/alice/mine").0, "private");
@@ -771,6 +777,7 @@ fn a_save_without_its_temporary_file_reaches_nothing() {
         from: temp(),
         to: "/home/alice/mine".into(),
         over: None,
+        private: false,
     };
     let bait = |d: &mut Desk| {
         d.bob(|fs| {
@@ -824,4 +831,86 @@ fn what_earlier_sessions_left_behind_is_cleared_away() {
     names.sort();
     assert_eq!(names, [".save~05", ".save~07", ".save~notes", "fresh"]);
     assert_eq!(d.look("/home/alice/.save~07").0, "not hers");
+}
+
+#[test]
+fn text_that_a_cut_off_save_left_behind_gets_a_name_of_its_own() {
+    let mut d = Desk::new();
+    d.file(
+        "/home/alice/.save~00",
+        "never committed",
+        (1000, 100),
+        0o600,
+    );
+    d.file("/home/alice/.save~42", "another one", (1000, 100), 0o600);
+    d.file("/home/alice/recovered-1.txt", "kept", (1000, 100), 0o644);
+    d.sign_in_again();
+    assert_eq!(d.save("/home/alice/fresh", "text", true), FsRep::Done);
+    let mut names = d.names("/home/alice");
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "fresh",
+            "recovered-1.txt",
+            "recovered-2.txt",
+            "recovered-3.txt"
+        ]
+    );
+    assert_eq!(d.look("/home/alice/recovered-1.txt").0, "kept");
+    assert_eq!(
+        d.look("/home/alice/recovered-2.txt"),
+        ("never committed".into(), (1000, 100), 0o600)
+    );
+    assert_eq!(
+        d.look("/home/alice/recovered-3.txt"),
+        ("another one".into(), (1000, 100), 0o600)
+    );
+}
+
+#[test]
+fn a_leftover_that_is_open_and_saved_loses_nothing() {
+    let mut d = Desk::new();
+    let left = "/home/alice/.save~00";
+    d.file(left, "never committed", (1000, 100), 0o600);
+    d.sign_in_again();
+    d.load(left);
+    assert_eq!(d.save(left, "never committed, and more", true), FsRep::Done);
+    assert_eq!(
+        d.look(left),
+        ("never committed, and more".into(), (1000, 100), 0o600)
+    );
+    assert_eq!(
+        d.look("/home/alice/recovered-1.txt"),
+        ("never committed".into(), (1000, 100), 0o600)
+    );
+    let mut names = d.names("/home/alice");
+    names.sort();
+    assert_eq!(names, [".save~00", "recovered-1.txt"]);
+}
+
+#[test]
+fn a_temporary_file_does_not_keep_the_name_its_save_is_for() {
+    let mut d = Desk::new();
+    assert_eq!(d.save("/home/alice/first", "text", false), FsRep::Done);
+    // the name is free, so it is the first one a temporary file gets
+    assert_eq!(d.save("/home/alice/.save~00", "text", false), FsRep::Done);
+    assert_eq!(d.look("/home/alice/.save~00").0, "text");
+    let mut names = d.names("/home/alice");
+    names.sort();
+    assert_eq!(names, [".save~00", "first"]);
+}
+
+#[test]
+fn a_private_copy_is_nobody_elses_to_read() {
+    let mut d = Desk::new();
+    let copy = "/home/alice/copy";
+    assert_eq!(d.save_as(copy, "private", false, true), FsRep::Done);
+    assert_eq!(d.look(copy), ("private".into(), (1000, 100), 0o600));
+    assert_eq!(d.save_as(copy, "more", true, true), FsRep::Done);
+    assert_eq!(d.look(copy), ("more".into(), (1000, 100), 0o600));
+    // deleted since, and made anew
+    d.remove(copy);
+    assert_eq!(d.save_as(copy, "again", true, true), FsRep::Done);
+    assert_eq!(d.look(copy), ("again".into(), (1000, 100), 0o600));
 }

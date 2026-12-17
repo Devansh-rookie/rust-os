@@ -119,7 +119,7 @@ impl Fs {
                 self.0.insert(path, Vec::new());
                 FsRep::Done
             }
-            FsReq::Commit { from, to, over } => {
+            FsReq::Commit { from, to, over, .. } => {
                 if over.is_none() && self.0.contains_key(&to) {
                     return FsRep::Err(-17);
                 }
