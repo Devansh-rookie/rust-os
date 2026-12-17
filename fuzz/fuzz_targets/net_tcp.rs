@@ -7,25 +7,24 @@ use net::tcp::{Config, LO_STORAGE, Storage, Tcp};
 /// One set of buffers for the whole process (leaking a fresh set per input exhausts memory within
 /// seconds and is a harness bug, not an engine one). Each input starts from zeroed buffers.
 fn buf(slot: usize, n: usize) -> &'static mut [u8] {
-    use std::cell::RefCell;
-    thread_local! {
-        static POOL: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    }
-    POOL.with(|p| {
-        let mut p = p.borrow_mut();
+    // A plain static, not a thread_local: thread-locals are destroyed before LeakSanitizer scans at
+    // exit, and it would then report every one of these buffers as leaked.
+    static POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    let (addr, len) = {
+        let mut p = POOL.lock().unwrap();
         while p.len() <= slot {
             let b = Box::leak(vec![0u8; n].into_boxed_slice());
             p.push((b.as_mut_ptr() as usize, n));
         }
-        let (addr, len) = p[slot];
-        assert_eq!(len, n);
-        // SAFETY: the allocation was leaked above, so it lives for the whole process; the fuzzer is
-        // single-threaded and every borrow handed out for an earlier input died with that input's
-        // `Tcp` (dropped at the end of the closure), so this is the only live reference.
-        let s = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
-        s.fill(0);
-        s
-    })
+        p[slot]
+    };
+    assert_eq!(len, n);
+    // SAFETY: the allocation was leaked above, so it lives for the whole process; the fuzzer is
+    // single-threaded and every borrow handed out for an earlier input died with that input's
+    // `Tcp` (dropped at the end of the closure), so this is the only live reference.
+    let s = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
+    s.fill(0);
+    s
 }
 
 fuzz_target!(|data: &[u8]| {
