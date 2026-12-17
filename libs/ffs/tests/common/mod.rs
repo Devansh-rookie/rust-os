@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! RamDisk with fault injection plus helpers shared by the ffs tests.
 
-use ffs::{BLOCK_SIZE, BlockDevice, Error, FileKind, Fs, IoError};
+use ffs::{BLOCK_SIZE, BlockDevice, Error, IoError, Kind, Volume};
 use std::collections::BTreeMap;
 
 pub struct Rng(pub u64);
@@ -34,7 +34,12 @@ pub struct RamDisk {
     persisted: Vec<u8>,
     pending: Vec<(u64, Vec<u8>)>,
     pub writes: u64,
+    pub reads: u64,
     pub flushes: u64,
+    /// Index of a write that reports success and never lands.
+    pub lose: Option<u64>,
+    /// The blocks written, in order.
+    pub log: Vec<u64>,
     /// (index of the write that crashes the machine, bytes of it that still land: None = none).
     pub crash_at: Option<(u64, Option<usize>)>,
     crashed: bool,
@@ -50,7 +55,10 @@ impl RamDisk {
             persisted: vec![0; blocks as usize * BLOCK_SIZE],
             pending: Vec::new(),
             writes: 0,
+            reads: 0,
             flushes: 0,
+            lose: None,
+            log: Vec::new(),
             crash_at: None,
             crashed: false,
             drop_flushes: false,
@@ -72,7 +80,9 @@ impl RamDisk {
 
     pub fn reset_counters(&mut self) {
         self.writes = 0;
+        self.reads = 0;
         self.flushes = 0;
+        self.log.clear();
     }
 
     /// The disk as found after the power came back.
@@ -125,6 +135,7 @@ impl BlockDevice for RamDisk {
         if block >= self.block_count() {
             return Err(IoError::OutOfRange);
         }
+        self.reads += 1;
         match self.pending.iter().rev().find(|(b, _)| *b == block) {
             Some((_, d)) => buf.copy_from_slice(d),
             None => buf.copy_from_slice(self.raw(block)),
@@ -154,6 +165,10 @@ impl BlockDevice for RamDisk {
             }
             return Err(IoError::Device);
         }
+        self.log.push(block);
+        if self.lose == Some(idx) {
+            return Ok(());
+        }
         let mut target = block;
         if let Some((from, to)) = self.misdirect
             && from == block
@@ -176,11 +191,17 @@ impl BlockDevice for RamDisk {
     }
 }
 
-pub fn fresh(blocks: u64, inodes: u32) -> RamDisk {
+pub const CACHE: usize = 64;
+
+pub fn fresh(blocks: u64) -> RamDisk {
     let mut d = RamDisk::new(blocks);
-    Fs::format(&mut d, inodes).unwrap();
+    ffs::format(&mut d).unwrap();
     d.reset_counters();
     d
+}
+
+pub fn mount(d: RamDisk) -> Volume<RamDisk> {
+    Volume::mount(d, false, CACHE).unwrap()
 }
 
 pub fn pat(seed: u8, len: usize) -> Vec<u8> {
@@ -193,100 +214,77 @@ pub fn pat(seed: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Node {
-    pub kind: FileKind,
-    pub nlink: u16,
-    pub data: Vec<u8>,
+/// Makes inode `ino` a file with one link.
+pub fn create<D: BlockDevice>(v: &mut Volume<D>, ino: u32) {
+    v.set_inode(ino, Kind::File, 0o644, 0, 0, 1, 0, 0).unwrap();
 }
-pub type Snapshot = BTreeMap<String, Node>;
 
-/// Everything visible through the public API, or the first error met while reading it.
-pub fn snapshot<D: BlockDevice>(fs: &mut Fs<D>) -> Result<Snapshot, Error> {
+pub fn read_all<D: BlockDevice>(v: &mut Volume<D>, ino: u32) -> Result<Vec<u8>, Error> {
+    let mut out = vec![0; v.size(ino)? as usize];
+    v.read(ino, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Every inode in use and its contents.
+pub type Snapshot = BTreeMap<u32, (u32, Vec<u8>)>;
+
+pub fn snapshot<D: BlockDevice>(v: &mut Volume<D>) -> Result<Snapshot, Error> {
     let mut out = Snapshot::new();
-    let st = fs.stat("/")?;
-    out.insert(
-        "/".into(),
-        Node {
-            kind: st.kind,
-            nlink: st.nlink,
-            data: vec![],
-        },
-    );
-    let mut stack = vec!["/".to_string()];
-    let mut budget = 10_000;
-    while let Some(dir) = stack.pop() {
-        for e in fs.readdir(&dir)? {
-            budget -= 1;
-            assert!(budget > 0, "directory tree does not terminate");
-            let path = if dir == "/" {
-                format!("/{}", e.name)
-            } else {
-                format!("{dir}/{}", e.name)
-            };
-            let st = fs.stat(&path)?;
-            let data = match e.kind {
-                FileKind::File => fs.read_file(&path)?,
-                FileKind::Dir => {
-                    stack.push(path.clone());
-                    vec![]
-                }
-            };
-            out.insert(
-                path,
-                Node {
-                    kind: e.kind,
-                    nlink: st.nlink,
-                    data,
-                },
-            );
+    let inodes = v.inodes().to_vec();
+    for (n, i) in inodes.iter().enumerate() {
+        if i.kind.is_some() {
+            out.insert(n as u32, (i.nlink, read_all(v, n as u32)?));
         }
     }
     Ok(out)
 }
 
-pub type Op = Box<dyn Fn(&mut Fs<RamDisk>) -> Result<(), Error>>;
+pub type Op = Box<dyn Fn(&mut Volume<RamDisk>) -> Result<(), Error>>;
 
-fn op<F: Fn(&mut Fs<RamDisk>) -> Result<(), Error> + 'static>(f: F) -> Op {
+fn op<F: Fn(&mut Volume<RamDisk>) -> Result<(), Error> + 'static>(f: F) -> Op {
     Box::new(f)
 }
 
-/// A mixed workload touching every operation; each element is one user-visible operation.
+fn new_file(v: &mut Volume<RamDisk>, ino: u32) -> Result<(), Error> {
+    v.set_inode(ino, Kind::File, 0o644, 0, 0, 1, 0, 0)
+}
+
+/// A mixed workload touching every operation; each element is one transaction.
 pub fn workload() -> Vec<Op> {
     vec![
-        op(|fs| fs.mkdir("/a").map(drop)),
-        op(|fs| fs.mkdir("/a/b").map(drop)),
-        op(|fs| fs.write_file("/a/f", &pat(1, 5000))),
-        op(|fs| fs.write_file("/g", &pat(2, 100))),
-        op(|fs| fs.write_file("/a/f", &pat(3, 60000))), // replaces, now needs the indirect block
-        op(|fs| fs.rename("/g", "/a/b/g2")),
-        op(|fs| fs.rename("/a/f", "/a/b/g2")), // atomic replace of an existing name
-        op(|fs| fs.link("/a/b/g2", "/h")),
-        op(|fs| fs.unlink("/a/b/g2")),
-        op(|fs| {
-            let h = fs.open("/h")?;
-            fs.truncate(&h, 10000)?;
-            fs.close(h)
+        op(|v| {
+            new_file(v, 1)?;
+            v.write(1, 0, &pat(1, 5000))
         }),
-        op(|fs| {
-            let h = fs.open("/h")?;
-            fs.write(&h, 6000, b"xyz")?;
-            fs.close(h)
+        op(|v| {
+            new_file(v, 2)?;
+            v.write(2, 0, &pat(2, 100))
         }),
-        op(|fs| fs.mkdir("/c").map(drop)),
-        op(|fs| fs.rename("/a/b", "/c/b")), // directory across parents
-        op(|fs| {
-            let h = fs.open("/h")?;
-            fs.unlink("/h")?; // unlink while open: data kept until close
-            fs.close(h)
+        op(|v| v.replace(1, &pat(3, 60000))),
+        op(|v| v.write(1, 4090, b"across a block boundary")),
+        op(|v| {
+            // two inodes in one transaction: one takes over the other's contents
+            v.transfer(1, 2)?;
+            v.remove(1)
         }),
-        op(|fs| fs.rmdir("/c/b")),
-        op(|fs| fs.rmdir("/c")),
-        op(|fs| fs.write_file("/big", &pat(9, 40000))),
-        op(|fs| {
-            let h = fs.open("/big")?;
-            fs.truncate(&h, 100)?;
-            fs.close(h)
+        op(|v| v.set_len(2, 10000)),
+        op(|v| v.write(2, 6000, b"xyz")),
+        op(|v| v.set_len(2, 30000)),
+        // an inode in a second block of the inode table
+        op(|v| {
+            new_file(v, 70)?;
+            v.write(70, 0, &pat(5, 9000))
         }),
+        op(|v| v.write_meta(&pat(6, 700))),
+        op(|v| v.remove(2)),
+        op(|v| {
+            // a file tall enough for two levels of indirect blocks
+            new_file(v, 3)?;
+            v.write(3, 512 * 4096 - 10, &pat(7, 9000))
+        }),
+        op(|v| v.set_len(3, 5000)),
+        op(|v| v.write_meta(b"shorter")),
+        op(|v| v.remove(70)),
+        op(|v| v.remove(3)),
     ]
 }

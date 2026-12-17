@@ -418,19 +418,33 @@ pub fn parse_port(s: &str) -> Option<u16> {
 }
 
 /// Claims the block device. Returns its size in 4096-byte blocks, or a negative error (ENODEV: no
-/// device, EBUSY: another process holds it, EPERM: not the file service, EROFS: read-only).
-pub fn blk_open() -> i64 {
-    syscall(SYS_BLK_OPEN, 0, 0, 0)
+/// device, EBUSY: another process holds it, EPERM: not the file service), and whether the device
+/// is read-only.
+pub fn blk_open() -> (i64, bool) {
+    let (blocks, read_only) = syscall2(SYS_BLK_OPEN, 0, 0, 0);
+    (blocks, blocks >= 0 && read_only == 1)
 }
 
-/// Reads block `block` of the claimed device.
-pub fn blk_read(block: u64, buf: &mut [u8; 4096]) -> i64 {
-    syscall(SYS_BLK_READ, block, buf.as_mut_ptr() as u64, 0)
+/// Most blocks one [blk_read] or [blk_write] moves.
+pub const BLK_MAX_BLOCKS: usize = 16;
+
+/// Reads the blocks of the claimed device from `block` on that fill `buf`: 1 to
+/// [BLK_MAX_BLOCKS] blocks of 4096 bytes.
+pub fn blk_read(block: u64, buf: &mut [u8]) -> i64 {
+    if !buf.len().is_multiple_of(4096) {
+        return errno::EINVAL;
+    }
+    let count = (buf.len() / 4096) as u64;
+    syscall(SYS_BLK_READ, block, buf.as_mut_ptr() as u64, count)
 }
 
-/// Writes block `block` of the claimed device.
-pub fn blk_write(block: u64, buf: &[u8; 4096]) -> i64 {
-    syscall(SYS_BLK_WRITE, block, buf.as_ptr() as u64, 0)
+/// Writes `buf`, 1 to [BLK_MAX_BLOCKS] blocks of 4096 bytes, to the claimed device from `block` on.
+pub fn blk_write(block: u64, buf: &[u8]) -> i64 {
+    if !buf.len().is_multiple_of(4096) {
+        return errno::EINVAL;
+    }
+    let count = (buf.len() / 4096) as u64;
+    syscall(SYS_BLK_WRITE, block, buf.as_ptr() as u64, count)
 }
 
 /// Makes the blocks written so far durable.

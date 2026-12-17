@@ -505,7 +505,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   clean2=$(printf '%s\n' "$out2" | tr -d '\r')
   p2() { printf '%s\n' "$clean2" | grep -qE -- "$1" || { echo "second boot FAILED: missing: $1"; exit 1; }; }
   p2 "^selftest: virtio-blk OK "
-  p2 "^vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot [1-9][0-9]* "
+  # generation 1 is the empty volume a format makes: anything above it was committed by the first boot
+  p2 "^vfsd: mounted the disk: filesystem check clean, generation ([2-9]|[1-9][0-9]+) "
   ! printf '%s\n' "$clean2" | grep -q "^vfsd: formatted" || { echo "second boot FAILED: the disk was formatted again"; exit 1; }
   p2 "^installer: already installed "
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
