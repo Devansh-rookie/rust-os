@@ -129,6 +129,9 @@ impl<'a> Sys for UserSys<'a> {
     fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()> {
         self.fs()?.chown(path, Some(uid), Some(gid)).map_err(code)
     }
+    fn statfs(&mut self) -> Res<Option<(fsproto::wire::FsStat, bool)>> {
+        self.fs()?.statfs().map_err(code)
+    }
     fn kill(&mut self, pid: u64) -> Res<()> {
         status(userland::kill(i64::try_from(pid).map_err(|_| ush::EFAULT)?)).map(|_| ())
     }

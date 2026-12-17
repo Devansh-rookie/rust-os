@@ -22,7 +22,7 @@ const _: () = assert!(2 * (1 + INLINE_MAX) < MAX_MSG);
 const LONG: u8 = 0xff;
 const _: () = assert!(INLINE_MAX < LONG as usize);
 /// Pages of the per-client shared-memory transfer buffer.
-pub const BUF_PAGES: usize = 4;
+pub const BUF_PAGES: usize = 16;
 pub const BUF_SIZE: usize = BUF_PAGES * 4096;
 // the two longest strings of one request fit the buffer
 const _: () = assert!(2 * MAX_PATH <= BUF_SIZE);
@@ -43,6 +43,10 @@ pub const OK: i32 = 0;
 pub const END: i32 = 1;
 pub const EPERM: i32 = -1;
 pub const ENOENT: i32 = -2;
+/// The disk behind the file service failed or returned damaged data.
+pub const EIO: i32 = -5;
+/// The filesystem is mounted read-only.
+pub const EROFS: i32 = -30;
 /// Permission denied: the session's credentials lack the needed read/write/search bits.
 pub const EACCES: i32 = -13;
 pub const EBADF: i32 = -9;
@@ -62,6 +66,60 @@ pub const EBUSY: i32 = -16;
 pub const EAGAIN: i32 = -11;
 /// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
 pub const ESTALE: i32 = -116;
+
+/// What [Request::StatFs] answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStat {
+    pub block_size: u64,
+    pub total_blocks: u64,
+    pub free_blocks: u64,
+    /// Block reads answered from the page cache.
+    pub cache_hits: u64,
+    /// Blocks read from the disk since the file service started.
+    pub device_reads: u64,
+    /// Blocks written to the disk since the file service started.
+    pub device_writes: u64,
+    /// Number of the last committed transaction.
+    pub generation: u64,
+}
+
+impl FsStat {
+    pub const BYTES: usize = 7 * 8;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let words = [
+            self.block_size,
+            self.total_blocks,
+            self.free_blocks,
+            self.cache_hits,
+            self.device_reads,
+            self.device_writes,
+            self.generation,
+        ];
+        let mut out = [0; Self::BYTES];
+        for (o, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *o = w.to_le_bytes();
+        }
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::BYTES]) -> FsStat {
+        let w = |i: usize| {
+            let mut v = [0; 8];
+            v.copy_from_slice(&b[i * 8..i * 8 + 8]);
+            u64::from_le_bytes(v)
+        };
+        FsStat {
+            block_size: w(0),
+            total_blocks: w(1),
+            free_blocks: w(2),
+            cache_hits: w(3),
+            device_reads: w(4),
+            device_writes: w(5),
+            generation: w(6),
+        }
+    }
+}
 
 /// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
 pub const MAX_GROUPS: usize = 16;
@@ -228,6 +286,10 @@ pub enum Request<'a> {
     /// Reply: a = the session's uid, b = its gid. What the file service itself believes, not what
     /// the client claims.
     Whoami,
+    /// How full the disk behind the tree is and what its page cache has done. Reply: a = the
+    /// number of bytes written to the transfer buffer (0 for a tree in memory), b = 1 if the
+    /// filesystem is read-only. The bytes are [FsStat], little-endian. EPERM for a confined session.
+    StatFs,
     /// Reply: a = uid, b = gid of the file.
     Owner {
         path: &'a str,
@@ -308,6 +370,7 @@ impl Request<'_> {
             | Request::Unlock { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
+            | Request::StatFs
             | Request::Owner { .. }
             | Request::Bind { .. }
             | Request::BindConfined { .. }
@@ -318,6 +381,7 @@ impl Request<'_> {
     }
 }
 
+const OP_STATFS: u8 = 60;
 const OP_ATTACH_REPLY: u8 = 1;
 const OP_ATTACH_SHM: u8 = 2;
 const OP_OPEN: u8 = 3;
@@ -699,6 +763,7 @@ impl<'a> Request<'a> {
                 o.str(path)?;
             }
             Request::Whoami => o.put(&[OP_WHOAMI])?,
+            Request::StatFs => o.put(&[OP_STATFS])?,
             Request::Owner { path } => {
                 o.put(&[OP_OWNER])?;
                 o.str(path)?;
@@ -880,6 +945,7 @@ impl<'a> Request<'a> {
                 }
             }
             OP_WHOAMI => Request::Whoami,
+            OP_STATFS => Request::StatFs,
             OP_OWNER => Request::Owner { path: i.str()? },
             OP_BIND => {
                 let (badge, uid, gid, groups, ngroups) = take_identity(i)?;
@@ -1041,6 +1107,8 @@ pub fn status_msg(s: i32) -> &'static str {
         END => "end of directory",
         EPERM => "operation not permitted",
         ENOENT => "no such file or directory",
+        EIO => "input/output error",
+        EROFS => "read-only file system",
         EBADF => "bad file handle",
         EBUSY => "resource busy",
         EAGAIN => "resource temporarily unavailable",
@@ -1066,7 +1134,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 43] {
+    fn all() -> [Request<'static>; 44] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1143,6 +1211,7 @@ mod tests {
                 gid: NO_ID,
             },
             Request::Whoami,
+            Request::StatFs,
             Request::Owner { path: "/home" },
             Request::Bind {
                 badge: u64::MAX,

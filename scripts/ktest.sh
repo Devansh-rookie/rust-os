@@ -498,6 +498,12 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
+    # the same file read twice, with the page cache counters before, between and after
+    await '$ ' && feed 'df\n'
+    await '$ ' && feed 'cksum persist-token\n'
+    await '$ ' && feed 'df\n'
+    await '$ ' && feed 'cksum persist-token\n'
+    await '$ ' && feed 'df\n'
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
     await '$ ' && feed 'readlink soft-link\n'
@@ -530,7 +536,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   clean2=$(printf '%s\n' "$out2" | tr -d '\r')
   p2() { printf '%s\n' "$clean2" | grep -qE -- "$1" || { echo "second boot FAILED: missing: $1"; exit 1; }; }
   p2 "^selftest: virtio-blk OK "
-  p2 "^vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot [1-9][0-9]* "
+  # generation 1 is the empty volume a format makes: anything above it was committed by the first boot
+  p2 "^vfsd: mounted the disk: filesystem check clean, generation ([2-9]|[1-9][0-9]+) "
   ! printf '%s\n' "$clean2" | grep -q "^vfsd: formatted" || { echo "second boot FAILED: the disk was formatted again"; exit 1; }
   p2 "^installer: already installed "
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
@@ -546,6 +553,14 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p2 "^selftest: desktop persistence OK "
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
+  # "cache: H blocks from memory, R read from disk, W written", three times: this boot had not read
+  # the file, so the first read of it comes from the disk and the second does not
+  set -- $(printf '%s\n' "$clean2" | sed -n 's/^cache: \([0-9]*\) blocks from memory, \([0-9]*\) read from disk, .*/\1 \2/p')
+  [ "$#" -eq 6 ] || { echo "second boot FAILED: df did not print the cache counters three times"; exit 1; }
+  [ "$4" -gt "$2" ] || { echo "second boot FAILED: the first read of a file did not read the disk ($2 -> $4)"; exit 1; }
+  [ "$6" -eq "$4" ] || { echo "second boot FAILED: the second read of a file read the disk ($4 -> $6)"; exit 1; }
+  [ "$5" -gt "$3" ] || { echo "second boot FAILED: the second read of a file was not counted as a cache hit ($3 -> $5)"; exit 1; }
+  echo "page cache: $(($4 - $2)) block(s) read from disk by the first read of a file, $(($6 - $4)) by the second"
   echo "second boot passed: files, accounts and password hashes survived a reboot"
 
   # Third boot, without any boot argument, on a disk of random bytes: a normal boot must not write to
@@ -577,6 +592,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   root_session() {
     await "Password: " && feed 'correct horse\n'
     await "login: starting a session for root (uid 0)" 90
+    await '# ' && feed 'echo kept > /root/kept\n'
     await '# ' && feed 'exit 0\n'
     await "login: session ended (status 0)" 30
   }
@@ -598,6 +614,19 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " 120 && feed 'root\n'
     root_session
   }
+  feeder6() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "login: starting a session for root (uid 0)" 90
+    for c in 'df' 'cat /root/kept' 'echo x > /root/ro-new' 'echo x >> /root/kept' 'touch /root/ro-touch' \
+      'mkdir /root/ro-dir' 'mv /root/kept /root/ro-moved' 'rm /root/kept' 'cat /root/kept'; do
+      await '# ' && feed "$c\n"
+    done
+    await '# ' && feed 'exit 0\n'
+    await "login: session ended" 30
+  }
+  drive_opts=""
   console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
     log=$2
     : >"$log"
@@ -606,7 +635,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     exec 3<>"$fifo4"
     pos=0
     timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
-      -drive if=none,id=d0,file="$fresh",format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device \
+      -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
       -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
     ( $1 ) || true
@@ -627,5 +656,23 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   console_boot feeder5 "$dir/log5"
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
   echo "fifth boot passed: the chosen password survived a reboot"
+
+  # Sixth boot: the same disk, which now holds a filesystem, attached read-only. It is mounted and
+  # served; every change is refused, and not one byte of the image is written.
+  touch -t 200001010000 "$fresh" "$dir/fresh.stamp"
+  sum=$(cksum <"$fresh")
+  drive_opts=",readonly=on"
+  console_boot feeder6 "$dir/log6"
+  clean6=$(tr -d '\r' <"$dir/log6")
+  p6() { printf '%s\n' "$clean6" | grep -qE -- "$1" || { echo "sixth boot FAILED: missing: $1"; exit 1; }; }
+  p6 "^vfsd: mounted the disk read-only: filesystem check clean, generation [0-9]+ "
+  p6 "^disk: 8192 KiB, [0-9]+ KiB free, read-only, generation [0-9]+$"
+  [ "$(printf '%s\n' "$clean6" | grep -cxF "kept")" -eq 2 ] || { echo "sixth boot FAILED: a file of the read-only disk could not be read before and after the refused changes"; exit 1; }
+  for what in "ro-new" "kept:" "ro-touch" "ro-dir" "mv: " "rm: "; do
+    printf '%s\n' "$clean6" | grep -i "read-only file system" | grep -qF -- "$what" || { echo "sixth boot FAILED: no read-only refusal mentioning $what"; exit 1; }
+  done
+  [ "$(cksum <"$fresh")" = "$sum" ] || { echo "sixth boot FAILED: the read-only disk image changed"; exit 1; }
+  [ -z "$(find "$fresh" -newer "$dir/fresh.stamp")" ] || { echo "sixth boot FAILED: the read-only disk image was written to"; exit 1; }
+  echo "sixth boot passed: a formatted read-only disk is served read-only"
 fi
 echo "boot test passed"

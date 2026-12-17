@@ -1352,7 +1352,7 @@ impl T {
 
 #[test]
 fn cp_that_fails_leaves_the_destination_as_it_was() {
-    let data = "new contents\n".repeat(2000);
+    let data = "new contents\n".repeat(20_000); // four chunks of a copy
     // the disk fills up before the first chunk, and after it
     for after in [0, 1, 3] {
         let mut t = T::new();
@@ -1371,7 +1371,7 @@ fn cp_that_fails_leaves_the_destination_as_it_was() {
 fn cp_that_fails_reading_leaves_the_destination_as_it_was() {
     let mut t = T::new();
     t.out("mkdir /d");
-    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.put("/src", "x".repeat(200_000).as_bytes());
     t.put("/d/dst", b"the old version");
     t.sys.fail_read_after = Some(2);
     t.fails("cp /src /d/dst", 1, "cp: /src: ");
@@ -1384,7 +1384,7 @@ fn cp_that_fails_reading_leaves_the_destination_as_it_was() {
 fn cp_to_a_new_name_that_fails_leaves_no_partial_file() {
     let mut t = T::new();
     t.out("mkdir /d");
-    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.put("/src", "x".repeat(200_000).as_bytes());
     t.sys.fail_write_after = Some(1);
     t.fails("cp /src /d/new", 1, "no space left on device");
     t.sys.fail_write_after = None;
@@ -1645,4 +1645,18 @@ fn cp_onto_a_hard_linked_file_is_refused_and_changes_nothing() {
     assert_eq!(t.file("/one"), b"old\n");
     assert_eq!(t.file("/two"), b"old\n");
     assert!(t.out("stat /two").contains("2 links"));
+}
+
+#[test]
+fn cksum_prints_the_crc32c_and_the_size() {
+    let mut t = T::new();
+    t.put("/check", b"123456789");
+    t.put("/empty", b"");
+    assert_eq!(t.out("cksum /check"), "e3069283 9 /check\n");
+    assert_eq!(
+        t.out("cksum /empty /check"),
+        "00000000 0 /empty\ne3069283 9 /check\n"
+    );
+    t.fails("cksum /nope", 1, "no such file");
+    t.fails("cksum", 2, "usage");
 }

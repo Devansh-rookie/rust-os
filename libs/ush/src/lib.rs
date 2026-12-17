@@ -117,6 +117,11 @@ pub trait Sys {
     /// The (uid, gid) owning a file.
     fn owner(&mut self, path: &str) -> Res<(u32, u32)>;
     fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()>;
+    /// Size and activity of the disk behind the files (None when they are in memory only), and
+    /// whether it is read-only. ENOSYS where nobody can say.
+    fn statfs(&mut self) -> Res<Option<(fsproto::wire::FsStat, bool)>> {
+        Err(fsproto::wire::ENOSYS)
+    }
     /// Kills a process the shell that started the caller started.
     fn kill(&mut self, pid: u64) -> Res<()>;
     fn ps(&mut self) -> Res<Vec<PsEntry>>;
@@ -164,6 +169,8 @@ pub trait Procs: Sys {
 
 /// Size of one copy/read chunk.
 pub(crate) const CHUNK: usize = 4096;
+/// Size of the buffer for moving whole files (cp, cksum): one request to the file service.
+pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 /// Largest script file `sh FILE` reads.
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 

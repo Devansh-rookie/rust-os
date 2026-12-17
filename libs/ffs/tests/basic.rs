@@ -1,443 +1,381 @@
-//! Functional behaviour: operations, limits, link counts, unlink-while-open, space exhaustion.
+//! Contents, sizes, space accounting, the page cache and read-only mounts.
 mod common;
 use common::*;
-use ffs::{Error, FileKind, Fs, MAX_FILE_SIZE, NAME_MAX, PATH_MAX, check, crc32c};
+use ffs::{BLOCK_SIZE, BlockDevice, Error, IoError, Kind, Volume};
 
-fn new_fs() -> Fs<RamDisk> {
-    Fs::mount(fresh(512, 64)).unwrap()
-}
+const BS: u64 = BLOCK_SIZE as u64;
 
-fn assert_clean(fs: Fs<RamDisk>) {
-    let mut d = fs.into_device();
-    let r = check(&mut d).unwrap();
-    assert!(r.is_clean(), "fsck: {:?}", r.issues);
+fn drain<D: BlockDevice>(v: &mut Volume<D>) {
+    while v.idle() {}
 }
 
 #[test]
-fn crc32c_known_vector() {
-    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
-    assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
-}
-
-#[test]
-fn files_roundtrip_including_indirect_and_holes() {
-    let mut fs = Fs::mount(fresh(2048, 64)).unwrap();
-    for (i, len) in [
-        0usize,
-        1,
-        4091,
-        4092,
-        4093,
-        40920,
-        40921,
-        100_000,
-        MAX_FILE_SIZE as usize,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let path = format!("/f{i}");
-        let data = pat(i as u8, len);
-        fs.write_file(&path, &data).unwrap();
-        assert_eq!(fs.read_file(&path).unwrap(), data, "len {len}");
-        assert_eq!(fs.stat(&path).unwrap().size, len as u64);
+fn files_roundtrip_including_indirect_blocks_and_holes() {
+    let mut v = mount(fresh(2048));
+    for (ino, len) in [
+        (1, 0),
+        (2, 1),
+        (3, 4095),
+        (4, 4096),
+        (5, 4097),
+        (6, 300_000),
+    ] {
+        create(&mut v, ino);
+        v.write(ino, 0, &pat(ino as u8, len)).unwrap();
     }
-    assert_eq!(
-        fs.write_file("/toobig", &vec![0; MAX_FILE_SIZE as usize + 1]),
-        Err(Error::FileTooBig)
-    );
-    assert_eq!(
-        fs.stat("/toobig"),
-        Err(Error::NotFound),
-        "failed write_file must not leave the file behind"
-    );
-    // sparse: write far past the end; the gap reads as zeros and costs no blocks
-    fs.create("/sparse").unwrap();
-    let h = fs.open("/sparse").unwrap();
-    fs.write(&h, 50_000, b"end").unwrap();
-    assert_eq!(fs.fstat(&h).unwrap().size, 50_003);
-    assert!(fs.fstat(&h).unwrap().blocks <= 3);
-    let mut buf = vec![1u8; 50_003];
-    assert_eq!(fs.read(&h, 0, &mut buf).unwrap(), 50_003);
-    assert!(buf[..50_000].iter().all(|&b| b == 0));
-    assert_eq!(&buf[50_000..], b"end");
-    assert_eq!(fs.read(&h, 50_003, &mut buf).unwrap(), 0);
-    assert_eq!(fs.write(&h, MAX_FILE_SIZE, b"x"), Err(Error::FileTooBig));
-    fs.close(h).unwrap();
-    assert_clean(fs);
-}
-
-#[test]
-fn truncate_shrink_zeroes_tail_and_frees_blocks() {
-    let mut fs = new_fs();
-    fs.write_file("/t", &pat(5, 20_000)).unwrap();
-    let h = fs.open("/t").unwrap();
-    let before = fs.fstat(&h).unwrap().blocks;
-    fs.truncate(&h, 5000).unwrap();
-    assert!(fs.fstat(&h).unwrap().blocks < before);
-    fs.truncate(&h, 9000).unwrap(); // regrow: must read zeros, not the old bytes
-    let mut buf = vec![0u8; 9000];
-    fs.read(&h, 0, &mut buf).unwrap();
-    assert_eq!(&buf[..5000], &pat(5, 20_000)[..5000]);
-    assert!(buf[5000..].iter().all(|&b| b == 0));
-    fs.truncate(&h, 0).unwrap();
-    assert_eq!(fs.fstat(&h).unwrap().blocks, 0);
-    assert_eq!(fs.truncate(&h, MAX_FILE_SIZE + 1), Err(Error::FileTooBig));
-    fs.close(h).unwrap();
-    assert_clean(fs);
-}
-
-#[test]
-fn partial_overwrite_keeps_neighbours() {
-    let mut fs = new_fs();
-    let mut model = pat(7, 12_000);
-    fs.write_file("/p", &model).unwrap();
-    let h = fs.open("/p").unwrap();
-    fs.write(&h, 4000, &pat(8, 300)).unwrap(); // straddles blocks 0 and 1
-    model[4000..4300].copy_from_slice(&pat(8, 300));
-    fs.write(&h, 11_990, &pat(9, 100)).unwrap(); // extends
-    model.resize(12_090, 0);
-    model[11_990..].copy_from_slice(&pat(9, 100));
-    let mut got = vec![0u8; model.len()];
-    assert_eq!(fs.read(&h, 0, &mut got).unwrap(), model.len());
-    assert_eq!(got, model);
-    fs.close(h).unwrap();
-    assert_clean(fs);
-}
-
-#[test]
-fn directories_names_and_limits() {
-    let mut fs = new_fs();
-    let long_ok = "n".repeat(NAME_MAX);
-    fs.create(&format!("/{long_ok}")).unwrap();
-    assert_eq!(
-        fs.create(&format!("/{}", "n".repeat(NAME_MAX + 1))),
-        Err(Error::NameTooLong)
-    );
-    assert_eq!(
-        fs.stat(&format!("/{}", "n".repeat(NAME_MAX + 1))),
-        Err(Error::NameTooLong)
-    );
-    assert_eq!(fs.create("/"), Err(Error::InvalidName));
-    assert_eq!(fs.create("/a\0b"), Err(Error::InvalidName));
-    assert_eq!(fs.create("/."), Err(Error::InvalidName));
-    assert_eq!(fs.create("/.."), Err(Error::InvalidName));
-    fs.mkdir("/x/").unwrap(); // trailing slash is fine
-    assert_eq!(fs.stat("/x").unwrap().kind, FileKind::Dir);
-    assert_eq!(fs.create("relative"), Err(Error::InvalidPath));
-    assert_eq!(fs.create(""), Err(Error::InvalidPath));
-    let too_long = format!("/{}", "a/".repeat(PATH_MAX));
-    assert_eq!(fs.stat(&too_long), Err(Error::PathTooLong));
-    let at_limit = format!("/{}", "a".repeat(PATH_MAX - 1)); // one over NAME_MAX but within PATH_MAX
-    assert_eq!(fs.stat(&at_limit), Err(Error::NameTooLong));
-    // a path of exactly PATH_MAX bytes made of short components resolves (or is NotFound), never errors on length
-    let deep = "/d".repeat(PATH_MAX / 2);
-    assert_eq!(deep.len(), PATH_MAX);
-    assert_eq!(fs.stat(&deep), Err(Error::NotFound));
-    assert!(fs.mkdir("/dir").unwrap() > 0);
-    assert_eq!(fs.mkdir("/dir"), Err(Error::Exists));
-    assert_eq!(fs.create("/dir"), Err(Error::Exists));
-    assert_eq!(fs.create("/missing/f"), Err(Error::NotFound));
-    fs.create("/file").unwrap();
-    assert_eq!(fs.create("/file/f"), Err(Error::NotDir));
-    assert_eq!(fs.stat("/file/."), Err(Error::NotDir));
-    assert_eq!(fs.readdir("/file"), Err(Error::NotDir));
-    assert_eq!(fs.open("/dir").map(|_| ()), Err(Error::IsDir));
-    assert_eq!(fs.unlink("/dir"), Err(Error::IsDir));
-    assert_eq!(fs.rmdir("/file"), Err(Error::NotDir));
-    assert_eq!(fs.link("/dir", "/dir2"), Err(Error::IsDir));
-    // dot and dotdot in paths, root's parent is root
-    assert_eq!(fs.stat("/dir/..").unwrap().ino, fs.stat("/").unwrap().ino);
-    assert_eq!(
-        fs.stat("/../../dir/./").unwrap().ino,
-        fs.stat("/dir").unwrap().ino
-    );
-    fs.mkdir("/dir/sub").unwrap();
-    assert_eq!(
-        fs.stat("/dir/sub/../..").unwrap().ino,
-        fs.stat("/").unwrap().ino
-    );
-    assert_eq!(fs.stat("//dir///sub").unwrap().kind, FileKind::Dir);
-    assert_eq!(fs.rmdir("/dir"), Err(Error::NotEmpty));
-    assert_eq!(fs.rmdir("/"), Err(Error::InvalidName));
-    assert_clean(fs);
-}
-
-#[test]
-fn directory_grows_across_blocks_and_shrinks() {
-    let mut fs = Fs::mount(fresh(1024, 400)).unwrap();
-    for i in 0..200 {
-        fs.create(&format!("/f{i:03}")).unwrap();
+    create(&mut v, 7);
+    let far = 512 * 512 * BS + 17; // needs three levels
+    v.write(7, far, b"far away").unwrap();
+    v.commit(1).unwrap();
+    let mut v = mount(v.into_device());
+    for (ino, len) in [
+        (1, 0),
+        (2, 1),
+        (3, 4095),
+        (4, 4096),
+        (5, 4097),
+        (6, 300_000),
+    ] {
+        assert_eq!(read_all(&mut v, ino).unwrap(), pat(ino as u8, len));
     }
-    let st = fs.stat("/").unwrap();
-    assert!(
-        st.size > 4092,
-        "200 entries must not fit one directory block"
-    );
-    let mut names: Vec<_> = fs
-        .readdir("/")
-        .unwrap()
-        .into_iter()
-        .map(|e| e.name)
-        .collect();
-    names.sort();
-    assert_eq!(names.len(), 200);
-    assert_eq!(names[0], "f000");
-    for i in 0..200 {
-        fs.unlink(&format!("/f{i:03}")).unwrap();
-    }
-    assert!(fs.readdir("/").unwrap().is_empty());
-    assert_clean(fs);
+    assert_eq!(v.size(7).unwrap(), far + 8);
+    let mut buf = [1u8; 30];
+    v.read(7, far - 22, &mut buf).unwrap();
+    assert_eq!(&buf[..22], &[0; 22]);
+    assert_eq!(&buf[22..], b"far away");
+    let mut hole = vec![9u8; 100_000];
+    v.read(7, 12345, &mut hole).unwrap();
+    assert!(hole.iter().all(|&b| b == 0));
 }
 
 #[test]
-fn link_counts() {
-    let mut fs = new_fs();
-    fs.write_file("/a", b"data").unwrap();
-    fs.link("/a", "/b").unwrap();
-    fs.mkdir("/d").unwrap();
-    fs.link("/a", "/d/c").unwrap();
-    assert_eq!(fs.stat("/a").unwrap().nlink, 3);
-    assert_eq!(fs.stat("/b").unwrap().ino, fs.stat("/a").unwrap().ino);
-    assert_eq!(fs.link("/a", "/b"), Err(Error::Exists));
-    assert_eq!(fs.link("/nope", "/z"), Err(Error::NotFound));
-    fs.unlink("/a").unwrap();
-    assert_eq!(fs.stat("/b").unwrap().nlink, 2);
-    assert_eq!(fs.read_file("/d/c").unwrap(), b"data");
-    // directory link counts: 2 + subdirectories
-    assert_eq!(fs.stat("/").unwrap().nlink, 3);
-    fs.mkdir("/d/e").unwrap();
-    assert_eq!(fs.stat("/d").unwrap().nlink, 3);
-    fs.rename("/d/e", "/e").unwrap();
-    assert_eq!(fs.stat("/d").unwrap().nlink, 2);
-    assert_eq!(fs.stat("/").unwrap().nlink, 4);
-    fs.rmdir("/e").unwrap();
-    assert_eq!(fs.stat("/").unwrap().nlink, 3);
-    fs.unlink("/b").unwrap();
-    fs.unlink("/d/c").unwrap();
-    assert_clean(fs);
-}
-
-#[test]
-fn rename_semantics() {
-    let mut fs = new_fs();
-    fs.write_file("/f", b"F").unwrap();
-    fs.write_file("/g", b"G").unwrap();
-    fs.mkdir("/d").unwrap();
-    fs.mkdir("/d/sub").unwrap();
-    fs.mkdir("/empty").unwrap();
-    assert_eq!(fs.rename("/f", "/f"), Ok(()));
-    assert_eq!(fs.rename("/nope", "/x"), Err(Error::NotFound));
-    assert_eq!(fs.rename("/f", "/d"), Err(Error::IsDir));
-    assert_eq!(fs.rename("/d", "/f"), Err(Error::NotDir));
-    assert_eq!(fs.rename("/f", "/d/sub/../../g"), Ok(()));
-    assert_eq!(fs.read_file("/g").unwrap(), b"F");
-    assert_eq!(fs.stat("/f"), Err(Error::NotFound));
-    assert_eq!(fs.rename("/d", "/d/sub/x"), Err(Error::RenameIntoSelf));
-    assert_eq!(fs.rename("/d", "/d/x"), Err(Error::RenameIntoSelf));
-    assert_eq!(fs.rename("/d", "/empty"), Ok(())); // empty directory replaced
-    assert_eq!(fs.stat("/d"), Err(Error::NotFound));
-    assert_eq!(
-        fs.stat("/empty/sub/..").unwrap().ino,
-        fs.stat("/empty").unwrap().ino
-    );
-    fs.mkdir("/other").unwrap();
-    assert_eq!(fs.rename("/other", "/empty"), Err(Error::NotEmpty));
-    // hard links to the same inode: rename is a no-op
-    fs.link("/g", "/g2").unwrap();
-    assert_eq!(fs.rename("/g", "/g2"), Ok(()));
-    assert_eq!(fs.stat("/g").unwrap().nlink, 2);
-    assert_clean(fs);
-}
-
-#[test]
-fn unlink_while_open_keeps_data_until_last_close() {
-    let mut fs = new_fs();
-    let data = pat(4, 30_000);
-    fs.write_file("/tmp", &data).unwrap();
-    let blocks = fs.block_map("/tmp").unwrap();
-    let h1 = fs.open("/tmp").unwrap();
-    let h2 = fs.open("/tmp").unwrap();
-    fs.unlink("/tmp").unwrap();
-    assert_eq!(fs.stat("/tmp"), Err(Error::NotFound));
-    assert_eq!(fs.fstat(&h1).unwrap().nlink, 0);
-    let mut buf = vec![0u8; data.len()];
-    assert_eq!(fs.read(&h1, 0, &mut buf).unwrap(), data.len());
-    assert_eq!(buf, data);
-    for &b in &blocks {
-        assert!(
-            fs.block_allocated(b).unwrap(),
-            "block {b} freed while the file is still open"
-        );
-    }
-    fs.close(h1).unwrap();
-    for &b in &blocks {
-        assert!(
-            fs.block_allocated(b).unwrap(),
-            "block {b} freed while one handle remains"
-        );
-    }
-    fs.close(h2).unwrap();
-    for &b in &blocks {
-        assert!(
-            !fs.block_allocated(b).unwrap(),
-            "block {b} leaked after the last close"
-        );
-    }
-    let fresh_handle = fs.open("/").map(|_| ());
-    assert_eq!(fresh_handle, Err(Error::IsDir));
-    assert_clean(fs);
-}
-
-#[test]
-fn unlinked_open_file_stays_writable_and_is_freed_on_close() {
-    let mut fs = new_fs();
-    fs.write_file("/tmp", &pat(4, 9000)).unwrap();
-    let free_before = (0..fs.layout().total_blocks)
-        .filter(|&b| fs.block_allocated(b).unwrap())
-        .count();
-    let h = fs.open("/tmp").unwrap();
-    fs.unlink("/tmp").unwrap();
-    fs.write(&h, 0, b"still writable").unwrap();
-    fs.truncate(&h, 20_000).unwrap();
-    let mut buf = [0u8; 14];
-    fs.read(&h, 0, &mut buf).unwrap();
-    assert_eq!(&buf, b"still writable");
-    fs.close(h).unwrap();
-    let used_after = (0..fs.layout().total_blocks)
-        .filter(|&b| fs.block_allocated(b).unwrap())
-        .count();
-    assert!(
-        used_after < free_before,
-        "closing the last handle must release the file's blocks"
-    );
-    assert_clean(fs);
-}
-
-#[test]
-fn closed_or_foreign_handles_are_rejected() {
-    let mut fs = new_fs();
-    fs.create("/f").unwrap();
-    let h = fs.open("/f").unwrap();
-    let mut other = new_fs();
-    other.create("/f").unwrap();
-    other.create("/g").unwrap();
-    let _ = other.open("/g").unwrap(); // handle ids start equal in both instances
-    let mut buf = [0u8; 1];
-    // same id exists in 'other' but maps to a different inode: must be refused, not misapplied
-    assert_eq!(other.read(&h, 0, &mut buf), Err(Error::BadHandle));
-    fs.close(h).unwrap();
-}
-
-#[test]
-fn crash_with_open_unlinked_file_is_reaped_at_mount() {
-    let mut fs = new_fs();
-    fs.write_file("/tmp", &pat(1, 20_000)).unwrap();
-    let blocks = fs.block_map("/tmp").unwrap();
-    let h = fs.open("/tmp").unwrap();
-    fs.unlink("/tmp").unwrap();
-    let _owner_died_without_close = h;
-    let mut disk = fs.into_device();
-    let rep = check(&mut disk).unwrap();
-    assert_eq!(rep.issues.len(), 1, "{:?}", rep.issues); // the orphan, reported precisely
-    assert!(matches!(rep.issues[0], ffs::Issue::Orphan { .. }));
-    let mut fs = Fs::mount(disk).unwrap();
-    for &b in &blocks {
-        assert!(!fs.block_allocated(b).unwrap());
-    }
-    assert_clean(fs);
-}
-
-#[test]
-fn disk_full_leaves_a_consistent_filesystem() {
-    let mut fs = Fs::mount(fresh(160, 32)).unwrap();
-    let mut written = vec![];
-    let err = loop {
-        let name = format!("/f{}", written.len());
-        let data = pat(written.len() as u8, 3 * 4092);
-        match fs.write_file(&name, &data) {
-            Ok(()) => written.push((name, data)),
-            Err(e) => break e,
-        }
-    };
-    assert_eq!(err, Error::NoSpace);
-    assert!(written.len() > 3);
-    assert_eq!(
-        fs.stat(&format!("/f{}", written.len())),
-        Err(Error::NotFound),
-        "failed create left a file"
-    );
-    for (name, data) in &written {
-        assert_eq!(&fs.read_file(name).unwrap(), data);
-    }
-    // overwrite needs room for the copy: also fails cleanly and keeps the old content
-    let (name, data) = &written[0];
-    assert_eq!(fs.write_file(name, &pat(99, 3 * 4092)), Err(Error::NoSpace));
-    assert_eq!(&fs.read_file(name).unwrap(), data);
-    let h = fs.open(name).unwrap();
-    assert_eq!(fs.write(&h, 0, &pat(98, 4 * 4092)), Err(Error::NoSpace));
-    fs.close(h).unwrap();
-    assert_eq!(&fs.read_file(name).unwrap(), data);
-    let mut d = fs.into_device();
-    assert!(check(&mut d).unwrap().is_clean());
-    // freeing space makes writes work again
-    let mut fs = Fs::mount(d).unwrap();
-    fs.unlink(&written[1].0).unwrap();
-    fs.write_file("/again", &pat(1, 3 * 4092)).unwrap();
-    assert_clean(fs);
-}
-
-#[test]
-fn out_of_inodes_leaves_a_consistent_filesystem() {
-    let mut fs = Fs::mount(fresh(256, 5)).unwrap(); // inode 1 is the root: four free
+fn random_operations_match_a_model_across_commits_and_remounts() {
+    let mut v = mount(fresh(8192));
+    let mut model: Vec<Vec<u8>> = vec![Vec::new(); 4];
     for i in 0..4 {
-        fs.create(&format!("/f{i}")).unwrap();
+        create(&mut v, i + 1);
     }
-    assert_eq!(fs.create("/more"), Err(Error::NoInodes));
-    assert_eq!(fs.mkdir("/dir"), Err(Error::NoInodes));
-    assert_eq!(fs.write_file("/more2", b"x"), Err(Error::NoInodes));
-    assert_eq!(fs.readdir("/").unwrap().len(), 4);
-    fs.unlink("/f0").unwrap();
-    fs.create("/more").unwrap();
-    assert_clean(fs);
+    let mut r = Rng(0x5eed);
+    for step in 0..2500 {
+        let f = r.below(4) as usize;
+        let ino = f as u32 + 1;
+        let m = &mut model[f];
+        match r.below(10) {
+            0..=5 => {
+                let at = r.below(3_000_000) as usize;
+                let most = if r.below(4) == 0 { 90_000 } else { 9000 };
+                let len = r.below(most) as usize;
+                let data = pat(step as u8, len);
+                v.write(ino, at as u64, &data).unwrap();
+                if m.len() < at + len {
+                    m.resize(at + len, 0);
+                }
+                m[at..at + len].copy_from_slice(&data);
+            }
+            6 => {
+                let len = r.below(3_200_000) as usize;
+                v.set_len(ino, len as u64).unwrap();
+                m.resize(len, 0);
+            }
+            7 => {
+                let data = pat(step as u8, r.below(20_000) as usize);
+                v.replace(ino, &data).unwrap();
+                *m = data;
+            }
+            8 => {
+                if !m.is_empty() {
+                    let at = r.below(m.len() as u64) as usize;
+                    let len = (r.below(70_000) as usize).min(m.len() - at);
+                    let mut got = vec![0; len];
+                    v.read(ino, at as u64, &mut got).unwrap();
+                    assert!(got == m[at..at + len], "step {step}");
+                }
+            }
+            _ => {
+                v.commit(step).unwrap();
+                v.idle();
+                if r.below(3) == 0 {
+                    drain(&mut v);
+                    let free = v.free_blocks();
+                    v = mount(v.into_device());
+                    assert_eq!(v.free_blocks(), free, "the running map and a mount agree");
+                }
+            }
+        }
+    }
+    v.commit(9999).unwrap();
+    let mut v = mount(v.into_device());
+    for (f, m) in model.iter().enumerate() {
+        assert!(read_all(&mut v, f as u32 + 1).unwrap() == *m, "file {f}");
+    }
 }
 
 #[test]
-fn format_rejects_bad_geometry_and_mount_rejects_unformatted() {
-    let mut tiny = RamDisk::new(70);
-    assert!(matches!(
-        Fs::format(&mut tiny, 16),
-        Err(Error::BadGeometry(_))
-    ));
-    let mut ok = RamDisk::new(256);
-    assert!(matches!(Fs::format(&mut ok, 0), Err(Error::BadGeometry(_))));
-    assert!(
-        Fs::mount(RamDisk::new(256)).is_err(),
-        "zeroed disk is not a filesystem"
+fn shrinking_zeroes_the_tail_and_frees_the_blocks() {
+    let mut v = mount(fresh(2048));
+    create(&mut v, 1);
+    v.commit(1).unwrap();
+    let empty = v.free_blocks();
+    v.write(1, 0, &pat(1, 700 * 4096)).unwrap();
+    v.commit(2).unwrap();
+    drain(&mut v);
+    assert!(v.free_blocks() <= empty - 700);
+    v.set_len(1, 100).unwrap();
+    v.commit(3).unwrap();
+    drain(&mut v);
+    assert_eq!(v.free_blocks(), empty - 1);
+    v.set_len(1, 5000).unwrap();
+    let data = read_all(&mut v, 1).unwrap();
+    assert_eq!(&data[..100], &pat(1, 100)[..]);
+    assert!(data[100..].iter().all(|&b| b == 0));
+    v.set_len(1, 0).unwrap();
+    v.commit(4).unwrap();
+    drain(&mut v);
+    assert_eq!(v.free_blocks(), empty);
+}
+
+#[test]
+fn partial_overwrite_keeps_the_neighbours() {
+    let mut v = mount(fresh(512));
+    create(&mut v, 1);
+    let mut want = pat(4, 20_000);
+    v.write(1, 0, &want).unwrap();
+    v.commit(1).unwrap();
+    v.write(1, 5000, &[0xee; 6000]).unwrap();
+    want[5000..11000].fill(0xee);
+    v.commit(2).unwrap();
+    assert_eq!(read_all(&mut mount(v.into_device()), 1).unwrap(), want);
+}
+
+#[test]
+fn committed_blocks_are_never_written_again_before_the_next_commit() {
+    let mut v = mount(fresh(2048));
+    create(&mut v, 1);
+    v.write(1, 0, &pat(1, 900_000)).unwrap();
+    v.commit(1).unwrap();
+    drain(&mut v);
+    let before = v.into_device();
+    let mut v = mount(before.clone());
+    v.device_mut().reset_counters();
+    // far more than is held in memory, so blocks are spilled before the commit
+    v.write(1, 100, &pat(2, 1_500_000)).unwrap();
+    assert!(!v.device_mut().log.is_empty(), "nothing was spilled");
+    // without a commit, a power cut that keeps every write leaves the old contents
+    let cut = v.device_mut().power_loss(PowerLoss::KeepAll);
+    assert_eq!(read_all(&mut mount(cut), 1).unwrap(), pat(1, 900_000));
+}
+
+#[test]
+fn the_cost_of_a_commit_follows_the_size_of_the_change() {
+    let mut v = mount(fresh(16384));
+    for ino in 1..=300 {
+        create(&mut v, ino);
+        v.write(ino, 0, &pat(ino as u8, 100_000)).unwrap();
+        v.commit(u64::from(ino)).unwrap();
+        v.idle();
+    }
+    drain(&mut v);
+    v.device_mut().reset_counters();
+    v.write(150, 50_000, b"one small write").unwrap();
+    v.commit(1000).unwrap();
+    // the data block, its indirect block, the inode table block, the table's indirect block and
+    // the superblock
+    assert_eq!(v.device_mut().writes, 5);
+    assert_eq!(v.device_mut().flushes, 2);
+}
+
+#[test]
+fn a_commit_with_nothing_to_say_touches_nothing() {
+    let mut v = mount(fresh(64));
+    v.commit(5).unwrap();
+    assert_eq!((v.device_mut().writes, v.device_mut().flushes), (0, 0));
+    assert_eq!(v.generation(), 1);
+}
+
+#[test]
+fn a_second_read_comes_from_the_page_cache() {
+    let mut v = mount(fresh(512));
+    create(&mut v, 1);
+    v.write(1, 0, &pat(3, 120_000)).unwrap();
+    v.commit(1).unwrap();
+    let mut v = mount(v.into_device()); // a cold cache
+    v.device_mut().reset_counters();
+    assert_eq!(read_all(&mut v, 1).unwrap(), pat(3, 120_000));
+    let first = v.stats();
+    assert!(v.device_mut().reads >= 30);
+    assert!(first.device_reads >= 30);
+    v.device_mut().reset_counters();
+    assert_eq!(read_all(&mut v, 1).unwrap(), pat(3, 120_000));
+    let second = v.stats();
+    assert_eq!(v.device_mut().reads, 0, "the second read touched the disk");
+    assert_eq!(second.device_reads, first.device_reads);
+    assert!(second.cache_hits >= first.cache_hits + 30);
+}
+
+#[test]
+fn a_cached_block_is_not_returned_for_what_its_number_is_reused_for() {
+    let mut v = mount(fresh(64));
+    for round in 0..200u32 {
+        create(&mut v, 1);
+        v.replace(1, &pat(round as u8, 3 * 4096)).unwrap();
+        v.commit(u64::from(round)).unwrap();
+        drain(&mut v);
+        assert_eq!(read_all(&mut v, 1).unwrap(), pat(round as u8, 3 * 4096));
+    }
+}
+
+#[test]
+fn transfer_moves_contents_without_touching_a_block() {
+    let mut v = mount(fresh(4096));
+    create(&mut v, 1);
+    create(&mut v, 2);
+    v.write(1, 0, &pat(1, 3_000_000)).unwrap();
+    v.write(2, 0, &pat(2, 40_000)).unwrap();
+    v.commit(1).unwrap();
+    let mut v = mount(v.into_device());
+    v.device_mut().reset_counters();
+    v.transfer(1, 2).unwrap();
+    assert_eq!((v.device_mut().reads, v.device_mut().writes), (0, 0));
+    v.commit(2).unwrap();
+    let mut v = mount(v.into_device());
+    assert_eq!(read_all(&mut v, 2).unwrap(), pat(1, 3_000_000));
+    assert_eq!(v.size(1).unwrap(), 0);
+}
+
+#[test]
+fn removing_a_large_file_is_put_off_and_done_in_steps() {
+    let mut v = mount(fresh(16384));
+    create(&mut v, 1);
+    v.commit(1).unwrap();
+    let empty = v.free_blocks();
+    let chunk = pat(1, 1 << 20);
+    for i in 0..40 {
+        v.write(1, i << 20, &chunk).unwrap();
+        v.commit(2 + i).unwrap();
+        v.idle();
+    }
+    drain(&mut v);
+    v.device_mut().reset_counters();
+    v.remove(1).unwrap();
+    v.commit(100).unwrap();
+    assert_eq!(v.device_mut().reads, 0, "the remove itself walked the file");
+    assert!(v.device_mut().writes < 8);
+    assert!(v.idle() || v.free_blocks() > empty - 100);
+    drain(&mut v);
+    assert!(v.free_blocks() >= empty);
+}
+
+#[test]
+fn a_full_disk_refuses_cleanly_and_deleting_still_works() {
+    let mut v = mount(fresh(512));
+    create(&mut v, 1);
+    create(&mut v, 2);
+    v.write(2, 0, &pat(2, 5000)).unwrap();
+    v.commit(1).unwrap();
+    let mut len = 0u64;
+    loop {
+        match v.write(1, len, &pat(1, 16384)) {
+            Ok(()) => {
+                len += 16384;
+                v.commit(2)
+                    .expect("a write that was accepted can be committed");
+                v.idle();
+            }
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert!(len > 300 * 4096);
+    assert_eq!(v.size(1).unwrap(), len);
+    assert_eq!(read_all(&mut v, 2).unwrap(), pat(2, 5000));
+    assert_eq!(
+        v.reserve_node().is_ok(),
+        v.free_blocks() >= v.reserved_blocks() + 12
     );
-    let mut d = fresh(256, 16);
-    d.raw_mut(0)[10] ^= 1;
-    assert!(matches!(Fs::mount(d), Err(Error::Checksum { block: 0 })));
-    // a validly sealed superblock claiming more blocks than the device has
-    let mut d = fresh(256, 16);
-    let sb = d.raw_mut(0);
-    sb[12..16].copy_from_slice(&1000u32.to_le_bytes());
-    let mut raw = [0u8; ffs::BLOCK_SIZE];
-    raw.copy_from_slice(sb);
-    ffs::seal(0, &mut raw);
-    d.raw_mut(0).copy_from_slice(&raw);
-    assert!(matches!(Fs::mount(d), Err(Error::BadSuperblock(_))));
+    v.remove(1).unwrap();
+    v.commit(3).unwrap();
+    // the space comes back to the next writer that needs it, without anyone calling idle
+    create(&mut v, 1);
+    v.write(1, 0, &pat(3, 250 * 4096)).unwrap();
+    v.commit(4).unwrap();
+    assert_eq!(
+        read_all(&mut mount(v.into_device()), 1).unwrap(),
+        pat(3, 250 * 4096)
+    );
 }
 
 #[test]
-fn journal_orders_flushes_before_commit() {
-    // Each metadata operation costs exactly four flushes: journal, commit, checkpoint, idle.
-    let mut fs = new_fs();
-    let before = fs.device().flushes;
-    fs.mkdir("/x").unwrap();
-    assert_eq!(fs.device().flushes - before, 4);
-    // failed operations commit nothing
-    let before = (fs.device().flushes, fs.device().writes);
-    assert_eq!(fs.mkdir("/x"), Err(Error::Exists));
-    assert_eq!((fs.device().flushes, fs.device().writes), before);
+fn a_file_with_no_links_is_reclaimed_at_mount() {
+    let mut v = mount(fresh(512));
+    create(&mut v, 1);
+    v.commit(1).unwrap();
+    let empty = v.free_blocks();
+    v.write(1, 0, &pat(1, 200_000)).unwrap();
+    v.set_inode(1, Kind::File, 0o644, 0, 0, 0, 0, 0).unwrap();
+    v.commit(2).unwrap();
+    let v = mount(v.into_device());
+    assert_eq!(v.inodes()[1].kind, None);
+    assert_eq!(v.free_blocks(), empty);
+}
+
+#[test]
+fn geometry_is_checked() {
+    assert_eq!(ffs::format(&mut RamDisk::new(8)), Err(Error::NoSpace));
+    assert!(Volume::mount(RamDisk::new(64), false, 0).is_err());
+    // a device that is smaller than the volume on it
+    let d = fresh(128);
+    let mut small = RamDisk::new(64);
+    for b in 0..64 {
+        small.raw_mut(b).copy_from_slice(d.raw(b));
+    }
+    assert_eq!(
+        Volume::mount(small, false, 0).err(),
+        Some(Error::Corrupt(
+            "the device is smaller than the volume on it"
+        ))
+    );
+}
+
+/// A device that fails the test if anything is written to it or flushed.
+struct Untouchable(RamDisk);
+
+impl BlockDevice for Untouchable {
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+    fn read_block(&mut self, block: u64, buf: &mut ffs::Block) -> Result<(), IoError> {
+        self.0.read_block(block, buf)
+    }
+    fn write_block(&mut self, block: u64, _: &ffs::Block) -> Result<(), IoError> {
+        panic!("block {block} of a read-only volume was written");
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        panic!("a read-only volume was flushed");
+    }
+}
+
+#[test]
+fn a_read_only_mount_reads_refuses_changes_and_never_writes() {
+    let mut v = mount(fresh(512));
+    create(&mut v, 1);
+    v.write(1, 0, &pat(1, 50_000)).unwrap();
+    create(&mut v, 2);
+    v.write(2, 0, &pat(2, 50_000)).unwrap();
+    v.set_inode(2, Kind::File, 0o644, 0, 0, 0, 0, 0).unwrap();
+    v.commit(1).unwrap();
+    // inode 2 has no links: a writable mount would have something to clean up
+    let mut v = Volume::mount(Untouchable(v.into_device()), true, CACHE).unwrap();
+    assert_eq!(read_all(&mut v, 1).unwrap(), pat(1, 50_000));
+    let ro = Err(Error::ReadOnly);
+    assert_eq!(v.write(1, 0, b"x"), ro);
+    assert_eq!(v.set_len(1, 3), ro);
+    assert_eq!(v.replace(1, b"x"), ro);
+    assert_eq!(v.transfer(1, 0), ro);
+    assert_eq!(v.remove(1), ro);
+    assert_eq!(v.write_meta(b"x"), ro);
+    assert_eq!(v.reserve_node(), ro);
+    assert_eq!(v.set_inode(3, Kind::File, 0, 0, 0, 1, 0, 0), ro);
+    assert_eq!(v.commit(2), ro);
+    assert!(!v.idle());
+    assert_eq!(read_all(&mut v, 1).unwrap(), pat(1, 50_000));
 }

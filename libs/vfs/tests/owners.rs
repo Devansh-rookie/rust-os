@@ -1,12 +1,14 @@
 //! Space is limited per owner as well as in total: one user who fills their share does not leave
 //! the other users, or the system, without room.
+#[path = "common/disk.rs"]
+mod disk;
 use perm::Cred;
 use vfs::{Errno, Vfs};
 
 const CAP: usize = 64 * 1024;
 
 fn fs() -> Vfs {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.capacity = CAP;
     v.metadata_capacity = CAP;
     v.mkdir("/", "/tmp", 0o777).unwrap();
@@ -151,6 +153,9 @@ fn giving_a_file_away_moves_what_it_costs() {
 
 #[test]
 fn a_restored_tree_is_charged_to_the_same_owners() {
+    if disk::on_disk() {
+        return; // saves and reloads with Vfs::restore, which is for a tree in memory; see persist
+    }
     let mut v = fs();
     let first = fill_contents(&mut v, 1000);
     let mut r = restored(&v);
@@ -198,6 +203,12 @@ fn the_books_match_a_recount_after_mixed_operations() {
     v.rmdir("/", "/tmp/a/empty").unwrap();
     v.unlink("/", "/tmp/a/link").unwrap();
     v.capacity = CAP;
+    // what is left: /tmp/a/one (500 bytes, 1002's) under two names, and the 100 bytes of what was
+    // two, which replaced 1001's file
+    assert_eq!(v.used_bytes(), 600);
+    if disk::on_disk() {
+        return; // the recount is made with Vfs::restore, which is for a tree in memory
+    }
     // the same questions, asked of the tree as it is and of a recount of it
     let recount = restored(&v);
     for uid in [1000, 1001, 1002] {

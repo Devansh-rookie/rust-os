@@ -1,4 +1,6 @@
 //! Sessions carry credentials and every file operation is checked against them.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 use perm::Cred;
@@ -29,7 +31,7 @@ impl T {
     /// Seeded the way a setup program would: /etc with passwd (644) and shadow (600, owned by
     /// authd), /home/alice (700), /tmp (777), /shared (770, group wheel).
     fn new() -> T {
-        let mut s = Server::new(1 << 20);
+        let mut s = disk::server(1 << 20);
         let v = s.vfs_mut();
         let mut add = |dir: bool, path: &str, mode: u16, uid: u32, gid: u32, data: &[u8]| {
             let ino = if dir {

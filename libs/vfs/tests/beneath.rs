@@ -1,6 +1,8 @@
 //! Confined ("beneath") resolution: the traversal rows of docs/SANDBOXING.md 9.1 that concern
 //! paths, every operation under confinement, and a model-based randomized test that no operation
 //! can read, change or even resolve to a node outside the root's subtree.
+#[path = "common/disk.rs"]
+mod disk;
 use perm::Cred;
 use std::collections::BTreeSet;
 use vfs::{Errno, Ino, Kind, Vfs};
@@ -20,7 +22,7 @@ struct World {
 }
 
 fn world() -> World {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.mkdir_p("/", "/etc", 0o755).unwrap();
     v.write_file("/", "/etc/shadow", b"secret", false).unwrap();
     v.chmod("/", "/etc/shadow", 0o600).unwrap();
@@ -392,7 +394,7 @@ fn outside_snapshot(v: &Vfs, inside: &BTreeSet<Ino>) -> Vec<(Ino, String)> {
 }
 
 fn random_world(r: &mut Rng) -> (Vfs, Ino) {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.mkdir_p("/", "/etc", 0o755).unwrap();
     v.write_file("/", "/etc/shadow", b"secret", false).unwrap();
     v.mkdir_p("/", "/outside/sub", 0o777).unwrap();

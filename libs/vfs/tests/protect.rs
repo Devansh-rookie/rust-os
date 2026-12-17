@@ -1,10 +1,12 @@
 //! The system paths (see vfs::SYSTEM_PATHS) cannot be removed, moved or replaced, whoever asks and
 //! however the path is spelled.
+#[path = "common/disk.rs"]
+mod disk;
 use vfs::{Errno, SYSTEM_PATHS, Vfs};
 
 /// A tree with every protected path, a file in each directory and an unprotected neighbour.
 fn system() -> Vfs {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     for d in [
         "/bin",
         "/etc",
@@ -295,7 +297,7 @@ fn children_of_protected_directories_stay_removable() {
 
 #[test]
 fn missing_protected_paths_are_refused_and_can_be_created_by_rename() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     // a protected name is refused (Perm) whether or not it exists yet
     assert_eq!(v.rmdir("/", "/etc"), Err(Errno::Perm));
     assert_eq!(v.unlink("/", "/etc/passwd"), Err(Errno::NoEnt));
@@ -309,7 +311,7 @@ fn missing_protected_paths_are_refused_and_can_be_created_by_rename() {
 
 #[test]
 fn protect_adds_paths_and_their_ancestors() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.mkdir_p("/", "/srv/data/keep", 0o755).unwrap();
     v.mkdir_p("/", "/srv/data/other", 0o755).unwrap();
     assert_eq!(v.protect("relative"), Err(Errno::Inval));

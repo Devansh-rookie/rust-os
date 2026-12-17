@@ -1,3 +1,5 @@
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 
@@ -12,7 +14,7 @@ struct T {
 impl T {
     fn new() -> T {
         T {
-            s: Server::new(1 << 20),
+            s: disk::server(1 << 20),
             buf: vec![0; BUF_SIZE],
         }
     }
@@ -267,7 +269,7 @@ fn sessions_are_isolated() {
 
 #[test]
 fn badge_zero_and_session_limit() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     assert_eq!(s.open_session(0, perm::Cred::ROOT).err(), Some(EPERM));
     for b in 1..=MAX_SESSIONS as u64 {
         assert!(s.open_session(b, perm::Cred::ROOT).is_ok());
@@ -284,7 +286,7 @@ fn badge_zero_and_session_limit() {
         "slot reusable after close"
     );
     // a request for a slot without a session is a protocol error
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     let mut buf = vec![0u8; 16];
     assert_eq!(
         s.handle(0, Request::Stat { path: "/" }, &mut buf).status,
@@ -418,7 +420,7 @@ fn directory_operations_and_errors() {
 #[test]
 fn disk_full_is_an_error_and_leaves_the_file_intact() {
     let mut t = T {
-        s: Server::new(10_000),
+        s: disk::server(10_000),
         buf: vec![0; BUF_SIZE],
     };
     let h = t.open(A, "/f", O_READ | O_WRITE | O_CREATE);
@@ -598,7 +600,7 @@ fn system_paths_are_protected_for_every_user_and_every_request() {
 
 #[test]
 fn a_non_root_user_gets_a_refusal_too() {
-    let mut s = Server::new(1 << 20);
+    let mut s = disk::server(1 << 20);
     let mut buf = vec![0u8; BUF_SIZE];
     let root = s.open_session(1, perm::Cred::ROOT).unwrap();
     for d in ["/etc", "/tmp"] {
@@ -653,4 +655,27 @@ fn rename_new_never_replaces_anything() {
     assert_eq!(t.call(A, Request::Stat { path: from }).status, ENOENT);
     let h = t.open(A, "/free", O_READ);
     assert_eq!(t.get(A, h, 0, 100), b"new");
+}
+
+#[test]
+fn statfs_describes_the_disk_and_is_not_for_confined_sessions() {
+    let mut s = disk::server(1 << 20);
+    s.bind(1, perm::Cred::ROOT).unwrap();
+    let slot = s.session_for(1).unwrap();
+    let mut buf = vec![0u8; BUF_SIZE];
+    let r = s.handle(slot, Request::StatFs, &mut buf);
+    assert_eq!(r.status, OK);
+    if disk::on_disk() {
+        assert_eq!(r.a, FsStat::BYTES as u64);
+        let stat = FsStat::from_bytes(buf[..FsStat::BYTES].try_into().unwrap());
+        assert_eq!((stat.block_size, stat.generation), (4096, 1));
+        assert!(stat.free_blocks > 0 && stat.free_blocks < stat.total_blocks);
+    } else {
+        assert_eq!(r.a, 0);
+    }
+    s.vfs_mut().mkdir("/", "/box", 0o755).unwrap();
+    s.bind_confined(2, perm::Cred::new(1000, 100, &[]).unwrap(), "/box")
+        .unwrap();
+    let confined = s.session_for(2).unwrap();
+    assert_eq!(s.handle(confined, Request::StatFs, &mut buf).status, EPERM);
 }

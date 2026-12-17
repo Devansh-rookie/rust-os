@@ -22,7 +22,7 @@ const F_RO: u32 = 1 << 5;
 const F_FLUSH: u32 = 1 << 9;
 /// Pages of the bounce buffer: caller memory is never handed to the device, so a caller bug or a
 /// timed-out request cannot make the device scribble over kernel memory it does not own.
-const BOUNCE_PAGES: usize = 8;
+const BOUNCE_PAGES: usize = 16;
 const BOUNCE_BYTES: usize = BOUNCE_PAGES * 4096;
 const STATUS_PENDING: u8 = 0xff; // not a valid virtio-blk status: tells us the device never wrote one
 /// How long a waiter polls before it starts sleeping between polls (well under a 10 ms tick).
@@ -333,24 +333,29 @@ pub enum ClaimError {
     NoDevice,
     /// A device is attached and the boot self-test did not accept it.
     Unusable,
-    ReadOnly,
     /// Another live process holds the device.
     Busy,
 }
 
+/// What the holder of the device is told about it.
+pub struct Claim {
+    /// Capacity in 4 KiB blocks.
+    pub blocks: u64,
+    /// The device refuses writes: the holder can only serve what is on it.
+    pub read_only: bool,
+}
+
 /// Gives the device to process `id` (at most one live holder: two file services on one disk
-/// would corrupt it). A holder that has died (`alive` says so) loses it. Returns the capacity in
-/// 4 KiB blocks. Callers decide who may ask; this only enforces exclusivity.
-pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
+/// would corrupt it). A holder that has died (`alive` says so) loses it. A read-only device can
+/// be claimed like any other; writes to it fail. Callers decide who may ask; this only enforces
+/// exclusivity.
+pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<Claim, ClaimError> {
     crate::sched::without_irq(|| {
         let geo = geometry().ok_or(if attached() {
             ClaimError::Unusable
         } else {
             ClaimError::NoDevice
         })?;
-        if geo.read_only {
-            return Err(ClaimError::ReadOnly);
-        }
         // compare-and-swap: two CPUs may both find the previous holder dead, only one may take over
         let mut cur = OWNER.load(Ordering::Acquire);
         loop {
@@ -358,7 +363,12 @@ pub fn claim(id: u32, alive: impl Fn(u32) -> bool) -> Result<u64, ClaimError> {
                 return Err(ClaimError::Busy);
             }
             match OWNER.compare_exchange(cur, u64::from(id), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(geo.capacity_sectors / blkdev::SECTORS_PER_BLOCK),
+                Ok(_) => {
+                    return Ok(Claim {
+                        blocks: geo.capacity_sectors / blkdev::SECTORS_PER_BLOCK,
+                        read_only: geo.read_only,
+                    });
+                }
                 Err(now) => cur = now,
             }
         }
@@ -441,26 +451,26 @@ fn with_dev<R>(f: impl FnOnce(&mut BlockDev) -> Result<R, BlkError>) -> Result<R
     })
 }
 
-/// Reads filesystem block `block` (4096 bytes).
-pub fn read_block(block: u64, buf: &mut [u8]) -> Result<(), BlkError> {
+/// Reads the filesystem blocks (4096 bytes each) from `block` on that fill `buf`.
+pub fn read_blocks(block: u64, buf: &mut [u8]) -> Result<(), BlkError> {
     with_dev(|d| {
         let s = block
             .checked_mul(blkdev::SECTORS_PER_BLOCK)
             .ok_or(BlkError::OutOfRange)?;
-        if buf.len() != BLOCK_SIZE {
+        if buf.is_empty() || !buf.len().is_multiple_of(BLOCK_SIZE) {
             return Err(BlkError::BadBlockBuffer);
         }
         d.read(s, buf)
     })
 }
 
-/// Writes filesystem block `block` (4096 bytes).
-pub fn write_block(block: u64, buf: &[u8]) -> Result<(), BlkError> {
+/// Writes `buf`, whole filesystem blocks, from block `block` on.
+pub fn write_blocks(block: u64, buf: &[u8]) -> Result<(), BlkError> {
     with_dev(|d| {
         let s = block
             .checked_mul(blkdev::SECTORS_PER_BLOCK)
             .ok_or(BlkError::OutOfRange)?;
-        if buf.len() != BLOCK_SIZE {
+        if buf.is_empty() || !buf.len().is_multiple_of(BLOCK_SIZE) {
             return Err(BlkError::BadBlockBuffer);
         }
         d.write(s, buf)

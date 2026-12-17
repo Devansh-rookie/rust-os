@@ -8,7 +8,6 @@ use authd::userdb::UserDb;
 use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
 use fsserver::Server;
-use persist::Store;
 use std::{cell::RefCell, rc::Rc};
 
 const CAPACITY: usize = 256 * 1024;
@@ -44,7 +43,6 @@ impl BlockDevice for Disk {
 /// request is answered. After `budget` requests the power is off.
 struct Machine {
     server: Server,
-    store: Store<Disk>,
     buf: Vec<u8>,
     budget: usize,
     requests: usize,
@@ -52,13 +50,16 @@ struct Machine {
 
 impl Machine {
     fn boot(disk: &Disk) -> Machine {
-        let opened = Store::open(disk.clone(), CAPACITY).expect("the disk opens");
+        let options = persist::Options {
+            capacity: Some((CAPACITY, CAPACITY)),
+            ..persist::Options::default()
+        };
+        let opened = persist::open(disk.clone(), options).expect("the disk opens");
         let mut server = Server::new(CAPACITY);
         *server.vfs_mut() = opened.vfs;
         server.bind(1, perm::Cred::ROOT).unwrap();
         Machine {
             server,
-            store: opened.store,
             buf: vec![0; BUF_SIZE],
             budget: usize::MAX,
             requests: 0,
@@ -73,7 +74,7 @@ impl Machine {
         let slot = self.server.session_for(1).unwrap();
         let reply = self.server.handle(slot, r, &mut self.buf);
         if r.mutates() {
-            self.store.commit_if_changed(self.server.vfs()).unwrap();
+            self.server.vfs_mut().commit().unwrap();
         }
         if reply.status < 0 {
             Err(reply.status)

@@ -66,6 +66,8 @@ fn main() {
         "false",
         "ln",
         "readlink",
+        "cksum",
+        "df",
     ];
     if selftest {
         names.extend([
