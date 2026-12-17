@@ -46,7 +46,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Kernel heap reserve: with less than 32 MiB of kernel heap free, calls that create kernel objects fail with ENOMEM for unprivileged processes. Page tables for shared-memory mappings are charged to the job, and a mapping that cannot be completed maps nothing.
 - Per-user quota in the file service: one user can take at most 3/8 of its space and metadata, all users together 7/8.
 - Logging out of a locked session requires the password. A disk that holds the accounts but cannot be used disables sign-in instead of offering a first password. Guessing under many made-up names no longer resets an account's failure count.
-- An Editor save goes only into the file that was opened, so another user who controls the directory cannot receive the text.
+- An Editor save goes only into the file that was opened, so another user who controls the directory cannot receive the text. If the file was replaced, the text is saved as a copy in the home directory instead.
 - TLS: certificates with nameConstraints are refused (they are not enforced), and the number of empty records or key updates a server can send in a row is limited.
 - DNS transaction ids and source ports come from a CSPRNG seeded by virtio-rng, and answers naming loopback or other special addresses are refused.
 
