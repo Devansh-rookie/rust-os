@@ -158,7 +158,7 @@ pub fn open<D: BlockDevice + 'static>(mut dev: D, options: Options) -> Result<Op
 fn capacity_of(total: u64, reserve: u64) -> (usize, usize) {
     let bytes = total.saturating_sub(2 + reserve) * BLOCK_SIZE as u64;
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-    (bytes, (bytes / 8).clamp(256 << 10, 16 << 20))
+    (bytes, (bytes / 8).clamp(256 << 10, 8 << 20))
 }
 
 type Loaded = (Vec<Option<vfs::Node>>, BTreeMap<Ino, Layout>);
