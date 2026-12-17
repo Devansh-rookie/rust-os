@@ -51,7 +51,9 @@ pub fn candidates<S: Sys>(sys: &mut S, cwd: &str, word: &str) -> Res<Vec<String>
     names.sort();
     let mut out = Vec::with_capacity(names.len());
     for n in names {
-        let is_dir = match resolve(&dir, &n).and_then(|p| sys.stat(&p)) {
+        // a link that leads nowhere is still a name
+        let found = resolve(&dir, &n).and_then(|p| sys.stat(&p).or_else(|_| sys.lstat(&p)));
+        let is_dir = match found {
             Ok(st) => st.kind == b'd',
             // a name that vanished between listing and looking is not offered
             Err(_) => continue,

@@ -64,6 +64,8 @@ fn main() {
         "uptime",
         "true",
         "false",
+        "ln",
+        "readlink",
     ];
     if selftest {
         names.extend([

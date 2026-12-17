@@ -1326,6 +1326,22 @@ impl Vfs {
             .map(|_| ())
     }
 
+    /// symlink with the new link owned by `uid` and `gid` from the start, and charged to them
+    /// (see [Vfs::mkdir_owned]).
+    pub fn symlink_owned(
+        &mut self,
+        target: &str,
+        cwd: &str,
+        path: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Res<()> {
+        let (p, name) = self.split_parent(cwd, path)?;
+        let kind = Kind::Symlink(target.to_string());
+        self.insert(p, &name, kind, 0o777, Some((uid, gid)))
+            .map(|_| ())
+    }
+
     pub fn readlink(&self, cwd: &str, path: &str) -> Res<String> {
         match &self.node(self.resolve(cwd, path, false)?)?.kind {
             Kind::Symlink(t) => Ok(t.clone()),

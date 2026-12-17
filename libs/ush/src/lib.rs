@@ -96,6 +96,14 @@ pub trait Sys {
     fn write(&mut self, f: &Self::File, off: u64, data: &[u8]) -> Res<usize>;
     fn close(&mut self, f: Self::File) -> Res<()>;
     fn stat(&mut self, path: &str) -> Res<StatInfo>;
+    /// Like stat, but of the name itself when it is a symbolic link.
+    fn lstat(&mut self, path: &str) -> Res<StatInfo>;
+    /// Makes a symbolic link at `path` naming `target`.
+    fn symlink(&mut self, target: &str, path: &str) -> Res<()>;
+    /// Gives the file `from` the second name `to`.
+    fn link(&mut self, from: &str, to: &str) -> Res<()>;
+    /// What the symbolic link `path` names (EINVAL if it is not one).
+    fn readlink(&mut self, path: &str) -> Res<String>;
     /// The index-th entry name of a directory (without . and ..), None past the end.
     fn read_dir(&mut self, path: &str, index: u32) -> Res<Option<String>>;
     fn mkdir(&mut self, path: &str) -> Res<()>;

@@ -773,6 +773,38 @@ impl Server {
                     .map_err(fail)?;
                 Ok(self.stat_reply(ino)?)
             }
+            Request::Lstat { path } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .map_err(fail)?;
+                Ok(self.stat_reply(ino)?)
+            }
+            Request::Readlink { path } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .map_err(fail)?;
+                let Kind::Symlink(target) = &self.vfs.node(ino).map_err(fail)?.kind else {
+                    return Err(Reply::err(EINVAL));
+                };
+                string_reply(target, buf)
+            }
+            Request::Symlink { target, path } => {
+                if target.is_empty() {
+                    return Err(Reply::err(ENOENT));
+                }
+                let cred = self.cred_of(slot)?;
+                self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
+                let path = self.path_arg(slot, path)?;
+                self.vfs
+                    .symlink_owned(target, "/", path, cred.uid(), cred.gid())
+                    .map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
+            Request::Link { from, to } => self.link(slot, from, to),
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
@@ -840,6 +872,41 @@ impl Server {
                 self.read_dir(slot, ino, index, buf)
             }
         }
+    }
+
+    /// A second name for a file. Who is not root may only link a file that is their own, or a
+    /// regular file they can already read and write: otherwise a name made now would keep a
+    /// program or a secret reachable after its owner thinks it is gone or closed.
+    fn link(&mut self, slot: usize, from: &str, to: &str) -> Result<Reply, Reply> {
+        let cred = self.cred_of(slot)?;
+        let confined = self.vfs.confinement_root().is_some();
+        let found = self
+            .path_arg(slot, from)
+            .and_then(|p| self.vfs.resolve_as(&cred, "/", p, false).map_err(fail));
+        let src = match found {
+            // confined: a source that cannot be named beneath the root is a file outside it
+            Err(r) if confined && (r.status == EACCES || r.status == EINVAL) => {
+                return Err(Reply::err(EPERM));
+            }
+            other => other?,
+        };
+        let node = self.vfs.node(src).map_err(fail)?;
+        if matches!(node.kind, Kind::Dir { .. }) {
+            return Err(Reply::err(EPERM));
+        }
+        if !cred.is_root() && node.uid != cred.uid() {
+            let open_to_caller = matches!(node.kind, Kind::File(_))
+                && self.vfs.check_access(&cred, src, Access::R).is_ok()
+                && self.vfs.check_access(&cred, src, Access::W).is_ok();
+            if confined || !open_to_caller {
+                return Err(Reply::err(EPERM));
+            }
+        }
+        self.parent_for_change(&cred, self.path_arg(slot, to)?)?;
+        self.vfs
+            .link("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
+            .map_err(fail)?;
+        Ok(Reply::new(OK, 0, 0))
     }
 
     /// The index-th name in directory `dir`: found from the session's previous answer when this
@@ -927,8 +994,11 @@ impl Server {
             .and_then(|s| s.handles.iter().position(|h| h.is_none()))
             .ok_or(Reply::err(EMFILE))?;
         let cred = self.cred_of(slot)?;
-        let ino = match self.vfs.resolve_as(&cred, "/", path, true) {
-            Ok(_) if flags & O_EXCL != 0 => return Err(Reply::err(EEXIST)),
+        // O_EXCL asks about the name itself: a symbolic link is something that exists, wherever it
+        // leads and whether or not it leads anywhere
+        let follow = flags & O_EXCL == 0;
+        let ino = match self.vfs.resolve_as(&cred, "/", path, follow) {
+            Ok(_) if !follow => return Err(Reply::err(EEXIST)),
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;

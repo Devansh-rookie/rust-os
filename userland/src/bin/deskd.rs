@@ -308,6 +308,9 @@ impl UserFs for UserSession<'_> {
         let st = self.0.stat(path).map_err(no)?;
         Ok((st.size, st.kind == b'd', st.mode))
     }
+    fn is_dir_name(&mut self, path: &str) -> Result<bool, i32> {
+        Ok(self.0.lstat(path).map_err(no)?.kind == b'd')
+    }
     fn ident(&mut self, path: &str) -> Result<Ident, i32> {
         let (ino, uid) = self.0.ident(path).map_err(no)?;
         Ok(Ident { ino, uid })

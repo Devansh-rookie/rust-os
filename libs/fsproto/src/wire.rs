@@ -170,6 +170,27 @@ pub enum Request<'a> {
     Fident {
         handle: u32,
     },
+    /// Creates a symbolic link at `path` that names `target`. The target is stored as given; it
+    /// is resolved (under the rules of whoever uses the link) only when the link is followed.
+    Symlink {
+        target: &'a str,
+        path: &'a str,
+    },
+    /// Gives the file named `from` the second name `to` (a hard link). A symbolic link as
+    /// `from` is not followed.
+    Link {
+        from: &'a str,
+        to: &'a str,
+    },
+    /// The target of the symbolic link `path`: the reply's name, or in the buffer when it is long
+    /// ([Reply::buffered]).
+    Readlink {
+        path: &'a str,
+    },
+    /// Stat of the name itself: a symbolic link in the last place is not followed.
+    Lstat {
+        path: &'a str,
+    },
     /// The index-th entry name of a directory (names only, sorted).
     ReadDir {
         path: &'a str,
@@ -252,6 +273,8 @@ impl Request<'_> {
             | Request::ReplaceFrom { .. }
             | Request::ReplaceFromIf { .. }
             | Request::Chmod { .. }
+            | Request::Symlink { .. }
+            | Request::Link { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
             | Request::AttachShm { .. }
@@ -261,6 +284,8 @@ impl Request<'_> {
             | Request::Stat { .. }
             | Request::Ident { .. }
             | Request::Fident { .. }
+            | Request::Readlink { .. }
+            | Request::Lstat { .. }
             | Request::ReadDir { .. }
             | Request::Whoami
             | Request::Owner { .. }
@@ -302,6 +327,10 @@ const OP_REPLACE_FROM: u8 = 26;
 const OP_REPLACE_FROM_IF: u8 = 27;
 const OP_IDENT: u8 = 28;
 const OP_FIDENT: u8 = 29;
+const OP_SYMLINK: u8 = 30;
+const OP_LINK: u8 = 31;
+const OP_READLINK: u8 = 32;
+const OP_LSTAT: u8 = 33;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -591,6 +620,24 @@ impl<'a> Request<'a> {
                 o.str(from)?;
                 o.str(to)?;
             }
+            Request::Symlink { target, path } => {
+                o.put(&[OP_SYMLINK])?;
+                o.str(target)?;
+                o.str(path)?;
+            }
+            Request::Link { from, to } => {
+                o.put(&[OP_LINK])?;
+                o.str(from)?;
+                o.str(to)?;
+            }
+            Request::Readlink { path } => {
+                o.put(&[OP_READLINK])?;
+                o.str(path)?;
+            }
+            Request::Lstat { path } => {
+                o.put(&[OP_LSTAT])?;
+                o.str(path)?;
+            }
             Request::Ident { path } => {
                 o.put(&[OP_IDENT])?;
                 o.str(path)?;
@@ -754,6 +801,16 @@ impl<'a> Request<'a> {
             }
             OP_IDENT => Request::Ident { path: i.str()? },
             OP_FIDENT => Request::Fident { handle: i.u32()? },
+            OP_SYMLINK => Request::Symlink {
+                target: i.str()?,
+                path: i.str()?,
+            },
+            OP_LINK => Request::Link {
+                from: i.str()?,
+                to: i.str()?,
+            },
+            OP_READLINK => Request::Readlink { path: i.str()? },
+            OP_LSTAT => Request::Lstat { path: i.str()? },
             OP_READDIR => {
                 let index = i.u32()?;
                 Request::ReadDir {
@@ -957,7 +1014,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 36] {
+    fn all() -> [Request<'static>; 40] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -967,6 +1024,16 @@ mod tests {
             },
             Request::Ident { path: "/a" },
             Request::Fident { handle: 3 },
+            Request::Symlink {
+                target: "../t",
+                path: "/l",
+            },
+            Request::Link {
+                from: "/a",
+                to: "/b",
+            },
+            Request::Readlink { path: "/l" },
+            Request::Lstat { path: "/l" },
             Request::RenameNew {
                 from: "/a",
                 to: "/b",

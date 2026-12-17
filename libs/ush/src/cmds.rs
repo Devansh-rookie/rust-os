@@ -93,9 +93,9 @@ impl<'a, S: Sys> Cx<'a, S> {
 }
 
 /// The utilities, in the order of their ids (the const parameter of `dispatch`).
-pub(crate) const NAMES: [&str; 21] = [
+pub(crate) const NAMES: [&str; 23] = [
     "echo", "cat", "ls", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "pwd", "stat", "wc", "head",
-    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false",
+    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false", "ln", "readlink",
 ];
 
 /// The id of a utility, usable in constants.
@@ -146,6 +146,8 @@ pub(crate) fn dispatch<S: Sys, const ID: usize>(cx: &mut Cx<'_, S>, args: &[Stri
         18 => uptime(cx, args),
         19 => no_args(cx, "true", args, 0),
         20 => no_args(cx, "false", args, 1),
+        21 => ln(cx, args),
+        22 => readlink(cx, args),
         _ => {
             cx.err("sh", "not a utility");
             127
@@ -374,18 +376,34 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        let st = match cx.sys.stat(&p) {
+        // a long listing is about the name it was given; a plain one is about what that leads to
+        let st = match if long {
+            cx.sys.lstat(&p)
+        } else {
+            cx.sys.stat(&p)
+        } {
             Ok(s) => s,
-            Err(e) => {
-                cx.err_path("ls", t, e);
-                status = 1;
-                continue;
-            }
+            // a link that leads nowhere is still a name that can be listed
+            Err(e) => match cx.sys.lstat(&p) {
+                Ok(s) if s.kind == b'l' => s,
+                _ => {
+                    cx.err_path("ls", t, e);
+                    status = 1;
+                    continue;
+                }
+            },
         };
         let mut ok = true;
         if st.kind != b'd' {
             let line = if long {
-                format!("{}{} {:>8} {t}\n", st.kind as char, perm(st.mode), st.size)
+                match long_line(cx, &p, &st, t) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        cx.err_path("ls", t, e);
+                        status = 1;
+                        continue;
+                    }
+                }
             } else {
                 format!("{t}\n")
             };
@@ -410,9 +428,12 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                     }
                 };
                 let line = if long {
-                    let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
+                    let child = join(&p, &n).and_then(|c| {
+                        let s = cx.sys.lstat(&c)?;
+                        long_line(cx, &c, &s, &n)
+                    });
                     match child {
-                        Ok(s) => format!("{}{} {:>8} {n}\n", s.kind as char, perm(s.mode), s.size),
+                        Ok(line) => line,
                         Err(e) => {
                             cx.err_path("ls", &n, e);
                             status = 1;
@@ -433,6 +454,15 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         }
     }
     status
+}
+
+/// One line of `ls -l`: type, mode, size and name, and for a symbolic link what it names.
+fn long_line<S: Sys>(cx: &mut Cx<'_, S>, path: &str, s: &StatInfo, name: &str) -> Res<String> {
+    let head = format!("{}{} {:>8} {name}", s.kind as char, perm(s.mode), s.size);
+    if s.kind == b'l' {
+        return Ok(format!("{head} -> {}\n", cx.sys.readlink(path)?));
+    }
+    Ok(head + "\n")
 }
 
 fn cat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -480,6 +510,8 @@ enum CopyErr {
     Temp(E),
     /// Replacing the target would give it another owner or group.
     Owner(E),
+    /// The target is a symbolic link.
+    Link,
 }
 
 /// Writes all of `src` into `dst` and closes `dst`, also on failure.
@@ -571,6 +603,10 @@ fn copy_file<S: Sys>(
     to: &str,
     src_mode: u16,
 ) -> Result<(), CopyErr> {
+    // replacing works by renaming over the name, which would replace a link and not its file
+    if cx.sys.lstat(to).is_ok_and(|st| st.kind == b'l') {
+        return Err(CopyErr::Link);
+    }
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
@@ -671,6 +707,10 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                         errmsg(e)
                     ),
                 ),
+                CopyErr::Link => cx.err(
+                    "cp",
+                    &format!("{to}: is a symbolic link (copy onto what it names, or remove it)"),
+                ),
                 CopyErr::Owner(e) => cx.err(
                     "cp",
                     &format!(
@@ -720,10 +760,11 @@ fn err_refusable<S: Sys>(cx: &mut Cx<'_, S>, who: &str, path: &str, e: E) {
     }
 }
 
-/// Removes a directory and everything below it that the file service allows. Each failure is
-/// reported on its own line and the walk continues with the siblings (a refused entry stays, so
-/// the next index moves on past it). Returns true when dir itself is gone. Depth is bounded by
-/// the path length limit.
+/// Removes a directory and everything below it that the file service allows. A symbolic link is
+/// removed as the name it is and never entered. Each failure is reported on its own line and the
+/// walk continues with the siblings (a refused entry stays, so the next index moves on past it).
+/// Returns true when dir itself is gone. The walk keeps its own stack: a path can name far more
+/// levels than a utility's call stack has room for.
 fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> bool {
     if vfs::is_system_path(dir) {
         cx.err(
@@ -732,53 +773,68 @@ fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> bool {
         );
         return false;
     }
-    let mut kept = 0u32;
-    loop {
-        let n = match cx.sys.read_dir(dir, kept) {
-            Ok(Some(n)) => n,
-            Ok(None) => break,
-            Err(e) => {
-                err_refusable(cx, "rm", dir, e);
-                return false;
-            }
-        };
-        let child = match join(dir, &n) {
-            Ok(c) => c,
-            Err(e) => {
-                err_refusable(cx, "rm", dir, e);
-                kept += 1;
+    let mut path = String::from(dir);
+    // the directories being emptied, outermost first: (length of its path, entries that stay)
+    let mut open: Vec<(usize, u32)> = alloc::vec![(path.len(), 0)];
+    while let Some(&mut (len, ref mut kept)) = open.last_mut() {
+        path.truncate(len);
+        let gone = match cx.sys.read_dir(&path, *kept) {
+            Ok(Some(n)) => {
+                let child = match join(&path, &n) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        err_refusable(cx, "rm", &path, e);
+                        *kept += 1;
+                        continue;
+                    }
+                };
+                match cx.sys.lstat(&child) {
+                    Err(e) => {
+                        err_refusable(cx, "rm", &child, e);
+                        *kept += 1;
+                    }
+                    Ok(st) if st.kind == b'd' => {
+                        if vfs::is_system_path(&child) {
+                            cx.err(
+                                "rm",
+                                &format!("refusing to remove protected system path '{child}'"),
+                            );
+                            *kept += 1;
+                        } else {
+                            path = child;
+                            open.push((path.len(), 0));
+                        }
+                    }
+                    Ok(_) => {
+                        if let Err(e) = cx.sys.unlink(&child) {
+                            err_refusable(cx, "rm", &child, e);
+                            *kept += 1;
+                        }
+                    }
+                }
                 continue;
             }
-        };
-        let gone = match cx.sys.stat(&child) {
-            Err(e) => {
-                err_refusable(cx, "rm", &child, e);
-                false
-            }
-            Ok(st) if st.kind == b'd' => remove_tree(cx, &child),
-            Ok(_) => match cx.sys.unlink(&child) {
+            // with anything kept, the refusals were reported and the directory cannot be empty
+            Ok(None) if *kept > 0 => false,
+            Ok(None) => match cx.sys.rmdir(&path) {
                 Ok(()) => true,
                 Err(e) => {
-                    err_refusable(cx, "rm", &child, e);
+                    err_refusable(cx, "rm", &path, e);
                     false
                 }
             },
+            Err(e) => {
+                err_refusable(cx, "rm", &path, e);
+                false
+            }
         };
-        if !gone {
-            kept += 1;
+        open.pop();
+        match open.last_mut() {
+            None => return gone,
+            Some((_, kept)) => *kept += u32::from(!gone),
         }
     }
-    if kept > 0 {
-        // the refusals were reported above; the directory cannot be empty
-        return false;
-    }
-    match cx.sys.rmdir(dir) {
-        Ok(()) => true,
-        Err(e) => {
-            err_refusable(cx, "rm", dir, e);
-            false
-        }
-    }
+    false
 }
 
 fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -814,7 +870,8 @@ fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         }
-        let st = match cx.sys.stat(&p) {
+        // the name itself: a symbolic link to a directory is removed, not emptied
+        let st = match cx.sys.lstat(&p) {
             Ok(s) => s,
             Err(ENOENT) if force => continue,
             Err(e) => {
@@ -942,6 +999,99 @@ fn touch<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
+/// `ln TARGET NAME` makes a hard link, `ln -s TARGET NAME` a symbolic one. When NAME is a
+/// directory the link is made inside it, under TARGET's own name.
+fn ln<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (flags, rest) = parse_opts!(cx, "ln", args, "s");
+    let [target, name] = rest else {
+        cx.err("ln", "usage: ln [-s] TARGET NAME");
+        return 2;
+    };
+    let Some(mut link) = abs(cx, "ln", name) else {
+        return 1;
+    };
+    if is_dir(cx, &link) {
+        let last = basename(target.trim_end_matches('/'));
+        if last.is_empty() || last == "." || last == ".." {
+            cx.err("ln", &format!("{target}: has no name to give the link"));
+            return 1;
+        }
+        link = match join(&link, last) {
+            Ok(l) => l,
+            Err(e) => {
+                cx.err_path("ln", name, e);
+                return 1;
+            }
+        };
+    }
+    let made = if flags.contains(&'s') {
+        // stored as typed: a relative target is relative to the directory of the link
+        if target.len() > MAX_PATH {
+            Err(ENAMETOOLONG)
+        } else {
+            cx.sys.symlink(target, &link)
+        }
+    } else {
+        let Some(from) = abs(cx, "ln", target) else {
+            return 1;
+        };
+        match cx.sys.lstat(&from) {
+            Ok(st) if st.kind == b'd' => {
+                cx.err(
+                    "ln",
+                    &format!("{target}: a directory cannot have a second name"),
+                );
+                return 1;
+            }
+            Ok(_) => cx.sys.link(&from, &link),
+            Err(e) => {
+                cx.err_path("ln", target, e);
+                return 1;
+            }
+        }
+    };
+    match made {
+        Ok(()) => 0,
+        Err(e) => {
+            cx.err_path("ln", &link, e);
+            1
+        }
+    }
+}
+
+/// `readlink NAME...` prints what each symbolic link names.
+fn readlink<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (_, rest) = parse_opts!(cx, "readlink", args, "");
+    if rest.is_empty() {
+        cx.err("readlink", "missing operand");
+        return 2;
+    }
+    let mut status = 0;
+    for a in rest {
+        let Some(p) = abs(cx, "readlink", a) else {
+            status = 1;
+            continue;
+        };
+        match cx.sys.readlink(&p) {
+            Ok(mut target) => {
+                target.push('\n');
+                if !cx.put_str(&target) {
+                    return 1;
+                }
+            }
+            Err(EINVAL) => {
+                cx.err("readlink", &format!("{a}: not a symbolic link"));
+                status = 1;
+            }
+            Err(e) => {
+                cx.err_path("readlink", a, e);
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
 fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (_, rest) = parse_opts!(cx, "stat", args, "");
     if rest.is_empty() {
@@ -954,7 +1104,7 @@ fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        match cx.sys.stat(&p) {
+        match cx.sys.lstat(&p) {
             Ok(s) => {
                 let kind = match s.kind {
                     b'd' => "directory",

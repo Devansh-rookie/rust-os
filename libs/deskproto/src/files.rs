@@ -24,6 +24,8 @@ use fsproto::wire::{EACCES, EEXIST, EISDIR, ENOENT, ESTALE};
 pub trait UserFs {
     /// Size, whether it is a directory, and the permission bits.
     fn stat(&mut self, path: &str) -> Result<(u64, bool, u16), i32>;
+    /// Whether the name itself is a directory: a symbolic link is not one, whatever it names.
+    fn is_dir_name(&mut self, path: &str) -> Result<bool, i32>;
     fn ident(&mut self, path: &str) -> Result<Ident, i32>;
     fn entry(&mut self, path: &str, index: u32) -> Result<Option<String>, i32>;
     fn read(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, i32>;
@@ -166,7 +168,7 @@ impl Files {
                 FsRep::Done
             }
             FsReq::Remove { path } => {
-                if fs.stat(&path)?.1 {
+                if fs.is_dir_name(&path)? {
                     fs.rmdir(&path)?;
                 } else {
                     fs.unlink(&path)?;

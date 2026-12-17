@@ -41,6 +41,10 @@ impl UserFs for Service {
         let st = StatInfo::from_reply(&self.call(Request::Stat { path })?);
         Ok((st.size, st.kind == b'd', st.mode))
     }
+    fn is_dir_name(&mut self, path: &str) -> Result<bool, i32> {
+        let st = StatInfo::from_reply(&self.call(Request::Lstat { path })?);
+        Ok(st.kind == b'd')
+    }
     fn ident(&mut self, path: &str) -> Result<Ident, i32> {
         let r = self.call(Request::Ident { path })?;
         Ok(Ident {
@@ -913,4 +917,24 @@ fn a_private_copy_is_nobody_elses_to_read() {
     d.remove(copy);
     assert_eq!(d.save_as(copy, "again", true, true), FsRep::Done);
     assert_eq!(d.look(copy), ("again".into(), (1000, 100), 0o600));
+}
+
+#[test]
+fn deleting_a_symbolic_link_deletes_the_link() {
+    let mut d = Desk::new();
+    d.file("/home/alice/kept", "text", (1000, 100), 0o644);
+    for (target, name) in [
+        ("/home", "to-dir"),
+        ("kept", "to-file"),
+        ("gone", "dangling"),
+    ] {
+        let path = format!("/home/alice/{name}");
+        d.fs.call(Request::Symlink {
+            target,
+            path: &path,
+        })
+        .unwrap();
+        assert_eq!(d.ask(FsReq::Remove { path }), FsRep::Done, "{name}");
+    }
+    assert_eq!(d.names("/home/alice"), ["kept"]);
 }

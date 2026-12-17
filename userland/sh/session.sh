@@ -109,6 +109,18 @@ rm -r /$N
 echo long-paths-status=$?
 unset N
 unset P
+echo read through a link > /ln-file
+ln -s /ln-file /ln-soft
+ln /ln-file /ln-hard
+readlink /ln-soft
+cat /ln-soft
+ls -l /ln-soft
+stat /ln-hard
+mkdir /ln-dir
+ln -s /ln-file /ln-dir/inside
+rm -r /ln-dir
+cat /ln-hard
+rm /ln-soft /ln-hard /ln-file
 mkdir /ft && stat /ft && rmdir /ft && tail -n 1 /test.sh && sleep 1 && uptime && echo 'sh: every utility ran'
 echo sh: session end
 exit 0

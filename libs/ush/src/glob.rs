@@ -233,7 +233,7 @@ pub fn expand<S: Sys>(
                 let mut kept = Vec::new();
                 for c in next {
                     let abs = path::resolve(cwd, &c).map_err(GlobError::Fs)?;
-                    match sys.stat(&abs) {
+                    match sys.lstat(&abs) {
                         Ok(_) => kept.push(c),
                         Err(fsproto::wire::ENOENT | fsproto::wire::ENOTDIR) => {}
                         Err(e) => return Err(GlobError::Fs(e)),

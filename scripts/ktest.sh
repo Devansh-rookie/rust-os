@@ -179,6 +179,8 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  await '$ ' && feed 'ln -s persist-token soft-link\n'
+  await '$ ' && feed 'ln persist-token hard-link\n'
   # programs from the filesystem (login-demo stored them): one that runs, one without the execute
   # bit, one that is not a program
   await '$ ' && feed "run /bin/diskprog one 'two words'\n"
@@ -303,6 +305,12 @@ done
 for l in "found at the end of a 3842-byte path" "h" "$(printf '%0255d' 0 | tr 0 n)" "3841" "long-paths-status=0"; do
   sh_line "$l"
 done
+# symbolic and hard links through sh, ln, readlink and vfsd; rm -r did not follow the link it removed
+for l in "/ln-file" "read through a link" "lrwxrwxrwx        8 /ln-soft -> /ln-file"; do
+  sh_line "$l"
+done
+sh_re '^/ln-hard: file, 20 bytes, mode 644, 2 links'
+[ "$(printf '%s\n' "$clean" | grep -cxF "read through a link")" = 2 ] || { echo "boot test FAILED: rm -r removed the file a symbolic link named"; exit 1; }
 sh_line 'sh: $HOME: variable is not set'
 sh_line "err-status=1"
 sh_line "cat: /nonexistent2: no such file or directory"
@@ -484,6 +492,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: starting a session for alice" 90
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
+    await '$ ' && feed 'readlink soft-link\n'
+    await '$ ' && feed 'cat soft-link\n'
+    await '$ ' && feed 'stat hard-link\n'
+    await '$ ' && feed 'echo one file, two names > hard-link\n'
+    await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'exit 0\n'
     await "login: done" 30
   }
@@ -515,6 +528,10 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
   printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
   p2 "^written by alice$"
+  [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
+  p2 "^persist-token$"
+  p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links"
+  p2 "^one file, two names$"
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
   p2 "^selftest: login OK "

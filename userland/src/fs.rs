@@ -252,6 +252,58 @@ impl Fs {
     }
 }
 
+/// The target of a symbolic link (fixed capacity, no allocation).
+pub struct LinkTarget {
+    buf: [u8; MAX_PATH],
+    len: usize,
+}
+
+impl LinkTarget {
+    pub fn as_str(&self) -> &str {
+        // checked to be UTF-8 when it was received
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl Fs {
+    /// Makes a symbolic link at `path` naming `target`, which is stored as given.
+    pub fn symlink(&self, target: &str, path: &str) -> Res<()> {
+        self.call(Request::Symlink { target, path }).map(|_| ())
+    }
+
+    /// Gives the file `from` the second name `to`.
+    pub fn link(&self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::Link { from, to }).map(|_| ())
+    }
+
+    /// Like stat, but of the name itself when it is a symbolic link.
+    pub fn lstat(&self, path: &str) -> Res<StatInfo> {
+        Ok(StatInfo::from_reply(&self.call(Request::Lstat { path })?))
+    }
+
+    pub fn readlink(&self, path: &str) -> Res<LinkTarget> {
+        let r = self.call(Request::Readlink { path })?;
+        let mut t = LinkTarget {
+            buf: [0; MAX_PATH],
+            len: 0,
+        };
+        match r.buffered() {
+            Some(len) if len > INLINE_MAX && len <= MAX_PATH => {
+                take_buffer(&mut t.buf[..len]);
+                t.len = len;
+            }
+            Some(_) => return Err(FsError(EPROTO)),
+            None => {
+                let name = r.name().as_bytes();
+                t.buf[..name.len()].copy_from_slice(name);
+                t.len = name.len();
+            }
+        }
+        check_string(&t.buf[..t.len])?;
+        Ok(t)
+    }
+}
+
 /// Copies the answer to the last request out of the buffer shared with the file service.
 fn take_buffer(out: &mut [u8]) {
     assert!(out.len() <= BUF_SIZE);

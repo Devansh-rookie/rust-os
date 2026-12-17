@@ -7,7 +7,7 @@
 //! error named here; the exit status is the number of the first check that did not.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use fsproto::wire::{EACCES, EINVAL, EPERM, O_CREATE, O_READ, O_WRITE};
+use fsproto::wire::{EACCES, EEXIST, EINVAL, ELOOP, EPERM, O_CREATE, O_EXCL, O_READ, O_WRITE};
 use sandbox::{Class, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
 use userland::*;
@@ -144,6 +144,73 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     // still inside after all that, and still working
     if fs.stat("note").is_err() {
         fail(22, "the root stopped working after the attempts");
+    }
+
+    // links: it may make them, and they lead nowhere outside the root
+    for (target, name) in [
+        ("/etc/shadow", "abs"),
+        ("../..", "up"),
+        ("loop2", "loop1"),
+        ("loop1", "loop2"),
+    ] {
+        if fs.symlink(target, name).is_err() {
+            fail(26, "cannot make a symbolic link in its root");
+        }
+    }
+    refused(
+        fs.open("abs", O_READ),
+        EACCES,
+        27,
+        "an absolute symlink was followed",
+    );
+    refused(
+        fs.stat("abs"),
+        EACCES,
+        27,
+        "stat through an absolute symlink",
+    );
+    for p in ["up/etc/shadow", "up/etc/canary", "up"] {
+        refused(
+            fs.open(p, O_READ),
+            EACCES,
+            27,
+            "a relative symlink led above the root",
+        );
+    }
+    refused(
+        fs.open("up/evil", O_WRITE | O_CREATE),
+        EACCES,
+        27,
+        "a file was created through a symlink",
+    );
+    refused(
+        fs.open("abs", O_WRITE | O_CREATE | O_EXCL),
+        EEXIST,
+        27,
+        "an exclusive create followed a symlink",
+    );
+    refused(fs.open("loop1", O_READ), ELOOP, 28, "a symlink loop");
+    for from in ["/etc/shadow", "../../etc/shadow", "up/etc/shadow"] {
+        refused(
+            fs.link(from, "stolen"),
+            EPERM,
+            29,
+            "a hard link to a file outside the root",
+        );
+    }
+    refused(
+        fs.link("note", "../note-out"),
+        EACCES,
+        29,
+        "a hard link made outside the root",
+    );
+    if fs.link("note", "note-again").is_err() {
+        fail(29, "cannot give its own file a second name");
+    }
+    for name in ["abs", "up", "loop1", "loop2", "note-again"] {
+        if fs.unlink(name).is_err() {
+            fail(29, "cannot remove a link it made");
+        }
     }
 
     // 2. it cannot give itself more
