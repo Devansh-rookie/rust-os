@@ -168,6 +168,15 @@ with tempfile.TemporaryDirectory(prefix="ferrite-bigfile-") as d:
         if (got, got_size) != (want, size):
             sys.exit("FAILED: read back %s %d, expected %s %d" % (got, got_size, want, size))
         print("read back: %s, %d bytes, as computed on the host (%.0f s)" % (got, got_size, secs), flush=True)
+        t0 = time.monotonic()
+        out = m.run("cp /root/a /root/c")
+        if "cp:" in out:
+            sys.exit("FAILED:\n" + out)
+        out = m.run("cksum /root/c")
+        if "%s %d /root/c" % (want, size) not in out:
+            sys.exit("FAILED: the copy differs:\n" + out)
+        print("copied with cp: identical (%.0f s with the checksum)" % (time.monotonic() - t0), flush=True)
+        m.run("rm /root/c")
     finally:
         m.close()
     # the machine was stopped without a word to it: what comes back is what was committed
