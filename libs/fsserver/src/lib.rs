@@ -916,6 +916,10 @@ impl Server {
             want = want.union(Access::W);
         }
         self.vfs.check_access(&cred, ino, want).map_err(fail)?;
+        // a handle for writing is refused here rather than at its first write
+        if flags & O_WRITE != 0 && self.vfs.read_only() {
+            return Err(Reply::err(EROFS));
+        }
         if flags & O_TRUNC != 0 {
             self.vfs.set_len(ino, 0).map_err(fail)?;
         }
