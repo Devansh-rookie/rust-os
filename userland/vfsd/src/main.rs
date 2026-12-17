@@ -80,19 +80,15 @@ impl Buf for ShmBuf {
         let (words, tail) = rest.as_chunks_mut::<8>();
         let mut at = off;
         for d in head {
-            // SAFETY: base..base+BUF_SIZE is the mapped buffer and `at` is inside it (checked above).
-            *d = unsafe { read_volatile(self.base.add(at)) };
+            *d = self.get::<u8>(at);
             at += 1;
         }
         for w in words {
-            // SAFETY: as above; base is page-aligned and `at` a multiple of 8, so the word is
-            // aligned, and its 8 bytes are inside the buffer.
-            *w = unsafe { read_volatile(self.base.add(at).cast::<u64>()) }.to_ne_bytes();
+            *w = self.get::<u64>(at).to_ne_bytes();
             at += 8;
         }
         for d in tail {
-            // SAFETY: as for the head.
-            *d = unsafe { read_volatile(self.base.add(at)) };
+            *d = self.get::<u8>(at);
             at += 1;
         }
     }
@@ -103,20 +99,32 @@ impl Buf for ShmBuf {
         let (words, tail) = rest.as_chunks::<8>();
         let mut at = off;
         for s in head {
-            // SAFETY: as in copy_out; the shared object was mapped writable.
-            unsafe { write_volatile(self.base.add(at), *s) };
+            self.put(at, *s);
             at += 1;
         }
         for w in words {
-            // SAFETY: as in copy_out (aligned, inside the buffer); the object was mapped writable.
-            unsafe { write_volatile(self.base.add(at).cast::<u64>(), u64::from_ne_bytes(*w)) };
+            self.put(at, u64::from_ne_bytes(*w));
             at += 8;
         }
         for s in tail {
-            // SAFETY: as for the head.
-            unsafe { write_volatile(self.base.add(at), *s) };
+            self.put(at, *s);
             at += 1;
         }
+    }
+}
+
+impl ShmBuf {
+    fn get<T: Copy>(&self, at: usize) -> T {
+        assert!(at + size_of::<T>() <= BUF_SIZE && at.is_multiple_of(align_of::<T>()));
+        // SAFETY: base..base+BUF_SIZE is the mapped buffer, base is page-aligned, and the value
+        // lies inside it and is aligned (checked above). Only called for u8 and u64, for which
+        // any bit pattern a client may put there is valid.
+        unsafe { read_volatile(self.base.add(at).cast::<T>()) }
+    }
+    fn put<T: Copy>(&mut self, at: usize, value: T) {
+        assert!(at + size_of::<T>() <= BUF_SIZE && at.is_multiple_of(align_of::<T>()));
+        // SAFETY: as in get; the shared object was mapped writable.
+        unsafe { write_volatile(self.base.add(at).cast::<T>(), value) };
     }
 }
 

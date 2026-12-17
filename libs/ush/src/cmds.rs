@@ -169,7 +169,13 @@ fn for_chunks<S: Sys>(
     src: &Src<'_>,
     mut f: impl FnMut(&mut Cx<'_, S>, &[u8]) -> bool,
 ) -> Result<(), E> {
-    let mut buf = alloc::vec![0u8; CHUNK];
+    // a file is read a transfer at a time; a stream hands over what it has
+    let size = if matches!(src, Src::Stdin) {
+        CHUNK
+    } else {
+        BULK
+    };
+    let mut buf = alloc::vec![0u8; size];
     let path = match src {
         Src::Stdin => loop {
             match cx.read_in(&mut buf)? {
@@ -193,7 +199,7 @@ fn for_chunks<S: Sys>(
     };
     let mut off = 0u64;
     let res = loop {
-        let want = usize::try_from(end - off).map_or(CHUNK, |left| left.min(CHUNK));
+        let want = usize::try_from(end - off).map_or(BULK, |left| left.min(BULK));
         if want == 0 {
             break Ok(());
         }

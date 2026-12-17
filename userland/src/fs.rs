@@ -208,9 +208,7 @@ impl Fs {
             0 => Ok(None),
             FsStat::BYTES => {
                 let mut b = [0u8; FsStat::BYTES];
-                // SAFETY: as in File::read: the transfer buffer is mapped at SHM_BASE and holds at
-                // least FsStat::BYTES bytes; the server is idle until the next request.
-                unsafe { core::ptr::copy_nonoverlapping(shm_slice(), b.as_mut_ptr(), b.len()) };
+                take_buffer(&mut b);
                 Ok(Some((FsStat::from_bytes(&b), r.b == 1)))
             }
             _ => Err(FsError(EPROTO)),
@@ -309,6 +307,14 @@ fn shm_slice() -> *mut u8 {
     SHM_BASE as *mut u8
 }
 
+/// Takes the data of the last answer out of the buffer shared with the file service.
+fn take_buffer(out: &mut [u8]) {
+    assert!(out.len() <= BUF_SIZE);
+    // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect and the
+    // data fits it; the server is idle until the next request.
+    unsafe { core::ptr::copy_nonoverlapping(shm_slice(), out.as_mut_ptr(), out.len()) };
+}
+
 impl File<'_> {
     pub fn handle(&self) -> u32 {
         self.h
@@ -343,9 +349,7 @@ impl File<'_> {
             if n > want {
                 return Err(FsError(EPROTO));
             }
-            // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect and
-            // n <= want <= BUF_SIZE; the server is idle until the next request.
-            unsafe { core::ptr::copy_nonoverlapping(shm_slice(), buf[done..].as_mut_ptr(), n) };
+            take_buffer(&mut buf[done..done + n]);
             done += n;
             if n < want {
                 break; // end of file
