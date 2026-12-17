@@ -4,7 +4,8 @@ Status: the kernel starts every CPU the device tree lists (PSCI CPU_ON), schedul
 them from one locked run queue with three priority classes, and boots and passes the whole boot test
 at 1, 2 and 4 CPUs (`KTEST_SMP=N sh scripts/ktest.sh`). Not done: per-CPU run queues and work stealing
 (a deliberate choice, see below), priority inheritance for IPC servers, CPU affinity, a shutdown path
-that parks the other CPUs first.
+that parks the other CPUs first. Open work is tracked in
+[#94](https://github.com/Himasnhu-AT/ferriteos/issues/94).
 
 ## Bring-up
 

@@ -5,13 +5,13 @@ All pure Rust, no_std, no build scripts that invoke a C/C++ compiler (enforced b
 | Crate | Used for | Notes |
 |---|---|---|
 | spin 0.10 | Mutex for frame allocator | tiny, widely used |
-| linked_list_allocator 0.10 | kernel heap | will be replaced by an own slab allocator in M13 |
+| linked_list_allocator 0.10 | kernel heap | |
 | font8x8 0.3 | legacy 8x8 bitmap font (used by `libs/gfx` for the headless compositor demo scene only; the desktop uses the baked fonts below) | data only, no code |
 
 Bundled data, not crates (see `NOTICE`): `libs/gfx/fonts/*.fgf` are anti-aliased glyph coverage atlases baked from Inter (UI, proportional) and JetBrains Mono (Terminal), both SIL OFL 1.1, by `tools/fontgen/gen.py` (developer tooling: Python with Pillow and fontTools, run by hand, not part of any build). Why baked bitmaps and no font crate: the kernel target is soft-float, so a run-time outline rasteriser would be slow and its float rounding could differ from the host; reading integer coverage tables gives bit-identical pixels on the host and on aarch64 (the desktop checksum is checked in both places), adds no third-party code to audit (no new `cargo vet` exemption, no new `cargo deny` licence) and costs about 260 KiB of read-only data. The price is fixed sizes (13 px UI and mono, 11 px captions, 24 px headings) and a Latin-1 plus a few symbols character set; other characters draw as a visible box.
 
-Planned (each needs an issue and review): aarch64-cpu, bitflags, fdt, RustCrypto (argon2, sha2, chacha20poly1305, subtle, zeroize), rand_chacha, smoltcp.
-Own implementations: MMU/page tables, frame allocator, desktop and graphics, IPC, filesystem.
+A new dependency needs an issue and review first.
+Own implementations: MMU/page tables, frame allocator, device tree parser, desktop and graphics, IPC, filesystem, network stack, cryptography and TLS.
 Rejected: any -sys crate, bindgen, libc, OpenSSL, C allocators.
 
 ## Supply-chain tooling

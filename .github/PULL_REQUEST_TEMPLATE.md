@@ -1,7 +1,10 @@
 ## What / why
 
-## Milestone / issue
-Closes #
+## Issue
+<!-- One checkbox from a subissue: keep "Part of", so merging does not close the whole subissue.
+     Use "Closes #N" only if this PR finishes the entire issue. -->
+Part of #
+Item:
 
 ## Checklist
 - [ ] `cargo fmt`, `clippy -D warnings`, host tests pass

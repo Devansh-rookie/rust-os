@@ -313,16 +313,17 @@ Each step is one PR-sized change with its own tests. "M" is the existing roadmap
 
 Order of value for the cost: S1-S4 close G1, G3-G6 (the cheap kernel changes with the biggest effect), S6-S8 close the file-service gaps, S9 gives the first end-to-end sandboxed app. S12-S15 depend on other milestones and are not blockers for a first sandboxed app.
 
-## 8. Mapping to the existing milestones
-- **M14 persistent system**: per-root quotas and the owner/mode of `/apps/<id>` must survive reboot; the install directory is part of the persistent layout. Do S6/S7 after the `vfsd`-on-`ffs` switch or keep them in-memory first.
-- **M15 SMP scheduler**: CPU share (S12), per-CPU accounting, priority inheritance for brokers (`appd`, `netd`, `vfsd`) so an app cannot starve a broker it is calling.
-- **M16 desktop**: window capability, trusted path, picker UI, read-only surface mappings (S14).
-- **M17 sockets/TCP** and **M12**: `netd` and host policy (S13).
-- **M18 crypto**: Ed25519 for install signatures (S15), entropy for uid-free nonces; a CSPRNG for audit chain keys.
-- **M19 remote access**: the SSH session is a `session` class process; remote logins must never create `system` processes.
-- **M20 isolation**: the bulk (S1-S8, S10): quotas, no ambient authority, registration capability, futexes (each shared futex word is shm and falls under 6.10).
-- **M21 hardening**: S16; sandbox escapes in this design need a kernel bug, so mitigations raise their cost.
-- **M22 CI**: S11 and S17; the escape suite runs in every matrix cell.
+## 8. Where the work is tracked
+
+The steps above were originally grouped by milestone (the "Milestone" column). Open work now lives in these issues:
+
+- [#87 Users & sandbox](https://github.com/Himasnhu-AT/ferriteos/issues/87): syscall allow-lists, directory capabilities, per-process limits, network permissions, signed manifests, audit log, the rest of the escape suite.
+- [#83 Apps as separate programs](https://github.com/Himasnhu-AT/ferriteos/issues/83): `appd`, the `.app` format, the user-space compositor and window capability.
+- [#82 Kernel: memory & processes](https://github.com/Himasnhu-AT/ferriteos/issues/82): futexes, including over shared memory (6.10).
+- [#94 Power & performance](https://github.com/Himasnhu-AT/ferriteos/issues/94): priority inheritance, so an app cannot starve a broker it is calling.
+- [#97 Security hardening](https://github.com/Himasnhu-AT/ferriteos/issues/97): ASLR, KASLR, PAC/BTI, permission prompts.
+
+One rule for remote access ([#64](https://github.com/Himasnhu-AT/ferriteos/issues/64)): an SSH session is a `session`-class process, and a remote login must never create a `system` process.
 
 ## 9. Test plan
 

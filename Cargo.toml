@@ -6,7 +6,7 @@ exclude = ["userland"]
 [workspace.package]
 edition = "2024"
 license = "BSD-3-Clause"
-repository = "https://github.com/Himasnhu-AT/rust-os"
+repository = "https://github.com/Himasnhu-AT/ferriteos"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

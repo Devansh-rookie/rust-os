@@ -1,13 +1,67 @@
 # Architecture notes
 
-## Display
+How Ferrite is put together today. Planned changes are in [ROADMAP.md](ROADMAP.md) and are marked as plans here.
+
+## What exists today
+
+Working and tested:
+- **Boot and memory:** higher-half kernel (TTBR1), W^X, no identity map, per-page audit at boot, frame allocator, heap, kernel stack guard pages.
+- **Processes:** EL0 programs from ELF, built in or read from the filesystem (`run /path args`; the execute bit is checked by the shell only, there is no `chmod` utility, and a normal boot puts nothing in `/bin`), preemptive scheduler on all CPUs, kill, wait, timeouts.
+- **IPC and capabilities:** endpoints, badges, rights that only shrink, shared memory, bounded tables, leak checks at the end of the boot test. Console input is a capability (console output is not), `ps` shows a process only the processes of its own uid, and every process has a syscall filter that can only narrow.
+- **Resource limits:** memory pages per job, processes per job, a kernel heap reserve (unprivileged processes get ENOMEM before the heap runs out) and filesystem space per user.
+- **File service:** `vfsd` with sessions per badge, bounded handle tables, access modes, shared-buffer transfers, permissions checked per path component.
+- **Users:** `authd` (Argon2id verified against RFC 9106 vectors), lockout, `login`, `sh`, uid/gid permission checks, home directories with mode 0700.
+- **Storage:** a virtio-blk driver and `ffs` (checksummed, journaled, fsck-checked; crash-tested at every write). `vfsd` keeps its tree on the disk as one snapshot file in an `ffs` volume, saved before a change is answered; the tree is limited to 1 MiB.
+- **Network:** virtio-net, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP (NewReno, window scaling, RFC 5961, randomised ISNs from virtio-rng) with capability-style sockets, loopback, and the `nc`, `wget` (http, and https with an explicit `--pin`, `--ca-ed25519` or `--insecure`) and `host` tools (host-tested, boot-tested against QEMU user networking). Without virtio-rng TCP and DNS are off. No UDP sockets, IPv6 or SACK; TLS 1.3 client only, Ed25519 certificates only.
+- **GUI:** the desktop (`libs/deskui`, host-tested, anti-aliased fonts, native 2x rendering) boots to a graphical login (Argon2id, lockout, Shut down / Restart), then shows the session user in the top bar with a clock (RTC), power (QEMU: AC only), network and
+  volume (no audio device: shown as such) tray, quick settings, minimise to the dock, Alt-Tab, and lock / log out (logging out of a locked session takes the password). The Terminal runs the EL0 `sh` on pipes as the signed-in user, and Files, Text Editor, Calculator and Settings work on the same file service through the session daemon `deskd`; files survive a reboot when there is a disk. If `vfsd`, `authd` or `deskd` dies, the desktop starts them again, up to five times in a row (not in an image without `dev-accounts` that has no disk, where the accounts die with them; the services of the `ferrite.login=1` console login are not supervised). The Editor saves a file in one step and never saves over a file that replaced the one it opened: it says so, and the next Ctrl+S writes the text as a copy in the home directory (also after the file service has been restarted). The names `.save~00` to `.save~99` in a home directory are reserved for saves in progress: at the first save of a session, empty ones are removed and ones with text in them (a save that was cut off) are renamed to a free `recovered-N.txt` in that directory.
+  Limits: the compositor (`libs/wm`) and the desktop are not connected (the desktop is drawn by the kernel); the apps have no rename, copy or selection, and their settings are not saved; no audio driver, no battery on QEMU, no password change; the PSCI calls behind the power buttons are boot-tested, clicking the buttons is not.
+
+Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes ([SMP.md](SMP.md)); the classes are weak by design (short aging) and have no host-independent test of their effect.
+
+### Signing in
+
+The desktop shows a login screen. `ferrite.login=1` (QEMU `-append`) starts the text login on the serial console instead. Both check the same
+`/etc/shadow` through `authd`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the accounts are
+installed once); without one it is in memory and is gone at power off.
+
+An image built without `dev-accounts` has one login account, root, and no built-in password. The login screen, or the console login, asks for root's
+first password (at least 8 bytes) and stores it with a random salt, which needs `virtio-rng-device`. If a disk is attached but the file service cannot use
+it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory at the desktop; the
+console login does not start on such a disk in either image.
+
+The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id (4 MiB, 2 passes; below the 19 MiB recommendation because a user image window is 8 MiB). The 4th wrong attempt locks the
+name for 3 s, then 6 s, 12 s, ...
+
+### Running a release image
+
+`sh scripts/release.sh` builds HEAD without any feature into `dist/`: `ferrite-<version>-kernel.bin`, a blank `ferrite-<version>-disk.img` and
+`SHA256SUMS`. With the desktop in a window:
+
+```sh
+qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -device virtio-gpu-device -device virtio-keyboard-device -device virtio-tablet-device -serial stdio
+```
+
+or in a terminal, with the login on the serial console:
+
+```sh
+qemu-system-aarch64 -M virt,gic-version=3 -cpu max -m 512M -kernel <kernel> -drive if=none,id=d0,file=<disk>,format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device -nographic -append ferrite.login=1
+```
+
+## Drivers, memory and display
 - `virtio.rs`: shared virtio-mmio transport (legacy v1 + modern v2). The split virtqueue itself is `libs/virtq` (host-tested, `forbid(unsafe_code)`: descriptor allocation, publishing, completions with the device-written id and index checked), used by the blk, net, rng, gpu and input drivers; timeouts, waiting and notification are each driver's own.
-- `virtio_net.rs`: virtio-net driver (polled, RX/TX queues, device-reported lengths validated). `netdev.rs`: owns the NIC and the `net::Stack` (`libs/net`: Ethernet, ARP, IPv4, ICMP echo, UDP, DHCP client, DNS stub resolver, all host-tested), the `netd` thread, and the `SYS_NET_INFO`/`SYS_NET_PING` backends used by the EL0 `ping` program. The driver is in the kernel because EL0 cannot map device registers or obtain DMA memory (see ROADMAP M12).
+- `virtio_net.rs`: virtio-net driver (polled, RX/TX queues, device-reported lengths validated). `netdev.rs`: owns the NIC and the `net::Stack` (`libs/net`: Ethernet, ARP, IPv4, ICMP echo, UDP, DHCP client, DNS stub resolver, all host-tested), the `netd` thread, and the `SYS_NET_INFO`/`SYS_NET_PING` backends used by the EL0 `ping` program. The driver is in the kernel because EL0 cannot map device registers or obtain DMA memory (see ROADMAP history, M12).
 - `gpu.rs`: virtio-gpu 2D driver. The host window size is read with GET_DISPLAY_INFO; a config-change event triggers a re-query, a new resource and a new scanout (live resize / fullscreen).
 - `display.rs`: picks virtio-gpu, falls back to ramfb (fixed 1280x800). The UI renders at a logical size and is pixel-doubled when the screen is >= 2560x1400.
 - `libs/kvm` (host-tested, `forbid(unsafe_code)`): higher-half layout (VA = KBASE + PA), checked address conversion, AArch64 descriptor encoding, the kernel page-table builder and a W^X auditor. `mm/mmu.rs` owns the static tables and system registers, `boot.rs` turns the MMU on and jumps to the higher half, and `mmu::selftest` re-audits the live tables at boot.
 - `libs/gfx` (host-tested, `forbid(unsafe_code)`): software canvas over a `&mut [u32]`/`Vec<u32>` with clipping, alpha, anti-aliased rounded rects/strokes/soft shadows/discs/capsules, anti-aliased proportional and monospace text from baked font atlases (`font.rs`: measure, fit, ellipsize, wrap, sub-pixel pen, visible fallback box), the arrow pointer, and the legacy 8x8 font (only used by the `wm` demo scene). `gfx.rs` in the kernel just aliases it onto a heap `Vec`; `display.rs` copies only the damaged rectangles to the framebuffer. `libs/deskui` (host-tested, `forbid(unsafe_code)`): the desktop shell as a library: window state, focus, grabs, layout on a 4/8 px grid, theme, damage tracking (`wm::Region`), painting of bar/windows/dock/pointer and of the window contents (the apps' logic is `libs/apps`), plus the headless demo scene whose checksum the host tests and the boot test pin. `deskui` also owns the session state machine (login, desktop, lock screen), the tray and quick settings, minimise and Alt-Tab, and scales all painting by an integer factor (`Gx`, native 2x fonts). `libs/power` and `libs/audio` are the power-supply and audio-device abstractions (QEMU: AC online, no battery, no audio device). `desktop.rs` keeps only input mapping, acting on session events, the statistics gatherer and the link to the session daemon (below); `power.rs` issues PSCI off/reset.
 - Real hardware note: DMA-visible buffers will need cache maintenance (not needed under QEMU TCG).
+
+## App loading
+
+Today: the desktop and its apps (`libs/deskui`, `libs/apps`) are linked into the kernel, and the userland programs (shell, utilities, services) are embedded in the kernel image as ELF bytes by `kernel/build.rs`. Changing any of them means building a new kernel image. `run /path` can start an ELF of up to 1 MiB from the file service.
+
+Planned ([#83](https://github.com/Himasnhu-AT/ferriteos/issues/83)): each app is a folder under `/apps/<Name>.app/` with a manifest, a binary and assets, started sandboxed by a launcher (`appd`) and drawing into a window from a user-space compositor. Services and system programs are loaded from `/system/`; the file service and what it needs to start come from a small boot image.
 
 ## Processes and system calls
 - Desktop services: `kernel/src/deskd.rs` starts and supervises `deskd` (`userland/src/bin/deskd.rs`, protocol and logic in `libs/deskproto`). `deskd` starts `vfsd` (on the disk when one is attached), the installer and `authd`, puts sign-ins to `authd`, runs the session's `sh -t` and carries out the apps' file requests as the signed-in user. With `ferrite.login=1` the console login owns these services instead and no `deskd` is started.

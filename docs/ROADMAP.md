@@ -1,4 +1,100 @@
-# Ferrite OS Roadmap
+# Ferrite OS roadmap
+
+Last updated: 17 December 2026.
+
+The work is tracked in GitHub issues. This file is the map: what we are building, in what order, and which issue to open. The checkboxes, and who is working on what, live in the issues.
+
+## Where we are
+
+Ferrite boots in QEMU (aarch64) to a graphical login and a desktop with a Terminal, Files, Text Editor, Calculator, Settings and System Monitor. It has users and permissions, a filesystem that survives reboots, TCP with a TLS 1.3 client, SMP, and the first pieces of the sandbox. The [architecture notes](ARCHITECTURE.md#what-exists-today) has the details and the tests behind each claim.
+
+The biggest things it does not do yet:
+
+- hold more than 1 MiB of files
+- run apps as separate programs (the desktop apps are compiled into the kernel)
+- run Linux software
+- boot on anything but QEMU
+
+## Where we are going
+
+| Release | Runs on | It is done when |
+|---|---|---|
+| **[Private beta](https://github.com/Himasnhu-AT/ferriteos/issues/79)** | QEMU | You open a terminal, run `apt install python3` and use it |
+| **[Public beta](https://github.com/Himasnhu-AT/ferriteos/issues/80)** | A supported ARM laptop, then x86-64 | You install it, get on WiFi and browse the web in Firefox |
+
+## Private beta: [#79](https://github.com/Himasnhu-AT/ferriteos/issues/79)
+
+| Subissue | What it gets us | Items |
+|---|---|---|
+| [#81 01 Storage & filesystem](https://github.com/Himasnhu-AT/ferriteos/issues/81) | Room for a real system: large files, long paths, locking | 11 |
+| [#82 02 Kernel: memory & processes](https://github.com/Himasnhu-AT/ferriteos/issues/82) | Threads, mmap, fork, signals, a clock | 13 |
+| [#83 03 Apps as separate programs](https://github.com/Himasnhu-AT/ferriteos/issues/83) | Apps live on disk and update without a reboot | 8 |
+| [#84 04 Desktop](https://github.com/Himasnhu-AT/ferriteos/issues/84) | Clipboard, multiple windows, app launcher | 5 |
+| [#85 05 Terminal & default apps](https://github.com/Himasnhu-AT/ferriteos/issues/85) | A terminal and default apps you can work in | 10 |
+| [#86 06 Networking](https://github.com/Himasnhu-AT/ferriteos/issues/86) | UDP, more connections, verified HTTPS | 10 |
+| [#87 07 Users & sandbox](https://github.com/Himasnhu-AT/ferriteos/issues/87) | Real accounts, every app sandboxed by default | 14 |
+| [#88 08 System services](https://github.com/Himasnhu-AT/ferriteos/issues/88) | Service manager, logs that survive a reboot, crash reports | 5 |
+| [#89 09 Linux compatibility & apt](https://github.com/Himasnhu-AT/ferriteos/issues/89) | Unmodified Linux binaries, without a VM | 10 |
+| [#90 10 Ship it](https://github.com/Himasnhu-AT/ferriteos/issues/90) | Contributor docs, user guide, a downloadable build | 6 |
+
+01 and 02 come first: most of the others wait on something in them, and 09 waits on both.
+
+## Public beta: [#80](https://github.com/Himasnhu-AT/ferriteos/issues/80)
+
+Starts after the private beta ships.
+
+| Subissue | What it gets us | Items |
+|---|---|---|
+| [#91 01 Boot: UEFI, ACPI, PCIe](https://github.com/Himasnhu-AT/ferriteos/issues/91) | Ferrite starts on real hardware | 6 |
+| [#92 02 Laptop devices](https://github.com/Himasnhu-AT/ferriteos/issues/92) | Disk, USB, keyboard, trackpad, display, audio | 10 |
+| [#93 03 WiFi & Bluetooth](https://github.com/Himasnhu-AT/ferriteos/issues/93) | Wireless networking and accessories | 6 |
+| [#94 04 Power & performance](https://github.com/Himasnhu-AT/ferriteos/issues/94) | Battery life, sleep, no polling | 9 |
+| [#95 05 Linux GUI apps & Firefox](https://github.com/Himasnhu-AT/ferriteos/issues/95) | Graphical Linux apps, ending with Firefox | 4 |
+| [#96 06 Desktop & network polish](https://github.com/Himasnhu-AT/ferriteos/issues/96) | Notifications, layouts, fonts, IPv6, software center | 12 |
+| [#97 07 Security hardening](https://github.com/Himasnhu-AT/ferriteos/issues/97) | ASLR/KASLR, signed releases, disk encryption | 8 |
+| [#98 08 Installer, updates, recovery](https://github.com/Himasnhu-AT/ferriteos/issues/98) | Install next to another OS, update, recover | 5 |
+| [#99 09 x86-64 support](https://github.com/Himasnhu-AT/ferriteos/issues/99) | Intel and AMD laptops. Deliberately last | 6 |
+
+## How apps will work
+
+Today the desktop apps are part of the kernel binary. We are moving to separate programs ([#83](https://github.com/Himasnhu-AT/ferriteos/issues/83)):
+
+```
+/system/kernel                only the kernel
+/system/services/             vfsd, authd, compositor
+/system/bin/                  sh, ls, cat
+/apps/Calculator.app/
+├── manifest                  what the app is allowed to do
+├── bin/calculator
+└── assets/
+```
+
+Updating an app means reopening it, updating a service means restarting it, and only a kernel update needs a reboot. Linux packages from apt keep their normal Linux layout.
+
+## Also in progress
+
+- [#64 SSH server and SFTP](https://github.com/Himasnhu-AT/ferriteos/issues/64), independent of both betas.
+
+## After the public beta
+
+Wanted, not scheduled and without issues yet: GPU acceleration, multiple monitors, accessibility, translations, printing, PDF and media apps, secure boot, mDNS and VPN, more laptop models.
+
+## How we work
+
+1. Open a subissue and pick an unchecked box.
+2. Comment `taking: <item>` so nobody doubles up.
+3. One checkbox = one PR. Write `Part of #N` in the PR, not `Closes #N`: the subissue stays open until all its boxes are done.
+4. Rules that apply to every PR: errors are explicit, parsers are strict, every `unsafe` block has a `SAFETY` comment, anything testable on the host is tested on the host, no test is skipped silently. Dependencies follow [DEPENDENCIES.md](DEPENDENCIES.md).
+
+---
+
+## History: milestones M0 to M23
+
+Before the two betas, work was planned as milestones M0 to M23. Source comments still cite those numbers, and the edge-case register is the record of which behaviour has a test. It is kept below as it was on 17 December 2026 and is **no longer the plan**; open work from it has moved into the issues above.
+
+<details>
+<summary>Milestones and edge-case register</summary>
+
 
 Memory-safe hobby OS in 100% Rust. Target: aarch64 on QEMU `virt` (HVF-accelerated on Apple Silicon). Microkernel-style: kernel does memory, scheduling, IPC and capabilities; drivers, filesystem, network and GUI are unprivileged userspace servers.
 
@@ -373,3 +469,5 @@ See DEPENDENCIES.md. Pure-Rust, `no_std`, minimal. No `-sys` crates, no libc, no
 Completed tasks (closed via PR): #3 higher-half kernel with W^X (see the M2 table for what is still P), #6 frame allocator, #9 exception vectors + fault reporting, #10 GICv3 + timer tick, #19 virtio-input, #20 virtio-gpu.
 Partly done (kept open): #4 (heap and guard pages done), #14/#18 (an EL0 shell with separate utility programs, concurrent pipes, redirects and strict globs over the file service is boot-tested; history, cursor keys, tab completion, `2>`/`2>&1` and variables are done in `sh -i`; the desktop's Terminal runs the same shell), #21 (done: canvas + anti-aliased fonts are the host-tested `gfx` crate, the desktop is the host-tested `deskui` crate).
 Partly done (kept open): #26/#27 (virtio-net driver, host-tested network stack with ARP/IPv4/ICMP/UDP/DHCP/DNS and an EL0 ping tool, boot-tested against QEMU slirp; TCP, TCP sockets and the nc/wget/host tools are described in the M17 table, UDP sockets and IPv6 are not done).
+
+</details>

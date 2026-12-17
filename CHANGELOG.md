@@ -50,18 +50,18 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - TLS: certificates with nameConstraints are refused (they are not enforced), and the number of empty records or key updates a server can send in a row is limited.
 - DNS transaction ids and source ports come from a CSPRNG seeded by virtio-rng, and answers naming loopback or other special addresses are refused.
 
-### Known gaps (hardening, see docs/ROADMAP.md M21)
+### Known gaps (hardening, tracked in #97)
 - No stack protector: it needs a nightly compiler for this target. The kernel relies on guard pages (fault-tested) and Rust's bounds checks.
 - No KASLR, user ASLR, PAC/BTI or sanitiser builds yet. Miri runs on a subset of the host-tested crates only.
 
 ## Version plan for the first beta
 
 The kernel crate is 0.0.3; library crates are 0.1.0 and are not published. To cut `v0.1.0-beta.1`:
-1. Land the milestone work intended for the beta and make sure the full CI matrix is green on `main`.
+1. Finish the private beta checklist (#79) and make sure CI is green on `main`.
 2. Set `version = "0.1.0-beta.1"` in `kernel/Cargo.toml` (the version `scripts/release.sh` stamps on the artifacts) and run `cargo update -w`
    so `Cargo.lock` follows; commit with the changelog section renamed to `[0.1.0-beta.1] - <date>`.
 3. Tag the commit `v0.1.0-beta.1` and push the tag. The release workflow refuses a tag that does not match `kernel/Cargo.toml`, rebuilds,
    checks reproducibility and attaches `ferrite-<version>-kernel.bin`, `ferrite-<version>-disk.img` and `SHA256SUMS` to a pre-release.
 4. After the tag, start the next cycle: add a fresh `[Unreleased]` section to this file.
 
-Artifacts are not signed yet (no signing key exists; Ed25519 arrives with M18). Verify downloads against `SHA256SUMS`.
+Artifacts are not signed yet (no signing key exists; tracked in #97). Verify downloads against `SHA256SUMS`.
