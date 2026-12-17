@@ -414,14 +414,6 @@ fn shm_slice() -> *mut u8 {
     SHM_BASE as *mut u8
 }
 
-/// Takes the data of the last answer out of the buffer shared with the file service.
-fn take_buffer(out: &mut [u8]) {
-    assert!(out.len() <= BUF_SIZE);
-    // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect and the
-    // data fits it; the server is idle until the next request.
-    unsafe { core::ptr::copy_nonoverlapping(shm_slice(), out.as_mut_ptr(), out.len()) };
-}
-
 impl File<'_> {
     pub fn handle(&self) -> u32 {
         self.h

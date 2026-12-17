@@ -494,7 +494,6 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         work = true;
         // whatever this request changes is stamped with the time it was made
         server.vfs_mut().now = clock_secs();
-        let mutates = req.mutates();
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
         let mut xfer = NO_CAP;
