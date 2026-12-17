@@ -729,3 +729,27 @@ fn a_tree_on_a_disk_behaves_like_one_in_memory() {
         }
     }
 }
+
+/// The sizes of the streams that are read into memory come from the disk: found by fuzzing.
+#[test]
+fn a_superblock_claiming_gigabytes_of_metadata_is_refused_before_anything_is_allocated() {
+    let disk = Mem::new(256);
+    drop(open(disk.clone(), Options::default()).unwrap());
+    // the size fields of the inode table (48) and of the metadata stream (64)
+    for (at, size) in [(64, 0x7b00_0000u64), (48, 0x0300_0000)] {
+        let bad = disk.copy();
+        {
+            let mut s = bad.0.borrow_mut();
+            for slot in s.data[..2 * BLOCK_SIZE].chunks_exact_mut(BLOCK_SIZE) {
+                if !slot.starts_with(b"FERRITE2") || slot[12..16] != [0; 4] {
+                    continue;
+                }
+                slot[at..at + 8].copy_from_slice(&size.to_le_bytes());
+                let crc = ffs::crc32c(&slot[..508]);
+                slot[508..512].copy_from_slice(&crc.to_le_bytes());
+            }
+        }
+        let e = open(bad, Options::default()).err().expect("it mounted");
+        assert!(!format!("{e}").contains("memory"), "{e}");
+    }
+}

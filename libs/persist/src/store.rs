@@ -195,10 +195,14 @@ fn load<D: BlockDevice>(vol: &mut Volume<D>) -> Result<Loaded, OpenError> {
                 vfs::Kind::Symlink(target)
             }
             Kind::Dir => {
-                if i.data.size > 64 << 20 {
+                // a directory has no holes: one the volume could not hold is damage
+                if i.data.size > (64 << 20).min(vol.total_blocks() * BLOCK_SIZE as u64) {
                     return Err(tree("directory is too large"));
                 }
-                let mut data = alloc::vec![0; i.data.size as usize];
+                let mut data = Vec::new();
+                data.try_reserve_exact(i.data.size as usize)
+                    .map_err(|_| Error::OutOfMemory)?;
+                data.resize(i.data.size as usize, 0);
                 vol.read(ino as u32, 0, &mut data)?;
                 let (layout, entries) = Layout::parse(&data).map_err(tree)?;
                 for &child in entries.values() {

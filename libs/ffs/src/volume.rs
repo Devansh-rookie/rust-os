@@ -140,6 +140,9 @@ pub struct Volume<D: BlockDevice> {
     stats: Stats,
 }
 
+/// Largest metadata stream that is read into memory.
+const MAX_META: u64 = 1 << 20;
+
 impl<D: BlockDevice> Volume<D> {
     /// Mounts the volume on `dev`, with room for `cache_blocks` blocks in the page cache.
     ///
@@ -187,6 +190,9 @@ impl<D: BlockDevice> Volume<D> {
             cache: Cache::new(cache_blocks),
             stats: Stats::default(),
         };
+        if sb.itable.size > sb.total_blocks * BS {
+            return Err(Error::Corrupt("inode table larger than the volume"));
+        }
         v.mark(sb.itable)?;
         v.mark(sb.meta)?;
         let slots = sb.itable.size as usize / INODE_SIZE;
@@ -491,6 +497,10 @@ impl<D: BlockDevice> Volume<D> {
 
     /// The contents of the metadata stream.
     pub fn read_meta(&mut self) -> Result<Vec<u8>, Error> {
+        // it has no holes, so a size the volume could not hold is damage, not something to allocate
+        if self.meta.size > MAX_META.min(self.total_blocks * BS) {
+            return Err(Error::Corrupt("metadata stream of an impossible size"));
+        }
         let len = usize::try_from(self.meta.size).map_err(|_| Error::TooLarge)?;
         let mut out = Vec::new();
         out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
