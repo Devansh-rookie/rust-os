@@ -287,7 +287,9 @@ impl<D: BlockDevice> Store<D> {
             };
             let n = u32::try_from(ino).map_err(|_| "inode number does not fit".to_string())?;
             let kind = match &node.kind {
-                vfs::Kind::File(_) | vfs::Kind::Stored(_) => Kind::File,
+                vfs::Kind::Stored(_) => Kind::File,
+                // its bytes would not reach the disk
+                vfs::Kind::File(_) => return Err("a file is held in memory".to_string()),
                 vfs::Kind::Dir { .. } => Kind::Dir,
                 vfs::Kind::Symlink(_) => Kind::Symlink,
             };

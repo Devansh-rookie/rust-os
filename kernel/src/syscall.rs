@@ -1264,6 +1264,11 @@ fn dispatch(f: &mut Frame) {
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
             // takes no arguments)
+            match blk_caller() {
+                Ok(id) if crate::virtio_blk::holds(id) => {}
+                Ok(_) => return f.x[0] = EPERM,
+                Err(e) => return f.x[0] = e,
+            }
             let bytes = match f.x[8] {
                 SYS_BLK_FLUSH => 0,
                 _ => match f.x[2] {
@@ -1271,12 +1276,6 @@ fn dispatch(f: &mut Frame) {
                     _ => return f.x[0] = EINVAL,
                 },
             };
-            let id = match blk_caller() {
-                Ok(id) if crate::virtio_blk::holds(id) => id,
-                Ok(_) => return f.x[0] = EPERM,
-                Err(e) => return f.x[0] = e,
-            };
-            let _ = id;
             match f.x[8] {
                 SYS_BLK_FLUSH => match crate::virtio_blk::flush() {
                     Ok(()) => 0,
