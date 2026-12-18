@@ -1,4 +1,6 @@
 //! One user's files do not use up the file service for everyone else.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::Server;
 use perm::Cred;
@@ -12,7 +14,7 @@ struct T {
 
 impl T {
     fn new() -> T {
-        let mut s = Server::new(CAP);
+        let mut s = disk::server(CAP);
         s.vfs_mut().mkdir("/", "/tmp", 0o777).unwrap();
         s.vfs_mut().chmod("/", "/tmp", 0o1777).unwrap();
         T {

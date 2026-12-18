@@ -86,3 +86,7 @@ jobs:
         run: sh scripts/fault-tests.sh
       - name: Power tests (PSCI shut down and restart reach QEMU)
         run: sh scripts/power-tests.sh
+      - name: Power-cut test (QEMU is killed while a file is being replaced; old or new, never a mix)
+        run: sh scripts/powercut-test.sh
+      - name: Large file test (64 MiB here, 1 GiB nightly; written, copied, read back after a reboot)
+        run: sh scripts/bigfile-test.sh 64

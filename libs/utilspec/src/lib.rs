@@ -25,7 +25,8 @@ use alloc::{string::String, vec::Vec};
 /// shell that started them.
 pub const UTILITIES: &[&str] = &[
     "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail", "grep",
-    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false",
+    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false", "ln", "readlink", "cksum",
+    "df",
 ];
 
 pub fn is_utility(name: &str) -> bool {
@@ -228,8 +229,9 @@ pub fn needs_fs(name: &str, args: &[String]) -> bool {
         .filter(|a| !(a.starts_with('-') && a.len() > 1))
         .count();
     match name {
-        "ls" | "cp" | "mv" | "rm" | "mkdir" | "rmdir" | "touch" | "stat" => true,
-        "cat" | "wc" | "head" | "tail" => operands > 0,
+        "ls" | "cp" | "mv" | "rm" | "mkdir" | "rmdir" | "touch" | "stat" | "ln" | "readlink"
+        | "df" => true,
+        "cat" | "wc" | "head" | "tail" | "cksum" => operands > 0,
         "grep" => operands > 1,
         _ => false,
     }

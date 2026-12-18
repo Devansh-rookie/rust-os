@@ -53,8 +53,49 @@ impl Buf for vec::Vec<u8> {
     }
 }
 
+/// Decodes a session's message. Strings too long for a message are at the start of the session's
+/// buffer (see [fsproto::wire]): they are copied into `scratch` once and validated there, because
+/// the client can change the buffer at any time. An error is the status to answer with: EPROTO
+/// for a message that does not decode, also one that refers to a buffer the session does not have.
+pub fn decode_request<'a>(
+    msg: &'a [u8],
+    buf: Option<&dyn Buf>,
+    scratch: &'a mut vec::Vec<u8>,
+) -> Result<Request<'a>, i32> {
+    let n = Request::spilled(msg).map_err(|_| EPROTO)?;
+    scratch.clear();
+    if n > 0 {
+        let buf = buf.filter(|b| n <= b.len()).ok_or(EPROTO)?;
+        scratch.resize(n, 0);
+        buf.copy_out(0, scratch);
+    }
+    Request::decode_with(msg, scratch).map_err(|_| EPROTO)
+}
+
+/// A handle's advisory lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Shared,
+    Exclusive,
+}
+
+impl Lock {
+    fn of(exclusive: bool) -> Lock {
+        if exclusive {
+            Lock::Exclusive
+        } else {
+            Lock::Shared
+        }
+    }
+    fn conflicts(self, other: Lock) -> bool {
+        self == Lock::Exclusive || other == Lock::Exclusive
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Handle {
+    /// The advisory lock taken through this handle: it goes when the handle does, however that is.
+    lock: Option<Lock>,
     ino: Ino,
     flags: u32,
 }
@@ -116,11 +157,27 @@ fn status(e: Errno) -> i32 {
         Errno::Loop => ELOOP,
         Errno::NameTooLong => ENAMETOOLONG,
         Errno::NoSpace => ENOSPC,
+        Errno::Io => EIO,
+        Errno::ReadOnly => EROFS,
     }
 }
 
 fn fail(e: Errno) -> Reply {
     Reply::err(status(e))
+}
+
+/// A reply that answers with a string: in the reply itself, or in the buffer when it does not fit.
+fn string_reply(s: &str, buf: &mut dyn Buf) -> Result<Reply, Reply> {
+    if s.len() <= INLINE_MAX {
+        return Reply::new(OK, 0, 0)
+            .with_name(s)
+            .map_err(|_| Reply::err(EINVAL));
+    }
+    if s.len() > buf.len() {
+        return Err(Reply::err(ENAMETOOLONG));
+    }
+    buf.copy_in(0, s.as_bytes());
+    Ok(Reply::in_buffer(s.len()))
 }
 
 /// Paths must be absolute: the server has no working directory (clients keep their own).
@@ -438,6 +495,11 @@ impl Server {
         }
     }
 
+    /// The badge of the session in `slot`, if there is one.
+    pub fn badge_of(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.badge)
+    }
+
     pub fn slot(&self, badge: u64) -> Option<usize> {
         self.sessions
             .iter()
@@ -613,6 +675,27 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 Ok(Reply::new(OK, cred.uid() as u64, cred.gid() as u64))
             }
+            Request::StatFs => {
+                self.unconfined(slot)?;
+                let Some(s) = self.vfs.fs_stats() else {
+                    return Ok(Reply::new(OK, 0, 0));
+                };
+                let stat = FsStat {
+                    block_size: s.block_size,
+                    total_blocks: s.total_blocks,
+                    free_blocks: s.free_blocks,
+                    cache_hits: s.cache_hits,
+                    device_reads: s.device_reads,
+                    device_writes: s.device_writes,
+                    generation: s.generation,
+                };
+                buf.copy_in(0, &stat.to_bytes());
+                Ok(Reply::new(
+                    OK,
+                    FsStat::BYTES as u64,
+                    u64::from(self.vfs.read_only()),
+                ))
+            }
             Request::Owner { path } => {
                 let cred = self.cred_of(slot)?;
                 let ino = self
@@ -740,6 +823,60 @@ impl Server {
                     .map_err(fail)?;
                 Ok(self.stat_reply(ino)?)
             }
+            Request::Lstat { path } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .map_err(fail)?;
+                Ok(self.stat_reply(ino)?)
+            }
+            Request::Readlink { path } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .map_err(fail)?;
+                let Kind::Symlink(target) = &self.vfs.node(ino).map_err(fail)?.kind else {
+                    return Err(Reply::err(EINVAL));
+                };
+                string_reply(target, buf)
+            }
+            Request::Symlink { target, path } => {
+                if target.is_empty() {
+                    return Err(Reply::err(ENOENT));
+                }
+                // A link outlives the session that made it and is followed with the rights of
+                // whoever opens it, so a confined session may only make links that stay beneath
+                // the directory they are in: relative, and without "..".
+                if self.vfs.confinement_root().is_some()
+                    && (target.starts_with('/') || target.split('/').any(|c| c == ".."))
+                {
+                    return Err(Reply::err(EPERM));
+                }
+                let cred = self.cred_of(slot)?;
+                self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
+                let path = self.path_arg(slot, path)?;
+                self.vfs
+                    .symlink_owned(target, "/", path, cred.uid(), cred.gid())
+                    .map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
+            Request::Link { from, to } => self.link(slot, from, to),
+            Request::Lock { handle, exclusive } => {
+                self.set_lock(slot, handle, Some(Lock::of(exclusive)))
+            }
+            Request::Unlock { handle } => self.set_lock(slot, handle, None),
+            Request::Touch { path } => {
+                let cred = self.cred_of(slot)?;
+                let path = self.path_arg(slot, path)?;
+                let ino = self.vfs.resolve_as(&cred, "/", path, true).map_err(fail)?;
+                if cred.uid() != self.vfs.node(ino).map_err(fail)?.uid {
+                    self.vfs.check_access(&cred, ino, Access::W).map_err(fail)?;
+                }
+                self.vfs.touch_ino(ino).map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
             Request::Mkdir { path } => {
                 let cred = self.cred_of(slot)?;
                 self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
@@ -804,14 +941,97 @@ impl Server {
                     .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
-                self.read_dir(slot, ino, index)
+                self.read_dir(slot, ino, index, buf)
             }
         }
     }
 
+    /// The sessions (by slot, each once) holding a lock that stands in the way of `handle` of
+    /// session `slot` taking a lock of this kind. The server program asks after EAGAIN, to find
+    /// out whether a holder has died: ending that session releases its locks.
+    pub fn lock_holders(&self, slot: usize, handle: u32, exclusive: bool) -> vec::Vec<usize> {
+        let mut found = vec::Vec::new();
+        let Ok(mine) = self.handle_of(slot, handle, 0) else {
+            return found;
+        };
+        for (s, session) in self.sessions.iter().enumerate() {
+            let Some(session) = session else { continue };
+            let blocks = session.handles.iter().enumerate().any(|(h, other)| {
+                (s, h) != (slot, handle as usize)
+                    && other.is_some_and(|o| {
+                        o.ino == mine.ino
+                            && o.lock.is_some_and(|l| l.conflicts(Lock::of(exclusive)))
+                    })
+            });
+            if blocks {
+                found.push(s);
+            }
+        }
+        found
+    }
+
+    fn set_lock(&mut self, slot: usize, handle: u32, lock: Option<Lock>) -> Result<Reply, Reply> {
+        self.handle_of(slot, handle, 0)?;
+        if let Some(want) = lock
+            && !self
+                .lock_holders(slot, handle, want == Lock::Exclusive)
+                .is_empty()
+        {
+            return Err(Reply::err(EAGAIN));
+        }
+        if let Some(h) = self.sessions[slot]
+            .as_mut()
+            .and_then(|s| s.handles[handle as usize].as_mut())
+        {
+            h.lock = lock;
+        }
+        Ok(Reply::new(OK, 0, 0))
+    }
+
+    /// A second name for a file. Who is not root may only link a file that is their own, or a
+    /// regular file they can already read and write: otherwise a name made now would keep a
+    /// program or a secret reachable after its owner thinks it is gone or closed.
+    fn link(&mut self, slot: usize, from: &str, to: &str) -> Result<Reply, Reply> {
+        let cred = self.cred_of(slot)?;
+        let confined = self.vfs.confinement_root().is_some();
+        let found = self
+            .path_arg(slot, from)
+            .and_then(|p| self.vfs.resolve_as(&cred, "/", p, false).map_err(fail));
+        let src = match found {
+            // confined: a source that cannot be named beneath the root is a file outside it
+            Err(r) if confined && (r.status == EACCES || r.status == EINVAL) => {
+                return Err(Reply::err(EPERM));
+            }
+            other => other?,
+        };
+        let node = self.vfs.node(src).map_err(fail)?;
+        if matches!(node.kind, Kind::Dir { .. }) {
+            return Err(Reply::err(EPERM));
+        }
+        if !cred.is_root() && node.uid != cred.uid() {
+            let open_to_caller = matches!(node.kind, Kind::File(_))
+                && self.vfs.check_access(&cred, src, Access::R).is_ok()
+                && self.vfs.check_access(&cred, src, Access::W).is_ok();
+            if confined || !open_to_caller {
+                return Err(Reply::err(EPERM));
+            }
+        }
+        self.parent_for_change(&cred, self.path_arg(slot, to)?)?;
+        self.vfs
+            .link("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
+            .map_err(fail)?;
+        Ok(Reply::new(OK, 0, 0))
+    }
+
     /// The index-th name in directory `dir`: found from the session's previous answer when this
     /// is the next index and no entry has changed since, by counting otherwise.
-    fn read_dir(&mut self, slot: usize, dir: Ino, index: u32) -> Result<Reply, Reply> {
+    fn read_dir(
+        &mut self,
+        slot: usize,
+        dir: Ino,
+        index: u32,
+        buf: &mut dyn Buf,
+    ) -> Result<Reply, Reply> {
         let name_changes = self.vfs.name_changes();
         let Some(s) = self.sessions[slot].as_mut() else {
             return Err(Reply::err(EPROTO));
@@ -839,9 +1059,7 @@ impl Server {
             name: String::from(name),
             name_changes,
         });
-        Reply::new(OK, 0, 0)
-            .with_name(name)
-            .map_err(|_| Reply::err(ENAMETOOLONG))
+        string_reply(name, buf)
     }
 
     /// Refuses (ENAMETOOLONG) moving a directory to where something below it would have a path
@@ -890,8 +1108,11 @@ impl Server {
             .and_then(|s| s.handles.iter().position(|h| h.is_none()))
             .ok_or(Reply::err(EMFILE))?;
         let cred = self.cred_of(slot)?;
-        let ino = match self.vfs.resolve_as(&cred, "/", path, true) {
-            Ok(_) if flags & O_EXCL != 0 => return Err(Reply::err(EEXIST)),
+        // O_EXCL asks about the name itself: a symbolic link is something that exists, wherever it
+        // leads and whether or not it leads anywhere
+        let follow = flags & O_EXCL == 0;
+        let ino = match self.vfs.resolve_as(&cred, "/", path, follow) {
+            Ok(_) if !follow => return Err(Reply::err(EEXIST)),
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
                 self.parent_for_change(&cred, path)?;
@@ -914,12 +1135,20 @@ impl Server {
             want = want.union(Access::W);
         }
         self.vfs.check_access(&cred, ino, want).map_err(fail)?;
+        // a handle for writing is refused here rather than at its first write
+        if flags & O_WRITE != 0 && self.vfs.read_only() {
+            return Err(Reply::err(EROFS));
+        }
         if flags & O_TRUNC != 0 {
             self.vfs.set_len(ino, 0).map_err(fail)?;
         }
         self.vfs.pin(ino).map_err(fail)?;
         if let Some(s) = self.sessions[slot].as_mut() {
-            s.handles[free] = Some(Handle { ino, flags });
+            s.handles[free] = Some(Handle {
+                lock: None,
+                ino,
+                flags,
+            });
         }
         Ok(Reply::new(OK, free as u64, 0))
     }
@@ -931,6 +1160,7 @@ impl Server {
             kind: st.kind as u8,
             mode: st.mode,
             nlink: st.nlink,
+            mtime: st.mtime,
         }
         .to_reply())
     }

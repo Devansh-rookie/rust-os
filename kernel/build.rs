@@ -64,6 +64,10 @@ fn main() {
         "uptime",
         "true",
         "false",
+        "ln",
+        "readlink",
+        "cksum",
+        "df",
     ];
     if selftest {
         names.extend([
@@ -83,6 +87,7 @@ fn main() {
             "vfs-demo",
             "vfs-client",
             "vfs-client2",
+            "lockcheck",
             "segv",
             "stress",
             "stress-worker",

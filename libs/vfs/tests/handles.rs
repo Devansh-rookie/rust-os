@@ -1,4 +1,6 @@
 //! Inode-level access used by the VFS server: offset reads/writes and unlink-while-open.
+#[path = "common/disk.rs"]
+mod disk;
 use vfs::{Errno, Vfs};
 
 fn file(v: &mut Vfs, path: &str) -> usize {
@@ -7,7 +9,7 @@ fn file(v: &mut Vfs, path: &str) -> usize {
 
 #[test]
 fn offset_read_and_write() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     let f = file(&mut v, "/a");
     assert_eq!(v.write_at(f, 0, b"hello").unwrap(), 5);
     assert_eq!(v.write_at(f, 10, b"world").unwrap(), 5); // gap is zero-filled
@@ -27,7 +29,7 @@ fn offset_read_and_write() {
 
 #[test]
 fn write_at_errors_leave_file_unchanged() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     v.capacity = 100;
     let f = file(&mut v, "/a");
     v.write_at(f, 0, b"abc").unwrap();
@@ -45,7 +47,7 @@ fn write_at_errors_leave_file_unchanged() {
 
 #[test]
 fn huge_lengths_are_no_space_not_overflow() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     let f = file(&mut v, "/a");
     v.write_at(f, 0, b"x").unwrap();
     assert_eq!(v.set_len(f, usize::MAX).err(), Some(Errno::NoSpace));
@@ -62,7 +64,7 @@ fn huge_lengths_are_no_space_not_overflow() {
 
 #[test]
 fn unlinked_open_file_survives_until_last_close() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     let f = file(&mut v, "/a");
     v.write_at(f, 0, b"data").unwrap();
     let used = v.used_bytes();
@@ -93,7 +95,7 @@ fn unlinked_open_file_survives_until_last_close() {
 
 #[test]
 fn pinned_file_with_remaining_link_is_not_freed_by_unpin() {
-    let mut v = Vfs::new();
+    let mut v = disk::vfs();
     let f = file(&mut v, "/a");
     v.link("/", "/a", "/b").unwrap();
     v.pin(f).unwrap();

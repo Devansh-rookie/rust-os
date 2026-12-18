@@ -28,7 +28,7 @@ pub struct Link {
 /// is a boot-time bug (no memory, program missing).
 pub fn spawn(disk: bool) -> Result<Link, String> {
     let args: &[&str] = if disk { &["--disk"] } else { &[] };
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(args, &mut blob).map_err(|_| "cannot encode deskd's arguments")?;
     let (cmd_r, cmd_w) = pipe::create().ok_or("no memory for the command pipe")?;
     let (ev_r, ev_w) = pipe::create().ok_or("no memory for the event pipe")?;

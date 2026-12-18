@@ -1,22 +1,22 @@
-//! Persistence of the file service's tree on an ffs volume.
+//! The file service's tree on a disk: a [vfs::Vfs] whose files live in an ffs volume.
 //!
-//! The file service keeps its tree in a [vfs::Vfs] (owners, modes, links and symlinks included,
-//! which ffs does not model). This crate saves that tree as one strictly encoded, versioned,
-//! checksummed snapshot file inside an ffs volume ([snap]) and decides, explicitly, what to do with
-//! the disk it is given ([Store::open]): a disk that is entirely zero is formatted, a disk with a
-//! valid filesystem is mounted (the journal is replayed by ffs, then the offline checker must find
-//! nothing wrong), and anything else is an error. A disk that fails verification is never
-//! reformatted: that would destroy what might still be recovered.
+//! [open] decides, explicitly, what to do with the disk it is given: a disk that is entirely zero
+//! is formatted (as is one whose formatting was cut short), a disk with a valid volume is mounted,
+//! and anything else is an error. A disk that fails verification is never reformatted: that would
+//! destroy what might still be recovered. A read-only disk is never written at all.
 //!
-//! Each [Store::commit] replaces the snapshot with `ffs::Fs::write_file`, which is crash-atomic: after
-//! a power cut the snapshot is entirely the old one or entirely the new one. The cost of a commit is
-//! the size of the whole tree, not of the change; the in-memory tree stays the authority.
+//! The tree it returns keeps names, owners and modes in memory and file contents on the disk, in
+//! the page cache as far as they have been read. [vfs::Vfs::commit] makes what has changed durable
+//! in one crash-atomic transaction: after a power cut the disk holds the tree as it was before or
+//! after it. The cost of a commit follows the size of the change: the inode table blocks of the
+//! nodes that changed, the directory blocks of the names that changed and the blocks of the file
+//! contents that changed, each with the indirect blocks above them.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
-pub mod snap;
+mod dir;
 mod store;
 
-pub use store::{CommitError, OpenError, Opened, Origin, Probe, SNAPSHOT_PATH, Store, probe};
+pub use store::{OpenError, Opened, Options, Origin, open};

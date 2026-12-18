@@ -1,4 +1,6 @@
 //! Listing a directory entry by entry must not cost the whole directory per entry.
+#[path = "common/disk.rs"]
+mod disk;
 use fsproto::wire::*;
 use fsserver::*;
 
@@ -13,7 +15,7 @@ fn entry(s: &mut Server, slot: usize, index: u32) -> Option<String> {
 }
 
 fn dir_with(n: usize) -> (Server, usize) {
-    let mut s = Server::new(16 << 20);
+    let mut s = disk::server(16 << 20);
     let v = s.vfs_mut();
     v.mkdir("/", "/d", 0o755).unwrap();
     for i in 0..n {

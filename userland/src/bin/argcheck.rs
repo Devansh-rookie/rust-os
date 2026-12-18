@@ -14,9 +14,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         exit(2)
     };
     // One write per line: concurrent programs share the console, and several small writes would
-    // interleave with their output. 32 arguments of at most 1024 bytes in total plus 3 bytes of
+    // interleave with their output. 32 arguments of at most MAX_BYTES in total plus 3 bytes of
     // framing each fit well inside the buffer.
-    let mut line = [0u8; 2048];
+    let mut line = [0u8; spawnargs::MAX_BYTES + 512];
     let mut n = 0;
     let mut put = |b: &[u8]| {
         line[n..n + b.len()].copy_from_slice(b);
@@ -39,7 +39,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         Some("empty-arg") => &["empty-arg", "", "x", ""],
         Some("sixteen") => &sixteen,
         Some("utf8") => &["utf8", "h\u{e9}llo", "\u{65e5}\u{672c}"],
-        // the longest argument that fits: 1023 bytes plus its terminator
+        // the longest argument that fits: MAX_BYTES - 1 bytes plus its terminator
         Some(s) if s.len() == spawnargs::MAX_BYTES - 1 && s.bytes().all(|b| b == b'm') => {
             exit(if a.len() == 1 { 0 } else { 1 })
         }

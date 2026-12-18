@@ -124,6 +124,22 @@ impl<'a> Sys for UserSys<'a> {
     fn stat(&mut self, path: &str) -> Res<fsproto::wire::StatInfo> {
         self.fs.stat(path).map_err(code)
     }
+    fn touch(&mut self, path: &str) -> Res<()> {
+        self.fs.touch(path).map_err(code)
+    }
+    fn lstat(&mut self, path: &str) -> Res<fsproto::wire::StatInfo> {
+        self.fs.lstat(path).map_err(code)
+    }
+    fn symlink(&mut self, target: &str, path: &str) -> Res<()> {
+        self.fs.symlink(target, path).map_err(code)
+    }
+    fn link(&mut self, from: &str, to: &str) -> Res<()> {
+        self.fs.link(from, to).map_err(code)
+    }
+    fn readlink(&mut self, path: &str) -> Res<String> {
+        let t = self.fs.readlink(path).map_err(code)?;
+        Ok(String::from(t.as_str()))
+    }
     fn read_dir(&mut self, path: &str, index: u32) -> Res<Option<String>> {
         Ok(self
             .fs

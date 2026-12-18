@@ -6,6 +6,9 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- A new filesystem (`ffs` version 2): copy-on-write, every block checksummed, files stored individually behind a page cache and limited by the size of the disk. **Disks formatted by earlier builds are refused** (and left untouched); delete `target/disk.img` to get a new one. A disk attached with `readonly=on` is served read-only.
+- Symbolic and hard links (`ln`, `ln -s`, `readlink`), names up to 255 bytes and paths up to 4096, advisory file locks, modification times from the real-time clock, `cksum` and `df`. New system calls: `SYS_CLOCK` (51), `SYS_PEER_DEAD` (52).
+- Tests: QEMU is killed in the middle of replacing a file (`scripts/powercut-test.sh`), a large file is compared across a reboot (`scripts/bigfile-test.sh`), and the disk format is fuzzed (`ffs` target).
 - Files saved at the desktop are kept on the virtio-blk disk and survive a reboot. The console login and the desktop check the same `/etc/shadow` through `authd`.
 - First boot without built-in passwords: an image built without the `dev-accounts` feature has only a root account and asks for its password at the login screen or the console login.
 - `run /path args` in the shell starts a program from a file on the file service (at most 1 MiB; the shell checks the execute bit). New system calls behind it and the items under Security: `SYS_SPAWN_IMAGE` (35), `SYS_FILTER` (33), `SYS_RECV_REPLY` (32), `SYS_SHM_MAP_EXACT` (29), `SYS_KILL_JOB` (30), `SYS_SPAWN_CAPS_USER` (31).

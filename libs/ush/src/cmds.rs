@@ -3,7 +3,7 @@
 //! streams: nothing here holds a whole input in memory except where the text says so.
 use crate::path::{basename, is_ancestor_or_same, join, resolve};
 use crate::stdio::Stdio;
-use crate::{CHUNK, E, ESRCH, Res, Sys, errmsg};
+use crate::{BULK, CHUNK, E, ESRCH, Res, Sys, errmsg};
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use fsproto::wire::*;
 
@@ -93,9 +93,10 @@ impl<'a, S: Sys> Cx<'a, S> {
 }
 
 /// The utilities, in the order of their ids (the const parameter of `dispatch`).
-pub(crate) const NAMES: [&str; 21] = [
+pub(crate) const NAMES: [&str; 25] = [
     "echo", "cat", "ls", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "pwd", "stat", "wc", "head",
-    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false",
+    "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false", "ln", "readlink", "cksum",
+    "df",
 ];
 
 /// The id of a utility, usable in constants.
@@ -146,6 +147,10 @@ pub(crate) fn dispatch<S: Sys, const ID: usize>(cx: &mut Cx<'_, S>, args: &[Stri
         18 => uptime(cx, args),
         19 => no_args(cx, "true", args, 0),
         20 => no_args(cx, "false", args, 1),
+        21 => ln(cx, args),
+        22 => readlink(cx, args),
+        23 => cksum(cx, args),
+        24 => df(cx, args),
         _ => {
             cx.err("sh", "not a utility");
             127
@@ -167,7 +172,13 @@ fn for_chunks<S: Sys>(
     src: &Src<'_>,
     mut f: impl FnMut(&mut Cx<'_, S>, &[u8]) -> bool,
 ) -> Result<(), E> {
-    let mut buf = alloc::vec![0u8; CHUNK];
+    // a file is read a transfer at a time; a stream hands over what it has
+    let size = if matches!(src, Src::Stdin) {
+        CHUNK
+    } else {
+        BULK
+    };
+    let mut buf = alloc::vec![0u8; size];
     let path = match src {
         Src::Stdin => loop {
             match cx.read_in(&mut buf)? {
@@ -191,7 +202,7 @@ fn for_chunks<S: Sys>(
     };
     let mut off = 0u64;
     let res = loop {
-        let want = usize::try_from(end - off).map_or(CHUNK, |left| left.min(CHUNK));
+        let want = usize::try_from(end - off).map_or(BULK, |left| left.min(BULK));
         if want == 0 {
             break Ok(());
         }
@@ -374,18 +385,34 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        let st = match cx.sys.stat(&p) {
+        // a long listing is about the name it was given; a plain one is about what that leads to
+        let st = match if long {
+            cx.sys.lstat(&p)
+        } else {
+            cx.sys.stat(&p)
+        } {
             Ok(s) => s,
-            Err(e) => {
-                cx.err_path("ls", t, e);
-                status = 1;
-                continue;
-            }
+            // a link that leads nowhere is still a name that can be listed
+            Err(e) => match cx.sys.lstat(&p) {
+                Ok(s) if s.kind == b'l' => s,
+                _ => {
+                    cx.err_path("ls", t, e);
+                    status = 1;
+                    continue;
+                }
+            },
         };
         let mut ok = true;
         if st.kind != b'd' {
             let line = if long {
-                format!("{}{} {:>8} {t}\n", st.kind as char, perm(st.mode), st.size)
+                match long_line(cx, &p, &st, t) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        cx.err_path("ls", t, e);
+                        status = 1;
+                        continue;
+                    }
+                }
             } else {
                 format!("{t}\n")
             };
@@ -410,9 +437,12 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                     }
                 };
                 let line = if long {
-                    let child = join(&p, &n).and_then(|c| cx.sys.stat(&c));
+                    let child = join(&p, &n).and_then(|c| {
+                        let s = cx.sys.lstat(&c)?;
+                        long_line(cx, &c, &s, &n)
+                    });
                     match child {
-                        Ok(s) => format!("{}{} {:>8} {n}\n", s.kind as char, perm(s.mode), s.size),
+                        Ok(line) => line,
                         Err(e) => {
                             cx.err_path("ls", &n, e);
                             status = 1;
@@ -433,6 +463,15 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         }
     }
     status
+}
+
+/// One line of `ls -l`: type, mode, size and name, and for a symbolic link what it names.
+fn long_line<S: Sys>(cx: &mut Cx<'_, S>, path: &str, s: &StatInfo, name: &str) -> Res<String> {
+    let head = format!("{}{} {:>8} {name}", s.kind as char, perm(s.mode), s.size);
+    if s.kind == b'l' {
+        return Ok(format!("{head} -> {}\n", cx.sys.readlink(path)?));
+    }
+    Ok(head + "\n")
 }
 
 fn cat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -480,11 +519,16 @@ enum CopyErr {
     Temp(E),
     /// Replacing the target would give it another owner or group.
     Owner(E),
+    /// The target is a symbolic link.
+    Link,
+    /// The target is a file with more than one name.
+    Shared,
 }
 
-/// Writes all of `src` into `dst` and closes `dst`, also on failure.
+/// Writes all of `src` into `dst` and closes `dst`, also on failure. The file passes through
+/// one buffer of a transfer's size, however large it is.
 fn copy_into<S: Sys>(cx: &mut Cx<'_, S>, src: &S::File, dst: S::File) -> Result<(), CopyErr> {
-    let mut buf = alloc::vec![0u8; CHUNK];
+    let mut buf = alloc::vec![0u8; BULK];
     let mut off = 0u64;
     let res = loop {
         match cx.sys.read(src, off, &mut buf) {
@@ -571,9 +615,15 @@ fn copy_file<S: Sys>(
     to: &str,
     src_mode: u16,
 ) -> Result<(), CopyErr> {
+    // replacing works by renaming over the name, which would replace a link and not its file
+    if cx.sys.lstat(to).is_ok_and(|st| st.kind == b'l') {
+        return Err(CopyErr::Link);
+    }
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
+        // the replacement would take over this name only, and leave the others the old contents
+        Ok(st) if st.nlink > 1 => Err(CopyErr::Shared),
         Ok(st) => replace_file(cx, &src, to, st.mode),
         // private until it is complete, then readable by whoever could read the source
         Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
@@ -671,6 +721,14 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                         errmsg(e)
                     ),
                 ),
+                CopyErr::Link => cx.err(
+                    "cp",
+                    &format!("{to}: is a symbolic link (copy onto what it names, or remove it)"),
+                ),
+                CopyErr::Shared => cx.err(
+                    "cp",
+                    &format!("{to}: has other names (hard links); remove it first"),
+                ),
                 CopyErr::Owner(e) => cx.err(
                     "cp",
                     &format!(
@@ -720,10 +778,11 @@ fn err_refusable<S: Sys>(cx: &mut Cx<'_, S>, who: &str, path: &str, e: E) {
     }
 }
 
-/// Removes a directory and everything below it that the file service allows. Each failure is
-/// reported on its own line and the walk continues with the siblings (a refused entry stays, so
-/// the next index moves on past it). Returns true when dir itself is gone. Depth is bounded by
-/// the path length limit.
+/// Removes a directory and everything below it that the file service allows. A symbolic link is
+/// removed as the name it is and never entered. Each failure is reported on its own line and the
+/// walk continues with the siblings (a refused entry stays, so the next index moves on past it).
+/// Returns true when dir itself is gone. The walk keeps its own stack: a path can name far more
+/// levels than a utility's call stack has room for.
 fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> bool {
     if vfs::is_system_path(dir) {
         cx.err(
@@ -732,53 +791,68 @@ fn remove_tree<S: Sys>(cx: &mut Cx<'_, S>, dir: &str) -> bool {
         );
         return false;
     }
-    let mut kept = 0u32;
-    loop {
-        let n = match cx.sys.read_dir(dir, kept) {
-            Ok(Some(n)) => n,
-            Ok(None) => break,
-            Err(e) => {
-                err_refusable(cx, "rm", dir, e);
-                return false;
-            }
-        };
-        let child = match join(dir, &n) {
-            Ok(c) => c,
-            Err(e) => {
-                err_refusable(cx, "rm", dir, e);
-                kept += 1;
+    let mut path = String::from(dir);
+    // the directories being emptied, outermost first: (length of its path, entries that stay)
+    let mut open: Vec<(usize, u32)> = alloc::vec![(path.len(), 0)];
+    while let Some(&mut (len, ref mut kept)) = open.last_mut() {
+        path.truncate(len);
+        let gone = match cx.sys.read_dir(&path, *kept) {
+            Ok(Some(n)) => {
+                let child = match join(&path, &n) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        err_refusable(cx, "rm", &path, e);
+                        *kept += 1;
+                        continue;
+                    }
+                };
+                match cx.sys.lstat(&child) {
+                    Err(e) => {
+                        err_refusable(cx, "rm", &child, e);
+                        *kept += 1;
+                    }
+                    Ok(st) if st.kind == b'd' => {
+                        if vfs::is_system_path(&child) {
+                            cx.err(
+                                "rm",
+                                &format!("refusing to remove protected system path '{child}'"),
+                            );
+                            *kept += 1;
+                        } else {
+                            path = child;
+                            open.push((path.len(), 0));
+                        }
+                    }
+                    Ok(_) => {
+                        if let Err(e) = cx.sys.unlink(&child) {
+                            err_refusable(cx, "rm", &child, e);
+                            *kept += 1;
+                        }
+                    }
+                }
                 continue;
             }
-        };
-        let gone = match cx.sys.stat(&child) {
-            Err(e) => {
-                err_refusable(cx, "rm", &child, e);
-                false
-            }
-            Ok(st) if st.kind == b'd' => remove_tree(cx, &child),
-            Ok(_) => match cx.sys.unlink(&child) {
+            // with anything kept, the refusals were reported and the directory cannot be empty
+            Ok(None) if *kept > 0 => false,
+            Ok(None) => match cx.sys.rmdir(&path) {
                 Ok(()) => true,
                 Err(e) => {
-                    err_refusable(cx, "rm", &child, e);
+                    err_refusable(cx, "rm", &path, e);
                     false
                 }
             },
+            Err(e) => {
+                err_refusable(cx, "rm", &path, e);
+                false
+            }
         };
-        if !gone {
-            kept += 1;
+        open.pop();
+        match open.last_mut() {
+            None => return gone,
+            Some((_, kept)) => *kept += u32::from(!gone),
         }
     }
-    if kept > 0 {
-        // the refusals were reported above; the directory cannot be empty
-        return false;
-    }
-    match cx.sys.rmdir(dir) {
-        Ok(()) => true,
-        Err(e) => {
-            err_refusable(cx, "rm", dir, e);
-            false
-        }
-    }
+    false
 }
 
 fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -814,7 +888,8 @@ fn rm<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         }
-        let st = match cx.sys.stat(&p) {
+        // the name itself: a symbolic link to a directory is removed, not emptied
+        let st = match cx.sys.lstat(&p) {
             Ok(s) => s,
             Err(ENOENT) if force => continue,
             Err(e) => {
@@ -913,7 +988,7 @@ fn rmdir<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     status
 }
 
-/// Creates missing files. The file service keeps no timestamps, so an existing file is left alone.
+/// Creates missing files, and sets the modification time of existing ones to now.
 fn touch<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
     let (_, rest) = parse_opts!(cx, "touch", args, "");
     if rest.is_empty() {
@@ -926,20 +1001,134 @@ fn touch<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        match cx.sys.open(&p, O_WRITE | O_CREATE) {
-            Ok(f) => {
-                if let Err(e) = cx.sys.close(f) {
-                    cx.err_path("touch", a, e);
-                    status = 1;
+        let done = match cx.sys.stat(&p) {
+            Ok(st) if st.kind == b'd' => Err(EISDIR),
+            Ok(_) => cx.sys.touch(&p),
+            Err(ENOENT) => cx
+                .sys
+                .open(&p, O_WRITE | O_CREATE)
+                .and_then(|f| cx.sys.close(f)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            cx.err_path("touch", a, e);
+            status = 1;
+        }
+    }
+    status
+}
+
+/// `ln TARGET NAME` makes a hard link, `ln -s TARGET NAME` a symbolic one. When NAME is a
+/// directory the link is made inside it, under TARGET's own name.
+fn ln<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (flags, rest) = parse_opts!(cx, "ln", args, "s");
+    let [target, name] = rest else {
+        cx.err("ln", "usage: ln [-s] TARGET NAME");
+        return 2;
+    };
+    let Some(mut link) = abs(cx, "ln", name) else {
+        return 1;
+    };
+    if is_dir(cx, &link) {
+        let last = basename(target.trim_end_matches('/'));
+        if last.is_empty() || last == "." || last == ".." {
+            cx.err("ln", &format!("{target}: has no name to give the link"));
+            return 1;
+        }
+        link = match join(&link, last) {
+            Ok(l) => l,
+            Err(e) => {
+                cx.err_path("ln", name, e);
+                return 1;
+            }
+        };
+    }
+    let made = if flags.contains(&'s') {
+        // stored as typed: a relative target is relative to the directory of the link
+        if target.len() > MAX_PATH {
+            Err(ENAMETOOLONG)
+        } else {
+            cx.sys.symlink(target, &link)
+        }
+    } else {
+        let Some(from) = abs(cx, "ln", target) else {
+            return 1;
+        };
+        match cx.sys.lstat(&from) {
+            Ok(st) if st.kind == b'd' => {
+                cx.err(
+                    "ln",
+                    &format!("{target}: a directory cannot have a second name"),
+                );
+                return 1;
+            }
+            Ok(_) => cx.sys.link(&from, &link),
+            Err(e) => {
+                cx.err_path("ln", target, e);
+                return 1;
+            }
+        }
+    };
+    match made {
+        Ok(()) => 0,
+        Err(e) => {
+            cx.err_path("ln", &link, e);
+            1
+        }
+    }
+}
+
+/// `readlink NAME...` prints what each symbolic link names.
+fn readlink<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (_, rest) = parse_opts!(cx, "readlink", args, "");
+    if rest.is_empty() {
+        cx.err("readlink", "missing operand");
+        return 2;
+    }
+    let mut status = 0;
+    for a in rest {
+        let Some(p) = abs(cx, "readlink", a) else {
+            status = 1;
+            continue;
+        };
+        match cx.sys.readlink(&p) {
+            Ok(mut target) => {
+                target.push('\n');
+                if !cx.put_str(&target) {
+                    return 1;
                 }
             }
+            Err(EINVAL) => {
+                cx.err("readlink", &format!("{a}: not a symbolic link"));
+                status = 1;
+            }
             Err(e) => {
-                cx.err_path("touch", a, e);
+                cx.err_path("readlink", a, e);
                 status = 1;
             }
         }
     }
     status
+}
+
+/// Seconds since the Unix epoch as a date and time: `2026-12-17 09:05:00 UTC`.
+fn utc(secs: u64) -> String {
+    let (days, time) = (secs / 86_400, secs % 86_400);
+    // civil date from a day count, on years that start in March so the leap day comes last
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
 }
 
 fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
@@ -954,7 +1143,7 @@ fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             status = 1;
             continue;
         };
-        match cx.sys.stat(&p) {
+        match cx.sys.lstat(&p) {
             Ok(s) => {
                 let kind = match s.kind {
                     b'd' => "directory",
@@ -962,8 +1151,11 @@ fn stat<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                     _ => "file",
                 };
                 if !cx.put_str(&format!(
-                    "{p}: {kind}, {} bytes, mode {:o}, {} links\n",
-                    s.size, s.mode, s.nlink
+                    "{p}: {kind}, {} bytes, mode {:o}, {} links, modified {}\n",
+                    s.size,
+                    s.mode,
+                    s.nlink,
+                    utc(s.mtime)
                 )) {
                     return 1;
                 }
@@ -1067,6 +1259,85 @@ fn wc<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
         return 1;
     }
     status
+}
+
+/// `cksum FILE...`: the CRC32C and the size of each file, read in one bounded buffer.
+fn cksum<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let (_, rest) = parse_opts!(cx, "cksum", args, "");
+    if rest.is_empty() {
+        cx.err("cksum", "usage: cksum FILE...");
+        return 2;
+    }
+    let mut buf = alloc::vec![0u8; BULK];
+    let mut status = 0;
+    for f in rest {
+        let Some(p) = abs(cx, "cksum", f) else {
+            status = 1;
+            continue;
+        };
+        match sum_file(cx, &p, &mut buf) {
+            Ok((crc, size)) => {
+                if !cx.put_str(&format!("{crc:08x} {size} {f}\n")) {
+                    return 1;
+                }
+            }
+            Err(e) => {
+                cx.err_path("cksum", f, e);
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn sum_file<S: Sys>(cx: &mut Cx<'_, S>, path: &str, buf: &mut [u8]) -> Res<(u32, u64)> {
+    let fh = cx.sys.open(path, O_READ)?;
+    let mut crc = ffs::Crc32c::new();
+    let mut off = 0u64;
+    let res = loop {
+        match cx.sys.read(&fh, off, buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                crc.update(&buf[..n]);
+                off += n as u64;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let closed = cx.sys.close(fh);
+    res?;
+    closed?;
+    Ok((crc.finish(), off))
+}
+
+/// `df`: how full the disk is, and what the page cache in front of it has done.
+fn df<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    if !args.is_empty() {
+        cx.err("df", "usage: df");
+        return 2;
+    }
+    let text = match cx.sys.statfs() {
+        Ok(None) => String::from("files are in memory only: there is no disk\n"),
+        Ok(Some((s, read_only))) => {
+            let kib = |blocks: u64| blocks.saturating_mul(s.block_size) / 1024;
+            format!(
+                "disk: {} KiB, {} KiB free, {}, generation {}\n\
+                 cache: {} blocks from memory, {} read from disk, {} written\n",
+                kib(s.total_blocks),
+                kib(s.free_blocks),
+                if read_only { "read-only" } else { "read-write" },
+                s.generation,
+                s.cache_hits,
+                s.device_reads,
+                s.device_writes
+            )
+        }
+        Err(e) => {
+            cx.err("df", errmsg(e));
+            return 1;
+        }
+    };
+    if cx.put_str(&text) { 0 } else { 1 }
 }
 
 /// The last `n` lines seen so far, back to back in one buffer of [TAIL_MAX] bytes that never grows:
@@ -1342,6 +1613,22 @@ fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dates() {
+        for (secs, want) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (86_399, "1970-01-01 23:59:59 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00:00 UTC"),
+            (1_700_000_000, "2023-11-14 22:13:20 UTC"),
+            (1_798_761_599, "2026-12-31 23:59:59 UTC"),
+            (1_798_761_600, "2027-01-01 00:00:00 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(super::utc(secs), want);
+        }
+    }
+
     use super::*;
 
     fn text(w: &TailWindow) -> Vec<u8> {

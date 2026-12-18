@@ -336,7 +336,7 @@ fn kill_race_selftest() {
     let cases: [(&str, &[&str]); 2] = [("blocker-recv", &[]), ("sandbox-probe", &["nap"])];
     for (program, args) in cases {
         let image = proc::find_program(program).expect("embedded test program");
-        let mut blob = [0u8; spawnargs::MAX_BYTES];
+        let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
         let n = spawnargs::encode(args, &mut blob).expect("test arguments");
         sched::KILL_BEFORE_WAIT.store(true, Relaxed);
         let id = proc::spawn_elf(
@@ -415,7 +415,7 @@ fn confinement_selftest() {
     settle();
     let (read, write) = pipe::create().expect("pipe");
     let image = proc::find_program("sandbox-probe").expect("embedded test program");
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
     let cap = ipc::Cap {
         obj: ipc::Obj::Pipe(write),
@@ -483,7 +483,7 @@ fn exec_selftest() {
     );
     let (read, write) = pipe::create().expect("pipe");
     let image = proc::find_program("exec-probe").expect("embedded test program");
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
     let cap = ipc::Cap {
         obj: ipc::Obj::Pipe(write),
@@ -698,6 +698,20 @@ fn ipc_selftest() {
         ok_sh + 3,
         "the shell session did not finish"
     );
+    // advisory file locks: lockcheck and the child that waits for a lock exit with status 0 (the
+    // child that holds one is killed, and so is vfsd)
+    let ok_lock = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("lockcheck").unwrap_or_else(|e| panic!("spawn lockcheck: {e}"));
+    let t_lock = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_lock + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_lock + 2 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_lock + 2,
+        "the file lock test did not finish"
+    );
+    settle();
     login_selftest();
     deskd_selftest::run();
     // only on the boot of the persistence test that may write to the disk

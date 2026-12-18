@@ -93,6 +93,15 @@ pub const SYS_NET_DROP: u64 = 49;
 /// -EINVAL for a bad length, -EFAULT for a bad buffer. Open to every process (it grants no authority).
 pub const SYS_GETRANDOM: u64 = 50;
 
+/// Returns the wall-clock time in whole seconds since the Unix epoch (UTC), from the PL031
+/// real-time clock. Open to every process (it grants no authority).
+pub const SYS_CLOCK: u64 = 51;
+
+/// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
+/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// a client's reply endpoint to learn that the client died while holding something.
+pub const SYS_PEER_DEAD: u64 = 52;
+
 // the numbers the filter rules are written in, and the range a filter mask can cover
 const _: () = {
     use sandbox::filter as f;
@@ -164,6 +173,8 @@ const _: () = {
         SYS_RESOLVE,
         SYS_NET_DROP,
         SYS_GETRANDOM,
+        SYS_CLOCK,
+        SYS_PEER_DEAD,
         SYS_BLK_OPEN,
         SYS_BLK_READ,
         SYS_BLK_WRITE,
@@ -400,22 +411,19 @@ fn blk_err(e: blkdev::BlkError) -> u64 {
     }
 }
 
-fn blk_open() -> u64 {
-    let id = match blk_caller() {
-        Ok(id) => id,
-        Err(e) => return e,
-    };
+/// Claims the block device for the caller: its size in blocks, and whether it is read-only.
+fn blk_open() -> Result<crate::virtio_blk::Claim, u64> {
+    let id = blk_caller()?;
     let alive = |other: u32| {
         sched::snapshot()
             .iter()
             .any(|t| t.0 == other && t.2 != sched::State::Dead)
     };
     match crate::virtio_blk::claim(id, alive) {
-        Ok(blocks) => blocks,
-        Err(crate::virtio_blk::ClaimError::NoDevice) => ENODEV,
-        Err(crate::virtio_blk::ClaimError::Unusable) => EIO,
-        Err(crate::virtio_blk::ClaimError::ReadOnly) => EROFS,
-        Err(crate::virtio_blk::ClaimError::Busy) => EBUSY,
+        Ok(claim) => Ok(claim),
+        Err(crate::virtio_blk::ClaimError::NoDevice) => Err(ENODEV),
+        Err(crate::virtio_blk::ClaimError::Unusable) => Err(EIO),
+        Err(crate::virtio_blk::ClaimError::Busy) => Err(EBUSY),
     }
 }
 
@@ -646,6 +654,21 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_GETPID => 500 + current_id() as u64,
         SYS_UPTIME => crate::desktop::uptime_ms(),
+        SYS_CLOCK => crate::sys::unix_time(),
+        SYS_PEER_DEAD => {
+            let Some(Cap {
+                obj: Obj::Endpoint(ep),
+                rights,
+                ..
+            }) = cap_of(a0)
+            else {
+                return f.x[0] = EBADF;
+            };
+            if rights & ipc::R_SEND == 0 {
+                return f.x[0] = EPERM;
+            }
+            u64::from(ipc::peer_is_dead(&ep))
+        }
         SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
         SYS_SEND => {
             // a0 = endpoint, a1/a2 = message, a3 = capability to transfer (or -1)
@@ -1256,30 +1279,44 @@ fn dispatch(f: &mut Frame) {
             }
             _ => EINVAL,
         },
-        SYS_BLK_OPEN => blk_open(),
+        // x0 = size in blocks, x1 = 1 for a read-only device
+        SYS_BLK_OPEN => match blk_open() {
+            Ok(claim) => {
+                f.x[1] = u64::from(claim.read_only);
+                claim.blocks
+            }
+            Err(e) => e,
+        },
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
-            // a0 = block number, a1 = user buffer of 4096 bytes (not used by flush)
-            let id = match blk_caller() {
-                Ok(id) if crate::virtio_blk::holds(id) => id,
+            // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
+            // takes no arguments)
+            match blk_caller() {
+                Ok(id) if crate::virtio_blk::holds(id) => {}
                 Ok(_) => return f.x[0] = EPERM,
                 Err(e) => return f.x[0] = e,
+            }
+            let bytes = match f.x[8] {
+                SYS_BLK_FLUSH => 0,
+                _ => match f.x[2] {
+                    n @ 1..=16 => n as usize * blkdev::BLOCK_SIZE,
+                    _ => return f.x[0] = EINVAL,
+                },
             };
-            let _ = id;
             match f.x[8] {
                 SYS_BLK_FLUSH => match crate::virtio_blk::flush() {
                     Ok(()) => 0,
                     Err(e) => blk_err(e),
                 },
                 SYS_BLK_READ => {
-                    let mut buf = alloc::vec![0u8; blkdev::BLOCK_SIZE];
-                    match crate::virtio_blk::read_block(a0, &mut buf) {
+                    let mut buf = alloc::vec![0u8; bytes];
+                    match crate::virtio_blk::read_blocks(a0, &mut buf) {
                         Ok(()) if user_write(a1, &buf) => 0,
                         Ok(()) => EFAULT,
                         Err(e) => blk_err(e),
                     }
                 }
-                _ => match user_read(a1, blkdev::BLOCK_SIZE as u64) {
-                    Some(d) => match crate::virtio_blk::write_block(a0, &d) {
+                _ => match user_read(a1, bytes as u64) {
+                    Some(d) => match crate::virtio_blk::write_blocks(a0, &d) {
                         Ok(()) => 0,
                         Err(e) => blk_err(e),
                     },

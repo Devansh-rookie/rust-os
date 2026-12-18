@@ -91,6 +91,36 @@ rm -r /big1 /big2 /big3 /big4 /big5 /big6 /big7 /big8 /big9 /big10 /big11
 rm /nested.sh /home/user/first.txt /home/c.txt
 ls /home/user
 ls /
+N=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+mkdir /$N
+P=/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N/$N
+mkdir -p $P
+echo found at the end of a 3842-byte path > $P/f
+cat $P/f
+cp $P/f $P/g
+mv $P/g $P/h
+ls $P
+ls /$N
+cd $P
+pwd | wc -c
+grep -c path h
+cd /home/user
+rm -r /$N
+echo long-paths-status=$?
+unset N
+unset P
+echo read through a link > /ln-file
+ln -s /ln-file /ln-soft
+ln /ln-file /ln-hard
+readlink /ln-soft
+cat /ln-soft
+ls -l /ln-soft
+stat /ln-hard
+mkdir /ln-dir
+ln -s /ln-file /ln-dir/inside
+rm -r /ln-dir
+cat /ln-hard
+rm /ln-soft /ln-hard /ln-file
 mkdir /ft && stat /ft && rmdir /ft && tail -n 1 /test.sh && sleep 1 && uptime && echo 'sh: every utility ran'
 echo sh: session end
 exit 0

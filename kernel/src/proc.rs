@@ -355,9 +355,10 @@ pub fn assert_utilities() {
     }
 }
 
-static UTIL_PROGRAMS: [(&str, &[u8]); 21] = util_programs!(
+static UTIL_PROGRAMS: [(&str, &[u8]); 25] = util_programs!(
     "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail", "grep",
-    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false"
+    "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false", "ln", "readlink", "cksum",
+    "df"
 );
 
 /// Looks a program up by name: the embedded set, then the utilities.
@@ -413,6 +414,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "vfs-demo",
     "vfs-client",
     "vfs-client2",
+    "lockcheck",
     "segv",
     "stress",
     "stress-worker",
@@ -458,7 +460,7 @@ fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
 /// Starts an embedded ELF program with arguments.
 pub fn spawn_program_args(which: &str, args: &[&str]) -> Result<u32, SpawnError> {
     let data = find_program(which).ok_or(SpawnError::UnknownProgram)?;
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(args, &mut blob).map_err(|_| SpawnError::BadArguments)?;
     spawn_elf(
         which,

@@ -1,243 +1,196 @@
-//! Bit rot, torn and misdirected writes must be detected, never returned as data.
+//! Damage to the disk is reported, never returned as data.
 mod common;
 use common::*;
-use ffs::{BLOCK_SIZE, Error, Fs, Issue, check, seal};
+use ffs::{BLOCK_SIZE, Error, Super, Volume, block_crc};
 
-const BLOCKS: u64 = 256;
+/// A committed volume with a file of 40 blocks (so: with an indirect block) and a small one.
+fn sample() -> RamDisk {
+    let mut v = mount(fresh(256));
+    create(&mut v, 1);
+    v.write(1, 0, &pat(1, 40 * BLOCK_SIZE)).unwrap();
+    create(&mut v, 2);
+    v.write(2, 0, &pat(2, 900)).unwrap();
+    v.write_meta(b"protected paths").unwrap();
+    v.commit(1).unwrap();
+    let mut d = v.into_device();
+    d.reset_counters();
+    d
+}
 
-fn populated() -> Fs<RamDisk> {
-    let mut fs = Fs::mount(fresh(BLOCKS, 32)).unwrap();
-    fs.mkdir("/d1").unwrap();
-    fs.mkdir("/d2").unwrap();
-    fs.write_file("/d1/small", &pat(1, 100)).unwrap();
-    fs.write_file("/d1/mid", &pat(2, 9000)).unwrap();
-    fs.write_file("/big", &pat(3, 60_000)).unwrap(); // uses the indirect block
-    fs.write_file("/d2/other", &pat(4, 5000)).unwrap();
-    fs.link("/d1/small", "/d2/alias").unwrap();
-    fs
+fn everything(d: RamDisk) -> Result<(Snapshot, Vec<u8>), Error> {
+    let mut v = Volume::mount(d, false, CACHE)?;
+    let meta = v.read_meta()?;
+    Ok((snapshot(&mut v)?, meta))
+}
+
+/// The blocks generation 2 (the sample's) is made of, besides its superblock.
+fn live_blocks(d: &RamDisk) -> Vec<u64> {
+    let v = mount(d.clone());
+    let mut out = Vec::new();
+    let mut add = |d: &RamDisk, root: ffs::Ptr, size: u64| {
+        if root.is_null() {
+            return;
+        }
+        out.push(u64::from(root.block));
+        if size > BLOCK_SIZE as u64 {
+            for p in d.raw(u64::from(root.block)).chunks_exact(8) {
+                let b = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                if b != 0 {
+                    out.push(u64::from(b));
+                }
+            }
+        }
+    };
+    let sb = Super::decode(d.raw(0).try_into().unwrap()).unwrap();
+    add(d, sb.itable.root, sb.itable.size);
+    add(d, sb.meta.root, sb.meta.size);
+    for i in v.inodes() {
+        add(d, i.data.root, i.data.size);
+    }
+    out
 }
 
 #[test]
-fn bit_flip_in_any_block_is_detected_never_wrong_data() {
-    let mut fs = populated();
-    let layout = fs.layout();
-    let original = snapshot(&mut fs).unwrap();
-    let in_use: Vec<bool> = (0..layout.total_blocks)
-        .map(|b| b == 0 || (b >= layout.bitmap_start && fs.block_allocated(b).unwrap()))
-        .collect();
-    let pristine = fs.into_device();
-    assert!(in_use.iter().filter(|&&u| u).count() > 25);
-    let journal = layout.journal_start..layout.journal_start + layout.journal_len;
-
-    for b in 0..layout.total_blocks {
-        for bit in [0usize, 777, 20_000, BLOCK_SIZE * 8 - 1] {
-            let mut d = pristine.clone();
-            d.flip_bit(u64::from(b), bit);
-            let mut fsck_disk = d.clone();
-            let mounted = Fs::mount(d);
-            let mut detected = false;
-            match mounted {
-                Err(Error::Checksum { block }) => {
-                    assert_eq!(block, b, "mount blamed the wrong block");
-                    detected = true;
-                }
-                Err(e) => panic!("block {b} bit {bit}: unexpected mount error {e:?}"),
-                Ok(mut fs) => match snapshot(&mut fs) {
-                    Ok(s) => assert_eq!(s, original, "block {b} bit {bit}: WRONG DATA returned"),
-                    Err(Error::Checksum { block }) => {
-                        assert_eq!(block, b, "read blamed the wrong block");
-                        detected = true;
-                    }
-                    Err(e) => panic!("block {b} bit {bit}: unexpected error {e:?}"),
-                },
-            }
-            match check(&mut fsck_disk) {
-                Err(Error::Checksum { block }) => {
-                    assert_eq!(block, b);
-                    detected = true;
-                }
-                Err(e) => panic!("fsck error {e:?}"),
-                Ok(rep) => {
-                    if !rep.is_clean() {
-                        assert!(
-                            rep.issues.contains(&Issue::Unreadable { block: b }),
-                            "block {b}: {:?}",
-                            rep.issues
-                        );
-                        detected = true;
-                    }
-                }
-            }
-            if in_use[b as usize] {
-                assert!(
-                    detected,
-                    "bit flip in in-use block {b} (bit {bit}) went unnoticed"
-                );
-            } else if !journal.contains(&b) {
-                // free data blocks hold no data: nothing to detect
-                assert!(!detected || b >= layout.data_start);
+fn a_flipped_bit_in_any_live_block_is_detected() {
+    let d = sample();
+    let blocks = live_blocks(&d);
+    assert!(blocks.len() > 43);
+    for &b in &blocks {
+        for bit in [0, 7, 9001, BLOCK_SIZE * 8 - 1] {
+            let mut bad = d.clone();
+            bad.flip_bit(b, bit);
+            match everything(bad) {
+                Err(Error::Checksum { block }) => assert_eq!(u64::from(block), b),
+                other => panic!("block {b} bit {bit}: {other:?}"),
             }
         }
     }
 }
 
+/// The lost write: the device says yes and does nothing, so the block keeps what it held before.
+/// For every single write of a commit in turn, what is read afterwards is either the new contents
+/// or an error. (A lost superblock write leaves the previous commit, whole.)
 #[test]
-fn flipped_file_data_block_fails_that_file_only() {
-    let mut fs = populated();
-    let blocks = fs.block_map("/d1/mid").unwrap();
-    let victim = blocks[1];
-    let mut d = fs.into_device();
-    d.flip_bit(u64::from(victim), 4242);
-    let mut fs = Fs::mount(d).unwrap();
-    assert_eq!(
-        fs.read_file("/d1/mid"),
-        Err(Error::Checksum { block: victim })
-    );
-    let h = fs.open("/d1/mid").unwrap();
-    let mut buf = [0u8; 10];
-    assert!(
-        fs.read(&h, 0, &mut buf).is_ok(),
-        "the undamaged first block is still readable"
-    );
-    assert_eq!(
-        fs.read(&h, 5000, &mut buf),
-        Err(Error::Checksum { block: victim })
-    );
-    // overwriting the damaged block's range partially needs its old bytes: refused, not zero-filled
-    assert_eq!(
-        fs.write(&h, 5000, b"x"),
-        Err(Error::Checksum { block: victim })
-    );
-    fs.close(h).unwrap();
-    assert_eq!(fs.read_file("/big").unwrap(), pat(3, 60_000));
-    // replacing the whole file is fine and heals it
-    fs.write_file("/d1/mid", b"new").unwrap();
-    assert_eq!(fs.read_file("/d1/mid").unwrap(), b"new");
-}
-
-#[test]
-fn damaged_bitmap_blocks_allocation_instead_of_double_allocating() {
-    let fs = populated();
-    let bm = fs.layout().bitmap_start;
-    let mut d = fs.into_device();
-    d.flip_bit(u64::from(bm), 9);
-    let mut fs = Fs::mount(d).unwrap();
-    assert_eq!(
-        fs.write_file("/x", b"data"),
-        Err(Error::Checksum { block: bm })
-    );
-}
-
-#[test]
-fn misdirected_write_is_detected_where_it_lands() {
-    let mut fs = Fs::mount(fresh(BLOCKS, 32)).unwrap();
-    fs.write_file("/victim", &pat(1, 3000)).unwrap();
-    let victim_block = fs.block_map("/victim").unwrap()[0];
-    // The next data block the allocator hands out:
-    let target = (fs.layout().data_start..fs.layout().total_blocks)
-        .find(|&b| !fs.block_allocated(b).unwrap())
-        .unwrap();
-    fs.device_mut().misdirect = Some((u64::from(target), u64::from(victim_block)));
-    // The write of the new file's data (aimed at `target`) lands on the victim's block instead.
-    fs.write_file("/new", &pat(2, 3000)).unwrap();
-    assert!(fs.device().misdirect.is_none(), "the fault must have fired");
-    assert_eq!(
-        fs.read_file("/victim"),
-        Err(Error::Checksum {
-            block: victim_block
-        })
-    );
-    // the intended target was never written: it fails too rather than reading as zeros
-    assert_eq!(fs.read_file("/new"), Err(Error::Checksum { block: target }));
-    let mut d = fs.into_device();
-    let rep = check(&mut d).unwrap();
-    assert!(
-        rep.issues.contains(&Issue::Unreadable {
-            block: victim_block
-        }),
-        "{:?}",
-        rep.issues
-    );
-}
-
-#[test]
-fn block_image_copied_to_the_wrong_address_fails_verification() {
-    let mut fs = Fs::mount(fresh(BLOCKS, 32)).unwrap();
-    fs.write_file("/a", &pat(1, 3000)).unwrap();
-    fs.write_file("/b", &pat(2, 3000)).unwrap();
-    let (ba, bb) = (
-        fs.block_map("/a").unwrap()[0],
-        fs.block_map("/b").unwrap()[0],
-    );
-    let mut d = fs.into_device();
-    d.copy_block(u64::from(ba), u64::from(bb)); // a perfectly sealed block, but for another address
-    let mut raw = [0u8; BLOCK_SIZE];
-    raw.copy_from_slice(d.raw(u64::from(bb)));
-    assert!(!ffs::verify(bb, &raw));
-    seal(bb, &mut raw); // re-sealing for the right address is the only way to make it valid
-    assert!(ffs::verify(bb, &raw));
-    let mut fs = Fs::mount(d).unwrap();
-    assert_eq!(fs.read_file("/b"), Err(Error::Checksum { block: bb }));
-    assert_eq!(fs.read_file("/a").unwrap(), pat(1, 3000));
-}
-
-#[test]
-fn torn_write_of_a_live_block_is_detected() {
-    let mut fs = populated();
-    let victim = fs.block_map("/big").unwrap()[3];
-    let mut d = fs.into_device();
-    // power fails while the block is rewritten in place (sector granularity: half old, half new)
-    let other = pat(77, BLOCK_SIZE);
-    d.raw_mut(u64::from(victim))[..2048].copy_from_slice(&other[..2048]);
-    let mut fs = Fs::mount(d).unwrap();
-    assert_eq!(fs.read_file("/big"), Err(Error::Checksum { block: victim }));
-}
-
-#[test]
-fn corrupt_but_validly_sealed_metadata_is_an_error_not_a_panic() {
-    let mut fs = populated();
-    let dir_block = fs.block_map("/d1").unwrap()[0];
-    let mut d = fs.into_device();
-    let mut raw = [0u8; BLOCK_SIZE];
-    raw.copy_from_slice(d.raw(u64::from(dir_block)));
-    raw[0..4].copy_from_slice(&9999u32.to_le_bytes()); // entry points at a nonexistent inode
-    seal(dir_block, &mut raw);
-    d.raw_mut(u64::from(dir_block)).copy_from_slice(&raw);
-    let mut fsck = d.clone();
-    let rep = check(&mut fsck).unwrap();
-    assert!(
-        rep.issues
-            .iter()
-            .any(|i| matches!(i, Issue::BadEntry { .. })),
-        "{:?}",
-        rep.issues
-    );
-    let mut fs = Fs::mount(d).unwrap();
-    assert!(matches!(fs.readdir("/d1"), Err(Error::Corrupt(_))));
-}
-
-#[test]
-fn fsck_reports_link_count_and_leak_errors() {
-    let mut fs = populated();
-    let layout = fs.layout();
-    let mut d = {
-        fs.unlink("/d2/alias").unwrap();
-        fs.into_device()
+fn a_write_the_device_dropped_is_reported_instead_of_returning_old_data() {
+    // a volume whose free blocks hold plausible old data
+    let mut v = mount(sample());
+    for round in 0..12 {
+        v.replace(1, &pat(10 + round, 40 * BLOCK_SIZE)).unwrap();
+        v.commit(2 + u64::from(round)).unwrap();
+        while v.idle() {}
+    }
+    let base = v.into_device();
+    let old = everything(base.clone()).unwrap();
+    let change = |d: RamDisk| {
+        let mut v = mount(d);
+        v.replace(1, &pat(99, 40 * BLOCK_SIZE)).unwrap();
+        v.commit(50).unwrap();
+        v.into_device()
     };
-    assert!(check(&mut d).unwrap().is_clean());
-    // forge: bump an inode's link count (sealed correctly) -> LinkCount issue
-    let (blk, off) = (layout.itable_start, 2 * 64);
-    let mut raw = [0u8; BLOCK_SIZE];
-    raw.copy_from_slice(d.raw(u64::from(blk)));
-    raw[off + 2] += 1;
-    seal(blk, &mut raw);
-    d.raw_mut(u64::from(blk)).copy_from_slice(&raw);
-    let rep = check(&mut d).unwrap();
-    assert!(
-        rep.issues
-            .iter()
-            .any(|i| matches!(i, Issue::LinkCount { ino: 2, .. })),
-        "{:?}",
-        rep.issues
-    );
+    let mut clean = base.clone();
+    clean.reset_counters();
+    let clean = change(clean);
+    let new = everything(clean.clone()).unwrap();
+    let mut reported = 0;
+    for lost in 0..clean.writes {
+        let target = clean.log[lost as usize];
+        let mut d = base.clone();
+        d.reset_counters();
+        d.lose = Some(lost);
+        match everything(change(d)) {
+            Err(Error::Checksum { block }) => {
+                assert_eq!(u64::from(block), target);
+                reported += 1;
+            }
+            Ok(got) if target < 2 => assert_eq!(got, old),
+            other => panic!("write {lost} to block {target}: {other:?}"),
+        }
+    }
+    assert_eq!(reported, clean.writes - 1);
+    assert_ne!(old, new);
+}
+
+#[test]
+fn a_damaged_data_block_fails_that_file_only() {
+    let d = sample();
+    let mut v = mount(d.clone());
+    let victim = u64::from(v.inodes()[2].data.root.block);
+    let mut bad = v.into_device();
+    bad.flip_bit(victim, 3);
+    v = mount(bad);
+    assert!(matches!(read_all(&mut v, 2), Err(Error::Checksum { .. })));
+    assert_eq!(read_all(&mut v, 1).unwrap(), pat(1, 40 * BLOCK_SIZE));
+}
+
+#[test]
+fn a_write_that_fails_verification_of_old_contents_changes_nothing() {
+    let v = mount(sample());
+    let victim = u64::from(v.inodes()[2].data.root.block);
+    let mut bad = v.into_device();
+    bad.flip_bit(victim, 3);
+    let mut v = mount(bad);
+    let (free, before) = (v.free_blocks(), v.inodes()[2]);
+    assert!(matches!(v.write(2, 10, b"xx"), Err(Error::Checksum { .. })));
+    assert!(matches!(v.set_len(2, 500), Err(Error::Checksum { .. })));
+    assert_eq!((v.free_blocks(), v.inodes()[2]), (free, before));
+}
+
+#[test]
+fn a_misdirected_write_is_detected() {
+    let mut v = mount(sample());
+    v.replace(2, &pat(5, BLOCK_SIZE)).unwrap();
+    let mut probe = mount(v.into_device());
+    probe.device_mut().reset_counters();
+    probe.replace(2, &pat(6, BLOCK_SIZE)).unwrap();
+    probe.commit(2).unwrap();
+    let target = probe.device_mut().log[0];
+    let mut d = sample();
+    d.misdirect = Some((target, 250));
+    let mut v = mount(d);
+    v.replace(2, &pat(6, BLOCK_SIZE)).unwrap();
+    v.commit(2).unwrap();
+    let mut v = mount(v.into_device());
+    assert!(matches!(read_all(&mut v, 2), Err(Error::Checksum { .. })));
+}
+
+#[test]
+fn the_right_bytes_at_the_wrong_address_fail_verification() {
+    let data = [7u8; BLOCK_SIZE];
+    assert_ne!(block_crc(9, &data), block_crc(10, &data));
+    let v = mount(sample());
+    let (a, b) = (v.inodes()[1].data.root.block, v.inodes()[2].data.root.block);
+    let mut d = v.into_device();
+    d.copy_block(u64::from(a), u64::from(b));
+    let mut v = mount(d);
+    assert!(matches!(read_all(&mut v, 2), Err(Error::Checksum { block }) if block == b));
+}
+
+/// Damage that carries correct checksums is what a bug or a crafted image produces.
+#[test]
+fn validly_checksummed_nonsense_is_an_error_not_a_panic() {
+    let d = sample();
+    let sb = Super::decode(d.raw(0).try_into().unwrap()).unwrap();
+    assert_eq!(sb.generation, 2);
+    let table = u64::from(sb.itable.root.block);
+    let patch = |f: &dyn Fn(&mut [u8])| {
+        let mut bad = d.clone();
+        f(bad.raw_mut(table));
+        let crc = block_crc(table as u32, bad.raw(table).try_into().unwrap());
+        let slot = bad.raw_mut(0);
+        slot[60..64].copy_from_slice(&crc.to_le_bytes());
+        let sum = ffs::crc32c(&slot[..508]);
+        slot[508..512].copy_from_slice(&sum.to_le_bytes());
+        everything(bad)
+    };
+    // record 2's root pointer aimed at record 1's blocks
+    let twice = patch(&|t| t.copy_within(64 + 16..64 + 32, 128 + 16));
+    assert!(twice.is_err(), "{twice:?}");
+    let outside = patch(&|t| t[128 + 24..128 + 28].copy_from_slice(&100_000u32.to_le_bytes()));
+    assert!(matches!(outside, Err(Error::Corrupt(_))), "{outside:?}");
+    let kind = patch(&|t| t[128] = 9);
+    assert_eq!(kind.err(), Some(Error::Corrupt("inode of an unknown kind")));
+    let huge = patch(&|t| t[128 + 16..128 + 24].copy_from_slice(&u64::MAX.to_le_bytes()));
+    assert!(matches!(huge, Err(Error::Corrupt(_))), "{huge:?}");
+    let short = patch(&|t| t[64 + 16..64 + 24].copy_from_slice(&5000u64.to_le_bytes()));
+    assert!(short.is_err(), "{short:?}");
 }

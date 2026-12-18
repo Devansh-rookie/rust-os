@@ -11,7 +11,8 @@
 //!
 //! With `--disk` the tree is kept on the block device (see the `persist` crate): a blank disk is
 //! formatted, a valid one is mounted and checked, anything else is a fatal error with the reason
-//! printed, and every request that changes the tree is saved before it is answered. Without
+//! printed, and every change is committed to the disk before the request that made it is
+//! answered. A read-only disk with a filesystem on it is served read-only. Without
 //! `--disk` the tree lives in memory only. If `--disk` is given on a machine with no block device
 //! the service says so and runs in memory.
 #![no_std]
@@ -24,14 +25,24 @@ use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
 use fsserver::{BindPolicy, Buf, MAX_SESSIONS, Outbox, Sent, Server};
 use linked_list_allocator::LockedHeap;
-use persist::{OpenError, Origin, Store};
+use persist::{Options, Origin};
 use userland::*;
 
-/// The tree (up to FS_CAPACITY), a copy of it while it is encoded or decoded, and the filesystem's buffers.
-const HEAP_SIZE: usize = 6 * 1024 * 1024;
+/// The heap of a file service without a disk: the tree (up to FS_CAPACITY) and room to grow a file.
+const HEAP_SIZE: usize = 4 * 1024 * 1024;
 const FS_CAPACITY: usize = 1024 * 1024;
+/// With a disk the heap is shared memory, sized for the disk: the page cache, the block bitmap and
+/// the names and inodes of the tree. It is mapped here, above the sessions' buffers, in objects of
+/// the largest size the kernel makes; a process may hold 1024 mappings.
+const DISK_HEAP_BASE: u64 = SHM_BASE + 0x0100_0000;
+const SHM_CHUNK_PAGES: u64 = 16;
+const SHM_CHUNK: usize = SHM_CHUNK_PAGES as usize * 4096;
+const MAX_DISK_HEAP: usize = 56 * 1024 * 1024;
+const MAX_CACHE_BLOCKS: usize = 6144;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
+/// What blk_open answers when another process holds the disk.
+const EBUSY_BLK: i64 = -16;
 /// How long a client has to take a reply before it is treated as dead: as long as the client itself
 /// waits for it, so one that is alive but slow to get to its receive is not dropped. Nobody waits
 /// for a session's client in the meantime (see [Outbox]).
@@ -45,8 +56,67 @@ const MAX_REFUSALS: usize = 4;
 /// out more than one control badge; until then this constant is the single place that decides.
 const CONTROL_POLICY: BindPolicy = BindPolicy::UNRESTRICTED;
 
+/// Freed blocks of common sizes are kept on a list per size and handed out again. The allocator
+/// behind it searches its free memory first-fit, which gets slower with every hole the page cache
+/// leaves, and a request makes many small allocations.
+struct Classes {
+    heap: LockedHeap,
+    free: [core::sync::atomic::AtomicUsize; CLASSES],
+}
+
+/// 16 bytes to 128 KiB, in powers of two.
+const CLASSES: usize = 14;
+
+fn class_of(layout: core::alloc::Layout) -> Option<(usize, core::alloc::Layout)> {
+    let size = layout.size().max(16).checked_next_power_of_two()?;
+    let class = size.trailing_zeros() as usize - 4;
+    if class >= CLASSES || layout.align() > size.min(4096) {
+        return None;
+    }
+    let block = core::alloc::Layout::from_size_align(size, size.min(4096)).ok()?;
+    Some((class, block))
+}
+
+// SAFETY: every block handed out comes from `heap` with a layout that covers the one asked for
+// (class_of rounds size up and checks alignment, and gives the same answer when the block comes
+// back), and is on at most one list. vfsd has one thread, so the lists are not raced.
+unsafe impl core::alloc::GlobalAlloc for Classes {
+    // SAFETY: the contract of GlobalAlloc::alloc; see the comment on this impl.
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some((class, block)) = class_of(layout) else {
+            // SAFETY: the caller's contract, passed on unchanged.
+            return unsafe { self.heap.alloc(layout) };
+        };
+        let head = self.free[class].load(Relaxed);
+        if head != 0 {
+            // SAFETY: a block on a list is unused, at least 16 bytes long and aligned for a usize,
+            // and dealloc stored the next block's address in its first word.
+            self.free[class].store(unsafe { *(head as *const usize) }, Relaxed);
+            return head as *mut u8;
+        }
+        // SAFETY: `block` has a non-zero size.
+        unsafe { self.heap.alloc(block) }
+    }
+
+    // SAFETY: the contract of GlobalAlloc::dealloc; see the comment on this impl.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let Some((class, _)) = class_of(layout) else {
+            // SAFETY: a layout without a class was allocated from `heap` as it is.
+            return unsafe { self.heap.dealloc(ptr, layout) };
+        };
+        // SAFETY: the caller has given the block up, and it is large and aligned enough for a usize.
+        unsafe { *ptr.cast::<usize>() = self.free[class].load(Relaxed) };
+        self.free[class].store(ptr as usize, Relaxed);
+    }
+}
+
 #[global_allocator]
-static ALLOC: LockedHeap = LockedHeap::empty();
+static ALLOC: Classes = Classes {
+    heap: LockedHeap::empty(),
+    free: [const { core::sync::atomic::AtomicUsize::new(0) }; CLASSES],
+};
 
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
@@ -63,24 +133,67 @@ impl Buf for ShmBuf {
     }
     fn copy_out(&self, off: usize, dst: &mut [u8]) {
         assert!(off + dst.len() <= BUF_SIZE);
-        for (i, d) in dst.iter_mut().enumerate() {
-            // SAFETY: base..base+BUF_SIZE is the mapped buffer (checked above).
-            *d = unsafe { read_volatile(self.base.add(off + i)) };
+        // single bytes up to the first aligned word, then words, then the bytes that are left
+        let head = (off.wrapping_neg() % 8).min(dst.len());
+        let (head, rest) = dst.split_at_mut(head);
+        let (words, tail) = rest.as_chunks_mut::<8>();
+        let mut at = off;
+        for d in head {
+            *d = self.get::<u8>(at);
+            at += 1;
+        }
+        for w in words {
+            *w = self.get::<u64>(at).to_ne_bytes();
+            at += 8;
+        }
+        for d in tail {
+            *d = self.get::<u8>(at);
+            at += 1;
         }
     }
     fn copy_in(&mut self, off: usize, src: &[u8]) {
         assert!(off + src.len() <= BUF_SIZE);
-        for (i, s) in src.iter().enumerate() {
-            // SAFETY: as above; the shared object was mapped writable.
-            unsafe { write_volatile(self.base.add(off + i), *s) };
+        let head = (off.wrapping_neg() % 8).min(src.len());
+        let (head, rest) = src.split_at(head);
+        let (words, tail) = rest.as_chunks::<8>();
+        let mut at = off;
+        for s in head {
+            self.put(at, *s);
+            at += 1;
+        }
+        for w in words {
+            self.put(at, u64::from_ne_bytes(*w));
+            at += 8;
+        }
+        for s in tail {
+            self.put(at, *s);
+            at += 1;
         }
     }
 }
 
-/// The disk behind the block-device system calls, one 4 KiB filesystem block at a time.
+impl ShmBuf {
+    fn get<T: Copy>(&self, at: usize) -> T {
+        assert!(at + size_of::<T>() <= BUF_SIZE && at.is_multiple_of(align_of::<T>()));
+        // SAFETY: base..base+BUF_SIZE is the mapped buffer, base is page-aligned, and the value
+        // lies inside it and is aligned (checked above). Only called for u8 and u64, for which
+        // any bit pattern a client may put there is valid.
+        unsafe { read_volatile(self.base.add(at).cast::<T>()) }
+    }
+    fn put<T: Copy>(&mut self, at: usize, value: T) {
+        assert!(at + size_of::<T>() <= BUF_SIZE && at.is_multiple_of(align_of::<T>()));
+        // SAFETY: as in get; the shared object was mapped writable.
+        unsafe { write_volatile(self.base.add(at).cast::<T>(), value) };
+    }
+}
+
+/// The disk behind the block-device system calls, in 4 KiB filesystem blocks.
 struct KernelDisk {
     blocks: u64,
 }
+
+/// Most bytes one block system call moves.
+const BLK_RUN: usize = BLK_MAX_BLOCKS * BLOCK_SIZE;
 
 impl BlockDevice for KernelDisk {
     fn block_count(&self) -> u64 {
@@ -104,6 +217,22 @@ impl BlockDevice for KernelDisk {
             _ => Err(IoError::Device),
         }
     }
+    fn read_blocks(&mut self, first: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        for (i, run) in buf.chunks_mut(BLK_RUN).enumerate() {
+            if blk_read(first + (i * BLK_MAX_BLOCKS) as u64, run) != 0 {
+                return Err(IoError::Device);
+            }
+        }
+        Ok(())
+    }
+    fn write_blocks(&mut self, first: u64, buf: &[u8]) -> Result<(), IoError> {
+        for (i, run) in buf.chunks(BLK_RUN).enumerate() {
+            if blk_write(first + (i * BLK_MAX_BLOCKS) as u64, run) != 0 {
+                return Err(IoError::Device);
+            }
+        }
+        Ok(())
+    }
     fn flush(&mut self) -> Result<(), IoError> {
         match blk_flush() {
             0 => Ok(()),
@@ -117,66 +246,102 @@ fn fatal(what: &str) -> ! {
     exit(1)
 }
 
-/// Brings the disk up as the policy in `persist` says. Returns None when the machine has no block
-/// device (said out loud); every other problem is fatal and nothing is written to a disk that
-/// failed verification.
-fn open_disk(server: &mut Server) -> Option<Store<KernelDisk>> {
-    let blocks = blk_open();
+/// The disk of this run, claimed but not looked at yet.
+struct Claimed {
+    disk: KernelDisk,
+    read_only: bool,
+}
+
+/// Claims the block device. None when the machine has none, which is said out loud; any other
+/// problem is fatal. Runs before there is a heap, so it must not allocate.
+fn claim_disk() -> Option<Claimed> {
+    let (blocks, read_only) = blk_open();
     if blocks == ENODEV {
         print("vfsd: no block device: files live in memory only and are lost at power off\n");
         return None;
     }
     if blocks <= 0 {
-        fatal(&alloc::format!(
-            "vfsd: cannot claim the disk (error {blocks})\n"
-        ));
+        print(match blocks {
+            EBUSY_BLK => "vfsd: cannot claim the disk: another process holds it\n",
+            _ => "vfsd: cannot claim the disk: the kernel does not allow it\n",
+        });
+        exit(1);
     }
-    let disk = KernelDisk {
-        blocks: blocks as u64,
+    Some(Claimed {
+        disk: KernelDisk {
+            blocks: blocks as u64,
+        },
+        read_only,
+    })
+}
+
+/// How much heap a file service for a disk of `blocks` blocks gets, and how many of its blocks
+/// the page cache may hold.
+fn disk_memory(blocks: u64) -> (usize, usize) {
+    let bytes = usize::try_from(blocks)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(BLOCK_SIZE);
+    let cache = (bytes / BLOCK_SIZE).min(MAX_CACHE_BLOCKS);
+    let tree = 3 * (bytes / 8).clamp(1 << 20, 8 << 20);
+    let heap = (8 << 20) + cache * (BLOCK_SIZE + 64) + bytes / BLOCK_SIZE / 8 + tree;
+    (heap.min(MAX_DISK_HEAP).next_multiple_of(SHM_CHUNK), cache)
+}
+
+/// Maps `size` bytes of shared memory at DISK_HEAP_BASE and makes them the heap.
+fn init_disk_heap(size: usize) {
+    for at in (0..size).step_by(SHM_CHUNK) {
+        let h = shm_create(SHM_CHUNK_PAGES);
+        if h < 0 || shm_map(h as u64, DISK_HEAP_BASE + at as u64) < 0 {
+            print("vfsd: FATAL: not enough memory for the file service\n");
+            exit(1);
+        }
+        // the mapping keeps the memory
+        cap_close(h as u64);
+    }
+    // SAFETY: DISK_HEAP_BASE..+size was mapped writable just now, holds nothing else, is never
+    // unmapped, and is handed to the allocator exactly once, before any allocation.
+    unsafe { ALLOC.heap.lock().init(DISK_HEAP_BASE as *mut u8, size) };
+}
+
+/// Brings the disk up as the policy in `persist` says. A disk that cannot be used is fatal, and
+/// nothing is written to one that failed verification.
+fn open_disk(claimed: Claimed, cache_blocks: usize, server: &mut Server) {
+    let blocks = claimed.disk.blocks;
+    let options = Options {
+        read_only: claimed.read_only,
+        cache_blocks,
+        ..Options::default()
     };
-    match Store::open(disk, FS_CAPACITY) {
+    match persist::open(claimed.disk, options) {
         Ok(o) => {
+            let stats = o.vfs.fs_stats().unwrap_or_default();
+            let (generation, bytes) = (stats.generation, o.vfs.used_bytes());
             match o.origin {
                 Origin::Formatted => print(&alloc::format!(
                     "vfsd: formatted a blank disk ({blocks} blocks of 4096 bytes)\n"
                 )),
+                Origin::Mounted if claimed.read_only => print(&alloc::format!(
+                    "vfsd: mounted the disk read-only: filesystem check clean, generation {generation} ({bytes} bytes of files)\n"
+                )),
                 Origin::Mounted => print(&alloc::format!(
-                    "vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot {} ({} bytes of files)\n",
-                    o.store.generation(),
-                    o.vfs.used_bytes()
+                    "vfsd: mounted the disk: filesystem check clean, generation {generation} ({bytes} bytes of files)\n"
                 )),
             }
-            if !o.found_snapshot && o.origin == Origin::Mounted {
-                print("vfsd: the disk holds a filesystem but no saved tree: starting empty\n");
-            }
             *server.vfs_mut() = o.vfs;
-            Some(o.store)
         }
-        Err(e) => {
-            let why = match e {
-                OpenError::NotBlank { block } => alloc::format!(
-                    "block 0 is empty but block {block} is not: this disk holds data or is damaged, it is NOT being formatted"
-                ),
-                OpenError::Fsck { issues, first } => {
-                    alloc::format!(
-                        "the filesystem check found {issues} problem(s), the first is {first:?}"
-                    )
-                }
-                other => alloc::format!("{other:?}"),
-            };
-            fatal(&alloc::format!(
-                "vfsd: FATAL: the disk is not usable and was left untouched: {why}\n"
-            ))
-        }
+        Err(e) => fatal(&alloc::format!(
+            "vfsd: FATAL: the disk is not usable and was left untouched: {e}\n"
+        )),
     }
 }
 
-/// Saves the tree if it has changed (a request that was refused has not changed it); failing to
-/// do so is fatal (stopping is better than telling clients that data is safe when it is not).
-fn save(store: &mut Store<KernelDisk>, server: &Server) {
-    if let Err(e) = store.commit_if_changed(server.vfs()) {
+/// Makes whatever has changed durable (nothing happens when nothing has, and never without a
+/// disk). Failing to is fatal: stopping is better than telling clients that data is safe when it
+/// is not.
+fn commit(server: &mut Server) {
+    if let Err(e) = server.vfs_mut().commit() {
         print(&alloc::format!(
-            "vfsd: FATAL: cannot save the tree to the disk: {e:?}\n"
+            "vfsd: FATAL: cannot save the tree to the disk: {e}\n"
         ));
         exit(3);
     }
@@ -261,8 +426,6 @@ fn settle(
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
-    // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
-    unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
     let want_disk = match args(ptr, len) {
         Ok(a) if a.is_empty() => false,
         Ok(a) if a.len() == 1 && a.get(0) == Some("--disk") => true,
@@ -271,12 +434,29 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(2)
         }
     };
-    let mut server = Server::new(FS_CAPACITY);
-    let mut store = if want_disk {
-        open_disk(&mut server)
-    } else {
-        None
+    let claimed = if want_disk { claim_disk() } else { None };
+    let cache_blocks = match &claimed {
+        Some(c) => {
+            let (heap, cache) = disk_memory(c.disk.blocks);
+            init_disk_heap(heap);
+            cache
+        }
+        None => {
+            // SAFETY: HEAP is a private static handed to the allocator exactly once, before any
+            // allocation (the other initialisation is in the other arm of this match).
+            unsafe {
+                ALLOC
+                    .heap
+                    .lock()
+                    .init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE)
+            };
+            0
+        }
     };
+    let mut server = Server::new(FS_CAPACITY);
+    if let Some(c) = claimed {
+        open_disk(c, cache_blocks, &mut server);
+    }
     // what clients know files by (Ident) is not saved, and a client can outlive this process: the
     // numbers of this run start above anything an earlier run of this boot can have handed out
     server.vfs_mut().set_id_base((uptime_ms() + 1) << 32);
@@ -290,19 +470,29 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut ctl_reply: i64 = -1;
     let mut outbox: Outbox<Owed> = Outbox::new();
     let mut buf = [0u8; 256];
+    // the storage may have work it put off (freeing the blocks of a large removed file)
+    let mut work = true;
     loop {
+        // what a session that ended let go of
+        commit(&mut server);
         let mut outcome = Sent::Waiting;
         let settled = outbox.turn(uptime_ms(), |o| {
             outcome = try_reply(o);
             outcome
         });
         if let Some((key, o, _)) = settled {
+            work = true; // a session may have ended here
             settle(&mut server, &mut links, &mut outbox, key, o, outcome);
         }
-        // with answers still to deliver, only look for a request (one tick at most)
-        let wait = if outbox.is_empty() { FOREVER } else { 0 };
+        // with answers still to deliver or work put off, only look for a request (one tick at most)
+        let wait = if outbox.is_empty() && !work {
+            FOREVER
+        } else {
+            0
+        };
         let (n, cap, badge) = recv_full(0, &mut buf, wait);
         if n == ETIMEDOUT {
+            work = work && server.vfs_mut().idle();
             continue;
         }
         if n < 0 {
@@ -311,6 +501,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         let msg = &buf[..n as usize];
         if badge == 0 {
+            work = true; // unbinding a session closes its files
             control(
                 &mut server,
                 &mut links,
@@ -327,7 +518,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             refuse(&mut outbox, msg, cap, badge);
             continue;
         };
-        let req = match Request::decode(msg) {
+        // long paths are in the session's buffer, if it has one yet
+        let window = links[slot].base.map(|base| ShmBuf { base });
+        let mut scratch = alloc::vec::Vec::new();
+        let window = window.as_ref().map(|w| w as &dyn Buf);
+        let req = match fsserver::decode_request(msg, window, &mut scratch) {
             Ok(r) => r,
             Err(_) => {
                 if cap >= 0 {
@@ -362,7 +557,24 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 continue;
             }
         }
-        let mutates = req.mutates();
+        // reads and lookups are the bulk of the traffic: they need no clock and leave no work behind
+        // anything that can let go of a file may leave blocks to free
+        work |= !matches!(
+            req,
+            Request::Read { .. }
+                | Request::Stat { .. }
+                | Request::Lstat { .. }
+                | Request::Fstat { .. }
+                | Request::Readlink { .. }
+                | Request::ReadDir { .. }
+                | Request::Owner { .. }
+                | Request::Whoami
+                | Request::StatFs
+        );
+        if req.mutates() {
+            // whatever this request changes is stamped with the time it was made
+            server.vfs_mut().now = clock_secs();
+        }
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
         let mut xfer = NO_CAP;
@@ -448,16 +660,30 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     cap_close(cap as u64); // requests carry no capability: do not let clients fill our table
                 }
                 match (link.reply >= 0, link.base) {
-                    (true, Some(base)) => server.handle(slot, other, &mut ShmBuf { base }),
+                    (true, Some(base)) => {
+                        let r = server.handle(slot, other, &mut ShmBuf { base });
+                        match other {
+                            Request::Lock { handle, exclusive }
+                                if r.status == EAGAIN
+                                    && release_dead_holders(
+                                        &mut server,
+                                        &mut links,
+                                        &mut outbox,
+                                        (slot, handle, exclusive),
+                                    ) =>
+                            {
+                                server.handle(slot, other, &mut ShmBuf { base })
+                            }
+                            _ => r,
+                        }
+                    }
                     (true, None) => Reply::err(EPROTO), // not attached to shared memory yet
                     (false, _) => continue,
                 }
             }
         };
         // what changed is on the disk before anyone is told it succeeded
-        if mutates && let Some(st) = store.as_mut() {
-            save(st, &server);
-        }
+        commit(&mut server);
         let o = Owed {
             to: links[slot].reply,
             reply,
@@ -488,6 +714,29 @@ fn release(
 ) {
     server.close_session(badge);
     release_link(&mut links[slot], outbox, slot);
+}
+
+/// A lock was refused: of the sessions holding what is in the way, those whose client has died
+/// are ended, which releases their locks. Nobody tells the service that a client was killed, so
+/// this is where it is found out. True if a session was ended.
+fn release_dead_holders(
+    server: &mut Server,
+    links: &mut [Link; MAX_SESSIONS],
+    outbox: &mut Outbox<Owed>,
+    (slot, handle, exclusive): (usize, u32, bool),
+) -> bool {
+    let mut released = false;
+    for holder in server.lock_holders(slot, handle, exclusive) {
+        let reply = links[holder].reply;
+        if holder != slot && reply >= 0 && peer_dead(reply as u64) == 1 {
+            let Some(badge) = server.badge_of(holder) else {
+                continue;
+            };
+            release(server, links, outbox, holder, badge);
+            released = true;
+        }
+    }
+    released
 }
 
 /// Closes a session slot's reply endpoint and unmaps its shared buffer, so the slot can serve the

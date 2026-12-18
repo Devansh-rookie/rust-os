@@ -61,6 +61,14 @@ impl TestSys {
         let r = self.server.handle(self.slot, req, &mut self.buf);
         if r.status < 0 { Err(r.status) } else { Ok(r) }
     }
+
+    /// The string a reply answers with, wherever it is.
+    fn string(&self, r: &Reply) -> String {
+        match r.buffered() {
+            Some(n) => String::from_utf8(self.buf[..n].to_vec()).unwrap(),
+            None => r.name().to_string(),
+        }
+    }
 }
 
 /// The standard streams of one in-process utility run.
@@ -145,12 +153,28 @@ impl Sys for TestSys {
     fn stat(&mut self, path: &str) -> Res<StatInfo> {
         Ok(StatInfo::from_reply(&self.call(Request::Stat { path })?))
     }
+    fn touch(&mut self, path: &str) -> Res<()> {
+        self.call(Request::Touch { path }).map(|_| ())
+    }
+    fn lstat(&mut self, path: &str) -> Res<StatInfo> {
+        Ok(StatInfo::from_reply(&self.call(Request::Lstat { path })?))
+    }
+    fn symlink(&mut self, target: &str, path: &str) -> Res<()> {
+        self.call(Request::Symlink { target, path }).map(|_| ())
+    }
+    fn link(&mut self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::Link { from, to }).map(|_| ())
+    }
+    fn readlink(&mut self, path: &str) -> Res<String> {
+        let r = self.call(Request::Readlink { path })?;
+        Ok(self.string(&r))
+    }
     fn read_dir(&mut self, path: &str, index: u32) -> Res<Option<String>> {
         let r = self.call(Request::ReadDir { path, index })?;
         Ok(if r.status == END {
             None
         } else {
-            Some(r.name().to_string())
+            Some(self.string(&r))
         })
     }
     fn mkdir(&mut self, path: &str) -> Res<()> {
@@ -281,6 +305,20 @@ struct T {
 }
 
 impl T {
+    /// Creates nested directories whose path is exactly `len` bytes, and returns that path.
+    fn dir_of_len(&mut self, len: usize) -> String {
+        let mut p = String::new();
+        loop {
+            let left = len - p.len();
+            let name = if left > 250 { 200 } else { left - 1 };
+            p += "/";
+            p += &"a".repeat(name);
+            self.sys.mkdir(&p).unwrap();
+            if p.len() == len {
+                return p;
+            }
+        }
+    }
     fn new() -> T {
         T {
             sys: TestSys::new(),
@@ -528,7 +566,7 @@ fn variable_assignments_are_strict() {
     t.fails("\"X\"=1", 127, "command not found");
     // limits are errors, not truncation
     let long = "v".repeat(ush::VAR_VALUE_MAX + 1);
-    t.fails(&format!("V={long}"), 2, "longer than 256 bytes");
+    t.fails(&format!("V={long}"), 2, "longer than 4096 bytes");
     t.out(&format!("V={}", "v".repeat(ush::VAR_VALUE_MAX)));
     let name = "n".repeat(ush::VAR_NAME_MAX + 1);
     t.fails(&format!("{name}=1"), 127, "command not found");
@@ -901,10 +939,17 @@ fn mkdir_rmdir_touch_stat() {
     assert!(s.contains("/t: file, 5 bytes, mode 644, 1 links"), "{s}");
     assert!(s.contains("/a: directory"), "{s}");
     t.fails("stat /nope", 1, "no such file");
-    // path limits
-    let long = format!("/{}", "n".repeat(MAX_PATH - 1));
+    // path and name limits
+    let long = format!("{}/n", t.dir_of_len(MAX_PATH - 2));
+    assert_eq!(long.len(), MAX_PATH);
     t.out(&format!("touch {long}"));
     t.fails(&format!("touch {long}x"), 1, "file name too long");
+    t.out(&format!("touch /{}", "n".repeat(MAX_NAME)));
+    t.fails(
+        &format!("touch /{}", "n".repeat(MAX_NAME + 1)),
+        1,
+        "file name too long",
+    );
 }
 
 #[test]
@@ -1007,7 +1052,8 @@ fn run_starts_an_executable_file() {
         "larger than the 1048576-byte limit for programs",
     );
     let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
-    t.fails(&long, 2, "file name too long");
+    // the kernel names the process after the path, and takes less than the file service does
+    t.fails(&long, 2, "a program's path can have at most 128 bytes");
     t.fails("run '/bin/a\u{1}b'", 2, "no control characters");
     t.sys.ident = None;
     t.fails("run /bin/prog", 2, "permission denied");
@@ -1057,12 +1103,12 @@ fn processes() {
         2,
         "too many arguments (at most 32)",
     );
-    let long = "y".repeat(1024);
+    let long = "y".repeat(spawnargs::MAX_BYTES);
     t.fails(&format!("run hello {long}"), 2, "arguments too long");
     assert_eq!(
-        t.run(&format!("run hello {}", "y".repeat(1023))).0,
+        t.run(&format!("run hello {}", &long[1..])).0,
         0,
-        "1023 bytes plus the terminator fit"
+        "the longest argument plus its terminator fits"
     );
     assert_eq!(
         t.run(&format!("run hello {}", vec!["x"; 32].join(" "))).0,
@@ -1306,7 +1352,7 @@ impl T {
 
 #[test]
 fn cp_that_fails_leaves_the_destination_as_it_was() {
-    let data = "new contents\n".repeat(2000);
+    let data = "new contents\n".repeat(20_000); // four chunks of a copy
     // the disk fills up before the first chunk, and after it
     for after in [0, 1, 3] {
         let mut t = T::new();
@@ -1325,7 +1371,7 @@ fn cp_that_fails_leaves_the_destination_as_it_was() {
 fn cp_that_fails_reading_leaves_the_destination_as_it_was() {
     let mut t = T::new();
     t.out("mkdir /d");
-    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.put("/src", "x".repeat(200_000).as_bytes());
     t.put("/d/dst", b"the old version");
     t.sys.fail_read_after = Some(2);
     t.fails("cp /src /d/dst", 1, "cp: /src: ");
@@ -1338,7 +1384,7 @@ fn cp_that_fails_reading_leaves_the_destination_as_it_was() {
 fn cp_to_a_new_name_that_fails_leaves_no_partial_file() {
     let mut t = T::new();
     t.out("mkdir /d");
-    t.put("/src", "x".repeat(20_000).as_bytes());
+    t.put("/src", "x".repeat(200_000).as_bytes());
     t.sys.fail_write_after = Some(1);
     t.fails("cp /src /d/new", 1, "no space left on device");
     t.sys.fail_write_after = None;
@@ -1416,9 +1462,7 @@ fn cp_over_a_protected_file_is_refused_cleanly() {
 fn cp_over_a_file_whose_path_is_as_long_as_a_path_can_be() {
     for name in ["x", "name.txt"] {
         let mut t = T::new();
-        let mut dir = String::from("/");
-        dir += &"a".repeat(MAX_PATH - 2 - name.len());
-        t.sys.mkdir(&dir).unwrap();
+        let dir = t.dir_of_len(MAX_PATH - 1 - name.len());
         let dst = format!("{dir}/{name}");
         assert_eq!(dst.len(), MAX_PATH);
         t.put("/src", b"new");
@@ -1496,4 +1540,123 @@ fn cp_to_a_new_name_keeps_the_mode_of_the_source() {
         assert_eq!(t.sys.stat("/d/new").unwrap().mode, want, "{mode:o}");
         t.out("rm /d/new");
     }
+}
+
+#[test]
+fn ln_and_readlink() {
+    let mut t = T::new();
+    t.out("mkdir /d");
+    t.out("echo data > /d/f");
+    t.out("ln -s f /d/soft");
+    t.out("ln /d/f /d/hard");
+    assert_eq!(t.out("cat /d/soft /d/hard"), "data\ndata\n");
+    assert_eq!(t.out("readlink /d/soft"), "f\n");
+    t.fails("readlink /d/f", 1, "not a symbolic link");
+    t.fails("readlink /d/none", 1, "no such file");
+    t.fails("readlink", 2, "missing operand");
+    let listing = t.out("ls -l /d");
+    assert!(listing.contains("soft -> f\n"), "{listing}");
+    assert!(t.out("stat /d/soft").contains("symlink"));
+    assert!(t.out("stat /d/hard").contains("2 links"));
+    t.fails("ln -s f /d/soft", 1, "file exists");
+    t.fails("ln /d /dd", 1, "a directory cannot have a second name");
+    t.fails("ln /d/none /x", 1, "no such file");
+    t.fails("ln /d/f", 2, "usage");
+    // into a directory, under the target's name
+    t.out("mkdir /e");
+    t.out("ln -s /d/f /e");
+    assert_eq!(t.out("readlink /e/f"), "/d/f\n");
+    t.out("cd /d");
+    t.out("ln hard again");
+    assert_eq!(t.out("cat again"), "data\n");
+}
+
+#[test]
+fn a_long_link_target_comes_back_whole() {
+    let mut t = T::new();
+    let target = format!("/{}", "a/".repeat(400));
+    t.out(&format!("ln -s {target} /l"));
+    assert_eq!(t.out("readlink /l"), format!("{target}\n"));
+}
+
+#[test]
+fn rm_r_removes_a_symlink_and_leaves_what_it_names() {
+    let mut t = T::new();
+    t.out("mkdir /keep /gone");
+    t.out("echo precious > /keep/f");
+    t.out("ln -s /keep /gone/to-dir");
+    t.out("ln -s /keep/f /gone/to-file");
+    t.out("ln -s nowhere /gone/dangling");
+    t.out("ln -s loop /gone/loop");
+    t.out("rm -r /gone");
+    assert!(t.sys.lstat("/gone").is_err());
+    assert_eq!(t.file("/keep/f"), b"precious\n");
+    // and a link given as the operand itself
+    t.out("ln -s /keep /alias");
+    t.out("rm -r /alias");
+    assert!(t.sys.lstat("/alias").is_err());
+    assert_eq!(t.file("/keep/f"), b"precious\n");
+    t.out("ln -s /keep /alias");
+    t.out("rm /alias");
+    assert_eq!(t.file("/keep/f"), b"precious\n");
+}
+
+#[test]
+fn rm_r_of_a_tree_far_deeper_than_a_call_stack() {
+    let mut t = T::new();
+    let mut p = String::new();
+    for _ in 0..1500 {
+        p += "/d";
+        t.sys.mkdir(&p).unwrap();
+    }
+    t.out("rm -r /d");
+    assert!(t.sys.lstat("/d").is_err());
+}
+
+#[test]
+fn dangling_links_are_listed_and_matched() {
+    let mut t = T::new();
+    t.out("mkdir /g");
+    t.out("ln -s nowhere /g/broken");
+    assert_eq!(t.out("ls /g"), "broken\n");
+    assert!(t.out("ls -l /g/broken").contains("-> nowhere"));
+    assert_eq!(t.out("ls /g/broken"), "/g/broken\n");
+    assert_eq!(t.out("echo /*/broken"), "/g/broken\n");
+}
+
+#[test]
+fn cp_onto_a_symlink_is_refused_and_changes_nothing() {
+    let mut t = T::new();
+    t.out("echo old > /real");
+    t.out("echo new > /src");
+    t.out("ln -s /real /alias");
+    t.fails("cp /src /alias", 1, "is a symbolic link");
+    assert_eq!(t.file("/real"), b"old\n");
+    assert_eq!(t.out("readlink /alias"), "/real\n");
+}
+
+#[test]
+fn cp_onto_a_hard_linked_file_is_refused_and_changes_nothing() {
+    let mut t = T::new();
+    t.out("echo old > /one");
+    t.out("echo new > /src");
+    t.out("ln /one /two");
+    t.fails("cp /src /two", 1, "has other names");
+    assert_eq!(t.file("/one"), b"old\n");
+    assert_eq!(t.file("/two"), b"old\n");
+    assert!(t.out("stat /two").contains("2 links"));
+}
+
+#[test]
+fn cksum_prints_the_crc32c_and_the_size() {
+    let mut t = T::new();
+    t.put("/check", b"123456789");
+    t.put("/empty", b"");
+    assert_eq!(t.out("cksum /check"), "e3069283 9 /check\n");
+    assert_eq!(
+        t.out("cksum /empty /check"),
+        "00000000 0 /empty\ne3069283 9 /check\n"
+    );
+    t.fails("cksum /nope", 1, "no such file");
+    t.fails("cksum", 2, "usage");
 }

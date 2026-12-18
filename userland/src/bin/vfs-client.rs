@@ -55,7 +55,8 @@ fn hostile_attachments() {
     cap_close(tx as u64);
     let cases = [
         (1, R_MAP | R_WRITE | R_GRANT, 54),
-        (BUF_PAGES as u64 + 1, R_MAP | R_WRITE | R_GRANT, 55),
+        // one page short: BUF_PAGES is the largest object the kernel makes
+        (BUF_PAGES as u64 - 1, R_MAP | R_WRITE | R_GRANT, 55),
         (BUF_PAGES as u64, R_MAP | R_GRANT, 56),
     ];
     for (pages, rights, code) in cases {

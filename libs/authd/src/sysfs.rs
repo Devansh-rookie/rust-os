@@ -31,6 +31,7 @@ pub fn outcome_unknown(e: Errno) -> bool {
             | wire::EINVAL
             | wire::EMFILE
             | wire::ENOSPC
+            | wire::EROFS
             | wire::ENAMETOOLONG
             | wire::ENOSYS
             | wire::ENOTEMPTY

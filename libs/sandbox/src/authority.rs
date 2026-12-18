@@ -200,6 +200,8 @@ pub const TABLE: &[Rule] = &[
     rule(48, "RESOLVE", Gate::Network, &[]),
     rule(49, "NET_DROP", Open, &[]),
     rule(50, "GETRANDOM", Open, &[]),
+    rule(51, "CLOCK", Open, &[]),
+    rule(52, "PEER_DEAD", Open, &[Held("endpoint, send")]),
     rule(60, "BLK_OPEN", FileService, &[]),
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),

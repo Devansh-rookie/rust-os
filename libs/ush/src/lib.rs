@@ -96,6 +96,16 @@ pub trait Sys {
     fn write(&mut self, f: &Self::File, off: u64, data: &[u8]) -> Res<usize>;
     fn close(&mut self, f: Self::File) -> Res<()>;
     fn stat(&mut self, path: &str) -> Res<StatInfo>;
+    /// Sets the modification time of an existing file to now.
+    fn touch(&mut self, path: &str) -> Res<()>;
+    /// Like stat, but of the name itself when it is a symbolic link.
+    fn lstat(&mut self, path: &str) -> Res<StatInfo>;
+    /// Makes a symbolic link at `path` naming `target`.
+    fn symlink(&mut self, target: &str, path: &str) -> Res<()>;
+    /// Gives the file `from` the second name `to`.
+    fn link(&mut self, from: &str, to: &str) -> Res<()>;
+    /// What the symbolic link `path` names (EINVAL if it is not one).
+    fn readlink(&mut self, path: &str) -> Res<String>;
     /// The index-th entry name of a directory (without . and ..), None past the end.
     fn read_dir(&mut self, path: &str, index: u32) -> Res<Option<String>>;
     fn mkdir(&mut self, path: &str) -> Res<()>;
@@ -107,6 +117,11 @@ pub trait Sys {
     /// The (uid, gid) owning a file.
     fn owner(&mut self, path: &str) -> Res<(u32, u32)>;
     fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Res<()>;
+    /// Size and activity of the disk behind the files (None when they are in memory only), and
+    /// whether it is read-only. ENOSYS where nobody can say.
+    fn statfs(&mut self) -> Res<Option<(fsproto::wire::FsStat, bool)>> {
+        Err(fsproto::wire::ENOSYS)
+    }
     /// Kills a process the shell that started the caller started.
     fn kill(&mut self, pid: u64) -> Res<()>;
     fn ps(&mut self) -> Res<Vec<PsEntry>>;
@@ -154,6 +169,8 @@ pub trait Procs: Sys {
 
 /// Size of one copy/read chunk.
 pub(crate) const CHUNK: usize = 4096;
+/// Size of the buffer for moving whole files (cp, cksum): one request to the file service.
+pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 /// Largest script file `sh FILE` reads.
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 
@@ -745,7 +762,7 @@ impl Shell {
 
 /// Longest variable name, longest value, and most variables.
 pub const VAR_NAME_MAX: usize = 32;
-pub const VAR_VALUE_MAX: usize = 256;
+pub const VAR_VALUE_MAX: usize = fsproto::wire::MAX_PATH; // a variable can hold any path
 pub const VARS_MAX: usize = 64;
 
 fn valid_var_name(s: &str) -> bool {

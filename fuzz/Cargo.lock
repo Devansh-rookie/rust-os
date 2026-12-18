@@ -44,12 +44,19 @@ version = "0.0.0"
 dependencies = [
  "elf",
  "fdt",
+ "ffs",
  "fsh",
  "libfuzzer-sys",
  "manifest",
  "net",
+ "persist",
  "tls",
+ "vfs",
 ]
+
+[[package]]
+name = "ffs"
+version = "0.1.0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -107,6 +114,18 @@ name = "net"
 version = "0.1.0"
 
 [[package]]
+name = "perm"
+version = "0.1.0"
+
+[[package]]
+name = "persist"
+version = "0.1.0"
+dependencies = [
+ "ffs",
+ "vfs",
+]
+
+[[package]]
 name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -123,4 +142,11 @@ name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
+]
+
+[[package]]
+name = "vfs"
+version = "0.1.0"
+dependencies = [
+ "perm",
 ]

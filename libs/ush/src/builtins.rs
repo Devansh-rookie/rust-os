@@ -16,7 +16,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 }
 
 const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
-    programs: echo cat ls cp mv rm mkdir rmdir touch pwd stat wc head tail grep ps kill sleep uptime true false\n\
+    programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
     not supported: exported variables, ${NAME}, command substitution, job suspension\n";
@@ -269,7 +269,7 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
         return None;
     }
     let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES];
     if let Err(e) = spawnargs::encode(&refs, &mut blob) {
         let why = match e {
             spawnargs::ArgsError::TooMany => {
@@ -329,7 +329,7 @@ fn spawn_file<P: Procs>(
     argv.push(path.clone());
     argv.extend_from_slice(prog_args);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES];
     let n = spawnargs::encode(&refs, &mut blob)
         .map_err(|_| String::from("arguments too long (the path counts as one)"))?;
     if spawnargs::parse(&blob[..n])

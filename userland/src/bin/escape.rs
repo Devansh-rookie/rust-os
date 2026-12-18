@@ -7,7 +7,7 @@
 //! error named here; the exit status is the number of the first check that did not.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use fsproto::wire::{EACCES, EINVAL, EPERM, O_CREATE, O_READ, O_WRITE};
+use fsproto::wire::{EACCES, EEXIST, EINVAL, ELOOP, EPERM, O_CREATE, O_EXCL, O_READ, O_WRITE};
 use sandbox::{Class, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
 use userland::*;
@@ -134,16 +134,65 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     refused(fs.mkdir("../evil"), EACCES, 18, "mkdir above the root");
     // paths no program can spell on the wire
     denied(fs.open("", O_READ), 19, "empty path");
-    let long = [b'x'; 121];
+    let long = [b'x'; 4097];
     denied(
         fs.open(core::str::from_utf8(&long).unwrap_or(""), O_READ),
         20,
-        "121-byte path",
+        "4097-byte path",
     );
     denied(fs.open("no\0pe", O_READ), 21, "embedded NUL");
     // still inside after all that, and still working
     if fs.stat("note").is_err() {
         fail(22, "the root stopped working after the attempts");
+    }
+
+    // links: only ones that stay beneath the root, since others would be followed by programs
+    // that are not confined (following one out is covered by fsserver's tests)
+    for target in ["/etc/shadow", "../..", "a/../../b"] {
+        refused(
+            fs.symlink(target, "trap"),
+            EPERM,
+            27,
+            "a symbolic link pointing out of the root was made",
+        );
+    }
+    for (target, name) in [
+        ("nothere", "dangle"),
+        ("loop2", "loop1"),
+        ("loop1", "loop2"),
+    ] {
+        if fs.symlink(target, name).is_err() {
+            fail(26, "cannot make a symbolic link in its root");
+        }
+    }
+    refused(
+        fs.open("dangle", O_WRITE | O_CREATE | O_EXCL),
+        EEXIST,
+        27,
+        "an exclusive create followed a symlink",
+    );
+    refused(fs.open("loop1", O_READ), ELOOP, 28, "a symlink loop");
+    for from in ["/etc/shadow", "../../etc/shadow"] {
+        refused(
+            fs.link(from, "stolen"),
+            EPERM,
+            29,
+            "a hard link to a file outside the root",
+        );
+    }
+    refused(
+        fs.link("note", "../note-out"),
+        EACCES,
+        29,
+        "a hard link made outside the root",
+    );
+    if fs.link("note", "note-again").is_err() {
+        fail(29, "cannot give its own file a second name");
+    }
+    for name in ["dangle", "loop1", "loop2", "note-again"] {
+        if fs.unlink(name).is_err() {
+            fail(29, "cannot remove a link it made");
+        }
     }
 
     // 2. it cannot give itself more

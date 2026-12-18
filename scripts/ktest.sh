@@ -132,6 +132,8 @@ await() {
 }
 feed() { printf "$1" >&3; }
 
+day_before=$(date -u +%Y-%m-%d)
+
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
   # counted from power-on: every boot self-test runs before the prompt
@@ -179,6 +181,9 @@ feeder() {
   await '$ ' && feed 'echo $X\n'
   await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
+  await '$ ' && feed 'stat persist-token\n'
+  await '$ ' && feed 'ln -s persist-token soft-link\n'
+  await '$ ' && feed 'ln persist-token hard-link\n'
   # programs from the filesystem (login-demo stored them): one that runs, one without the execute
   # bit, one that is not a program
   await '$ ' && feed "run /bin/diskprog one 'two words'\n"
@@ -259,6 +264,9 @@ echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
+echo "$out" | grep -q "lockcheck: a second process waited for the lock and got it when it was released"
+echo "$out" | grep -q "lockcheck: the lock of a killed process was taken back"
+echo "$out" | grep -q "lockcheck: advisory locks OK"
 # console read: argument checks and timeouts (no input is fed at this point)
 echo "$out" | grep -q "contest: console read argument and timeout checks OK"
 # spawn arguments reach the program exactly as sent; hostile ones are refused (the exit status of
@@ -299,6 +307,16 @@ for l in \
   "home" "test.sh" "sh: every utility ran" "sh: session end" "sh: script finished with status 0" "sh-demo: shell session OK"; do
   sh_line "$l"
 done
+# 255-byte names and a path of 15 of them, through sh, the utilities and vfsd
+for l in "found at the end of a 3842-byte path" "h" "$(printf '%0255d' 0 | tr 0 n)" "3841" "long-paths-status=0"; do
+  sh_line "$l"
+done
+# symbolic and hard links through sh, ln, readlink and vfsd; rm -r did not follow the link it removed
+for l in "/ln-file" "read through a link" "lrwxrwxrwx        8 /ln-soft -> /ln-file"; do
+  sh_line "$l"
+done
+sh_re '^/ln-hard: file, 20 bytes, mode 644, 2 links'
+[ "$(printf '%s\n' "$clean" | grep -cxF "read through a link")" = 2 ] || { echo "boot test FAILED: rm -r removed the file a symbolic link named"; exit 1; }
 sh_line 'sh: $HOME: variable is not set'
 sh_line "err-status=1"
 sh_line "cat: /nonexistent2: no such file or directory"
@@ -347,6 +365,8 @@ login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
 sh_line "console-probe=42"
+# a file that was just written has today's date, from the real-time clock (either day, over midnight)
+sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
@@ -478,8 +498,19 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
+    # the same file read twice, with the page cache counters before, between and after
+    await '$ ' && feed 'df\n'
+    await '$ ' && feed 'cksum persist-token\n'
+    await '$ ' && feed 'df\n'
+    await '$ ' && feed 'cksum persist-token\n'
+    await '$ ' && feed 'df\n'
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
+    await '$ ' && feed 'readlink soft-link\n'
+    await '$ ' && feed 'cat soft-link\n'
+    await '$ ' && feed 'stat hard-link\n'
+    await '$ ' && feed 'echo one file, two names > hard-link\n'
+    await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'exit 0\n'
     await "login: done" 30
   }
@@ -505,18 +536,31 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   clean2=$(printf '%s\n' "$out2" | tr -d '\r')
   p2() { printf '%s\n' "$clean2" | grep -qE -- "$1" || { echo "second boot FAILED: missing: $1"; exit 1; }; }
   p2 "^selftest: virtio-blk OK "
-  p2 "^vfsd: mounted the disk: journal replayed if needed, filesystem check clean, snapshot [1-9][0-9]* "
+  # generation 1 is the empty volume a format makes: anything above it was committed by the first boot
+  p2 "^vfsd: mounted the disk: filesystem check clean, generation ([2-9]|[1-9][0-9]+) "
   ! printf '%s\n' "$clean2" | grep -q "^vfsd: formatted" || { echo "second boot FAILED: the disk was formatted again"; exit 1; }
   p2 "^installer: already installed "
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
   printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
   p2 "^written by alice$"
+  [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
+  p2 "^persist-token$"
+  p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links, modified ($day_before|$(date -u +%Y-%m-%d)) "
+  p2 "^one file, two names$"
   p2 "^login-demo: /home/alice/session-note is owned by uid 1000 gid 100"
   p2 "^login-demo: /etc/shadow is mode 0600 owned by uid 50 gid 50"
   p2 "^selftest: login OK "
   p2 "^selftest: desktop persistence OK "
   p2 "^selftest: persistence OK "
   p2 "^virtio-blk: flushed at shutdown"
+  # "cache: H blocks from memory, R read from disk, W written", three times: this boot had not read
+  # the file, so the first read of it comes from the disk and the second does not
+  set -- $(printf '%s\n' "$clean2" | sed -n 's/^cache: \([0-9]*\) blocks from memory, \([0-9]*\) read from disk, .*/\1 \2/p')
+  [ "$#" -eq 6 ] || { echo "second boot FAILED: df did not print the cache counters three times"; exit 1; }
+  [ "$4" -gt "$2" ] || { echo "second boot FAILED: the first read of a file did not read the disk ($2 -> $4)"; exit 1; }
+  [ "$6" -eq "$4" ] || { echo "second boot FAILED: the second read of a file read the disk ($4 -> $6)"; exit 1; }
+  [ "$5" -gt "$3" ] || { echo "second boot FAILED: the second read of a file was not counted as a cache hit ($3 -> $5)"; exit 1; }
+  echo "page cache: $(($4 - $2)) block(s) read from disk by the first read of a file, $(($6 - $4)) by the second"
   echo "second boot passed: files, accounts and password hashes survived a reboot"
 
   # Third boot, without any boot argument, on a disk of random bytes: a normal boot must not write to
@@ -548,6 +592,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   root_session() {
     await "Password: " && feed 'correct horse\n'
     await "login: starting a session for root (uid 0)" 90
+    await '# ' && feed 'echo kept > /root/kept\n'
     await '# ' && feed 'exit 0\n'
     await "login: session ended (status 0)" 30
   }
@@ -569,6 +614,20 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " 120 && feed 'root\n'
     root_session
   }
+  feeder6() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "login: starting a session for root (uid 0)" 90
+    for c in 'df' 'cat /root/kept' 'echo x > /root/ro-new' 'echo x >> /root/kept' 'touch /root/ro-touch' \
+      'touch /root/kept' 'ln -s kept /root/ro-symlink' 'ln /root/kept /root/ro-hardlink' \
+      'mkdir /root/ro-dir' 'mv /root/kept /root/ro-moved' 'rm /root/kept' 'cat /root/kept'; do
+      await '# ' && feed "$c\n"
+    done
+    await '# ' && feed 'exit 0\n'
+    await "login: session ended" 30
+  }
+  drive_opts=""
   console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
     log=$2
     : >"$log"
@@ -577,7 +636,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     exec 3<>"$fifo4"
     pos=0
     timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
-      -drive if=none,id=d0,file="$fresh",format=raw -device virtio-blk-device,drive=d0 -device virtio-rng-device \
+      -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
       -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
     ( $1 ) || true
@@ -598,5 +657,23 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   console_boot feeder5 "$dir/log5"
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
   echo "fifth boot passed: the chosen password survived a reboot"
+
+  # Sixth boot: the same disk, which now holds a filesystem, attached read-only. It is mounted and
+  # served; every change is refused, and not one byte of the image is written.
+  touch -t 200001010000 "$fresh" "$dir/fresh.stamp"
+  sum=$(cksum <"$fresh")
+  drive_opts=",readonly=on"
+  console_boot feeder6 "$dir/log6"
+  clean6=$(tr -d '\r' <"$dir/log6")
+  p6() { printf '%s\n' "$clean6" | grep -qE -- "$1" || { echo "sixth boot FAILED: missing: $1"; exit 1; }; }
+  p6 "^vfsd: mounted the disk read-only: filesystem check clean, generation [0-9]+ "
+  p6 "^disk: 8192 KiB, [0-9]+ KiB free, read-only, generation [0-9]+$"
+  [ "$(printf '%s\n' "$clean6" | grep -cxF "kept")" -eq 2 ] || { echo "sixth boot FAILED: a file of the read-only disk could not be read before and after the refused changes"; exit 1; }
+  for what in "ro-new" "kept:" "ro-touch" "touch: /root/kept" "ro-symlink" "ro-hardlink" "ro-dir" "mv: " "rm: "; do
+    printf '%s\n' "$clean6" | grep -i "read-only file system" | grep -qF -- "$what" || { echo "sixth boot FAILED: no read-only refusal mentioning $what"; exit 1; }
+  done
+  [ "$(cksum <"$fresh")" = "$sum" ] || { echo "sixth boot FAILED: the read-only disk image changed"; exit 1; }
+  [ -z "$(find "$fresh" -newer "$dir/fresh.stamp")" ] || { echo "sixth boot FAILED: the read-only disk image was written to"; exit 1; }
+  echo "sixth boot passed: a formatted read-only disk is served read-only"
 fi
 echo "boot test passed"
